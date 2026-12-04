@@ -1,0 +1,10 @@
+[package]
+name = "bot-modules"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bot-core = { path = "../bot-core" }
+bot-engine = { path = "../bot-engine" }
+bot-vision = { path = "../bot-vision" }

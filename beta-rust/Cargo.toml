@@ -1,0 +1,48 @@
+[workspace]
+members = [
+    "crates/bot-core",
+    "crates/bot-ipc",
+    "crates/bot-engine",
+    "crates/bot-capture",
+    "crates/bot-vision",
+    "crates/bot-input",
+    "crates/bot-modules",
+    "crates/bot-padctl",
+    "crates/bot-sys",
+    "apps/bot-console",
+]
+# vendor/gpui-component 自带 [workspace]，是独立工作区；显式排除，免得
+# cargo 把它当成本工作区的成员去继承这里的 [workspace.package]。
+exclude = ["vendor"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gpui_ce_kit = { package = "gpui_ce_kit", path = "vendor/gpui-component/crates/kit" }
+
+[profile.dev]
+codegen-units = 16
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+gpui-ce = { opt-level = 3 }
+gpui_ce_platform = { opt-level = 3 }
+gpui_ce_macros = { opt-level = 3 }
+resvg = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

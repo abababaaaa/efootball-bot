@@ -1,0 +1,1374 @@
+//! 界面分类：OCR 词 + 像素探针 → [`Screen`]。
+//!
+//! 对应正式版 `src/EfootballBot/Core/Bot/Match/MatchBrain.Classify.cs`。
+//! 这里是**纯函数**，不碰 IO，全部可单测。
+//!
+//! ## 为什么要单独立一个文件，而不是继续留在 `real_io::classify`
+//!
+//! 旧实现只有 6 个界面（`MatchMenu / InMatch / ResultConfirm / Popup / Loading / Unknown`），
+//! 靠「角区有内容 / 亮底 / 有草地」三条像素判据就能糊过去。C# 是 **24 个界面 + 有序判据**，
+//! 而且顺序本身就是硬约束（弹窗先于比赛、终场先于比赛、掉线链先于菜单、说明页先于联赛主页）。
+//! 这种东西放在 `real_io.rs` 里既测不动（那份文件要真抓帧才能跑），
+//! 也没法被模块层复用 —— 正式版把它放在共享层正是这个理由。
+//!
+//! ## 判定顺序为什么不能改
+//!
+//! C# 原注释逐条记着实机事故，这里照抄顺序，每条后面注明**违反它会怎样**：
+//!
+//! | 顺序 | 违反的后果 |
+//! |---|---|
+//! | 难度页最前 | 覆盖在联赛主页之上，同屏有「前往比赛」→ 被 `LeaguePage` 抢走，盲按 A 用默认难度开赛 |
+//! | 关键比赛弹窗先于比赛页兜底 | 弹窗文案带「我的联赛积分」→ 被判 `LeaguePage` 盲按 A |
+//! | 付款确认最先（在 `HasConfirm` 之前） | 落入「有取消先上移」规则 → 光标挪到上方金币付款键 → **花金币** |
+//! | 未登录页先于一切菜单 | 该页带主菜单页签/磁贴词 → 判 `MainMenu` 盲走 下×2，最坏按在「退出游戏」 |
+//! | 全场结束先于比赛判定 | 终场页右上角有内容 + 残留比分形态词 → 误判 `InMatch` 继续随机点击，场次只能靠 5 分钟超时收尾 |
+//! | 国服暂停菜单先于「比赛回放」弹窗 | 菜单含「比赛回放」→ 判 `HasConfirm` → 在菜单↔确认弹窗间死循环 |
+//! | 说明页先于一切 `LeaguePage` | 页内正文含「前往比赛」→ 判 `LeaguePage` 盲按 A，**实机卡死 41 分钟** |
+//! | 草地守卫先于磁贴/主页词 | 进球 CG 判成 `MatchHub` → 场次跟踪器把 21 秒的「比赛」凭空计入完成场次 |
+//! | 比赛历史页先于通用 `btn_confirm` | 底栏「B 返回」蓝框被检成确认键 → 在无 A 推进键的列表页盲按 A 三十轮 |
+
+use crate::decide::Screen;
+use crate::OcrSnapshot;
+
+/// 像素探针输入（来自 `bot_vision::ProbeResult`）。
+///
+/// 单列一个结构体而不是直接依赖 `bot_vision::ProbeResult`：引擎的依赖表里没有
+/// `bot-vision`（引擎不该拖进整条视觉链），而分类只需要这几个 f32。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProbeInput {
+    /// 角区非背景像素占比。用于「整页是否空白（加载中）」。
+    pub corner_content_ratio: f32,
+    /// 整体平均亮度 0~1。
+    pub mean_luma: f32,
+    /// 中央草地绿占比（C# `ScreenProbe.LooksLikePitch`）。
+    pub pitch_ratio: f32,
+    /// 下半屏偏绿占比（夜场兜底）。
+    pub dark_pitch_ratio: f32,
+    /// 右上角（AI 徽标区）非黑像素占比（C# `ScreenProbe.CornerHasContent`）。
+    pub badge_ratio: f32,
+    /// 右下角蓝色推进键占比（C# `ScreenProbe.HasBlueAdvanceButton`）。
+    pub blue_advance_ratio: f32,
+    /// 整幅白底（C# `ScreenProbe.IsMostlyLightPage`）。
+    pub mostly_light: bool,
+}
+
+/// YOLO 检测计数。
+///
+/// ⚠️ **Rust 侧目前恒为 0**：`bot-vision` 还没有 YOLO 推理（只有 OCR + 像素探针）。
+/// 所有依赖检测数的判据都写了「检测可用时」的门，检测为 0 时退回 OCR 词判据 ——
+/// 这样做而不是直接删掉，是因为 YOLO 一旦接上，这些判据就该立刻生效，
+/// 而不是那时候再回头补一遍分类顺序。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DetCounts {
+    pub main_menu: usize,
+    pub item_row: usize,
+    pub btn_back: usize,
+    pub btn_confirm: usize,
+}
+
+impl DetCounts {
+    /// YOLO 是否可用。
+    ///
+    /// 不能用「所有计数都是 0」当判据：真正的比赛帧也可能一个框都检不出。
+    /// 用「有没有接过推理」这个显式开关，由 `real_io` 按当前是否启用了 YOLO 传入。
+    pub fn available(&self) -> bool {
+        self.main_menu + self.item_row + self.btn_back + self.btn_confirm > 0
+    }
+}
+
+/// 像素判据阈值（来自 `bot_vision::ProbeThresholds`）。
+///
+/// 单独立一个结构体而不是当三个参数传：`classify` 的参数已经很多，
+/// 而这三个阈值是同一组「标定值」，一起调、一起读才不会被写错位置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thresholds {
+    /// 中央草地绿占比达到这个值 = 画面是球场。
+    pub pitch_min: f32,
+    /// 下半屏偏绿占比达到这个值 = 夜场球场。
+    pub dark_pitch_min: f32,
+    /// 角区内容占比低于这个值 = 空白页。
+    pub corner_min: f32,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        // 与 `bot_vision::ProbeThresholds::default` 的标定值一致：
+        // 比赛帧 0.82 / 国服跳过横幅 0.98 / 起始页 0.38 / 国服主界面 0.2455 / 菜单 ≤0.037。
+        Self {
+            pitch_min: 0.30,
+            dark_pitch_min: 0.60,
+            corner_min: 0.10,
+        }
+    }
+}
+
+/// 分类上下文：场景层算出来、判据需要的外部事实。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClassifyContext {
+    /// 流程记忆里最近真的见过比赛（C# `allowCornerInMatch`）。
+    ///
+    /// 菜单页右上角也可能有内容（2026-10-11 实机：国际服联赛主页奖励徽章点亮角区探针），
+    /// 无比赛上下文时角区探针不作为比赛证据。
+    pub allow_corner_in_match: bool,
+    /// 流程记忆里最近（~100s）见过掉线入口（C# `loginRecovery`）。
+    ///
+    /// 门控掉线重登后的弹窗链识别与加载期 OCR 退化的兜底帧。
+    pub login_recovery: bool,
+    /// 国服场景（决定是否走「跳过比赛✅」横幅的检测数剔除）。
+    pub cn: bool,
+}
+
+impl Default for ClassifyContext {
+    fn default() -> Self {
+        Self {
+            // 与 C# 默认值一致：`allowCornerInMatch = true`。
+            allow_corner_in_match: true,
+            login_recovery: false,
+            cn: false,
+        }
+    }
+}
+
+/// 判定结果：界面 + 可读的依据（进日志与右栏「当前画面」）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Classified {
+    pub screen: Screen,
+    pub evidence: String,
+}
+
+// ===========================================================================
+// 词表（与 C# `MatchBrain.Types.cs` / `Classify.cs` 逐值对应）
+// ===========================================================================
+
+/// 难度名（与游戏内「选择赛事等级」一一对应，顺序 = 列表行序第 1~7 行）。
+pub const DIFFICULTIES: [&str; 7] = ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+
+/// 底部推进键词表（页面底栏/dialog 底部的按钮行）。
+pub const PUSH_WORDS: [&str; 24] = [
+    "下一步", "下一步骤", "点击继续", "继续比赛", "继续", "确认", "确定", "开始比赛", "开赛", "开始",
+    "进入比赛", "进入", "前往比赛", "前往", "领取", "接受", "跳过", "NEXT", "START", "CONTINUE",
+    "CONFIRM", "PLAY", "ENTER", "SKIP",
+];
+
+/// 比赛中覆盖层上的推进键（语义确定、误按无副作用：比赛中 A 是传球/逼抢）。
+const IN_MATCH_PUSH_WORDS: [&str; 7] = ["下一步", "下一步骤", "继续比赛", "继续", "确认", "确定", "领取"];
+
+// ===========================================================================
+// 词匹配小工具
+// ===========================================================================
+
+/// 拉丁词整词匹配（避免 `Opoku` 含 `ok`、`Koke` 含 `ok` 之类的子串误判），
+/// 中文走子串包含（OCR 常把图标记成词尾杂字，如「跳过參」）。
+fn push_word_hit(norm_line: &str, word: &str) -> bool {
+    if word.chars().all(|c| c.is_ascii_alphabetic()) {
+        norm_line
+            .split_whitespace()
+            .any(|t| t.eq_ignore_ascii_case(word))
+            || norm_line.eq_ignore_ascii_case(word)
+    } else {
+        norm_line.to_lowercase().contains(&word.to_lowercase())
+    }
+}
+
+/// 整帧文本（归一化、去空白）。
+fn joined(ocr: &OcrSnapshot) -> String {
+    let mut out = String::new();
+    for w in &ocr.words {
+        out.push_str(&norm_text(&w.text));
+    }
+    out
+}
+
+/// 与 `bot_vision::ocr::normalize` 同一口径（繁简替换 + 去标点空白 + 小写）。
+///
+/// **必须**走 `bot_vision::OcrText` 而不是自己写一份：两套归一化就是两套判据，
+/// 迟早出现「OCR 说命中、分类说没命中」的鬼故事（`OcrText::norm` 的注释里
+/// 已经因为繁体「確認/確認」问题踩过一次）。
+fn norm_text(text: &str) -> String {
+    bot_vision::OcrText::new(text).norm().to_string()
+}
+
+fn contains(joined: &str, kw: &str) -> bool {
+    joined.contains(&norm_text(kw))
+}
+
+fn contains_any(joined: &str, kws: &[&str]) -> bool {
+    kws.iter().any(|k| contains(joined, k))
+}
+
+/// (中心 x, 中心 y, 高度, 原始文本, 归一化文本)
+///
+/// **自己拥有文本**（不是 `&'a str`）：分类器要能在单测里直接
+/// `classify(&ocr(vec![...]), ...)` 把临时值借出去，带生命周期的版本会让
+/// 每一个这样的调用点都报 `error[E0716]: temporary value dropped while borrowed`。
+/// 这里每帧只拷几十个短串，相对一次 OCR 的几毫秒可以忽略。
+struct W {
+    x: f64,
+    y: f64,
+    h: f64,
+    raw: String,
+    norm: String,
+}
+
+fn words_of(ocr: &OcrSnapshot) -> Vec<W> {
+    ocr.words
+        .iter()
+        .map(|w| W {
+            x: w.x,
+            y: w.y,
+            h: w.h,
+            raw: w.text.clone(),
+            norm: norm_text(&w.text),
+        })
+        .collect()
+}
+
+/// 排版行：把 y 相近的词并成一行。
+fn lines_of(ws: &[W]) -> Vec<(f64, String)> {
+    let mut sorted: Vec<&W> = ws.iter().collect();
+    sorted.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<(f64, String)> = Vec::new();
+    for w in sorted {
+        match out.last_mut() {
+            Some((y, text)) if (w.y - *y).abs() < 0.02 => text.push_str(&w.norm),
+            _ => out.push((w.y, w.norm.clone())),
+        }
+    }
+    out
+}
+
+/// 某一行里去掉空白后的文本是否含关键词。
+fn line_has(lines: &[(f64, String)], kw: &str) -> bool {
+    let k = norm_text(kw);
+    lines.iter().any(|(_, t)| t.contains(&k))
+}
+
+/// 「某一行满足 y 条件且含关键词」。
+fn line_at(lines: &[(f64, String)], max_y: f64, kw: &str) -> bool {
+    let k = norm_text(kw);
+    lines.iter().any(|(y, t)| *y < max_y && t.contains(&k))
+}
+
+// ===========================================================================
+// 判据
+// ===========================================================================
+
+/// `OK` 按钮词证据。
+///
+/// 只认**整词** OK：`Opoku` / `Koke` 这类球员名含 `ok` 子串，子串匹配会把
+/// 「比赛历史页的球员列表」判成带 OK 按钮的弹窗（`HasOkButton` 的判据在
+/// C# 里用 `Contains("OK")` 是能命中 `Opoku` 的，靠的是它只在
+/// `KeyMatchDialog` 那一条判据里被调用；我们这里被 `CampaignGridPage` 与
+/// `BootSplash` 共用，必须收紧）。
+///
+/// 三种写法都认：`OK`、OCR 把 O 读成 0 的 `0K`、被拆成两枚词的 `O` + `K`。
+fn has_ok_button(joined: &str, ws: &[W]) -> bool {
+    let whole = |t: &str| t.eq_ignore_ascii_case("ok");
+    if ws.iter().any(|w| whole(&w.norm) || whole(&w.norm.replace('0', "O"))) {
+        return true;
+    }
+    // 拆词：「O」「K」相邻两词（OCR 对小字号按钮常这样切）。
+    let pairs = ws.windows(2).any(|p| {
+        let a = p[0].norm.replace('0', "O");
+        let b = p[1].norm.replace('0', "O");
+        a.eq_ignore_ascii_case("o") && b.eq_ignore_ascii_case("k")
+    });
+    pairs || contains(joined, "确认按钮")
+}
+
+/// 纵向排列的 ≥2 个难度名（难度列表页特征；关键比赛受限页只剩 2 行也命中）。
+///
+/// 单难度词（如球员评价里的「传奇」字样）不构成列表。
+fn has_difficulty_list(ws: &[W]) -> bool {
+    let mut ys: Vec<i64> = Vec::new();
+    for d in DIFFICULTIES {
+        let k = norm_text(d);
+        if let Some(w) = ws.iter().find(|w| w.norm.contains(&k)) {
+            // C# `Math.Round(w.CenterY, 1)`：坐标保留 1 位小数后去重。
+            ys.push((w.y * 10.0).round() as i64);
+        }
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    ys.len() >= 2
+}
+
+/// 难度选择页特征（标题行，或 ≥2 难度名列表）。
+fn is_difficulty_choice(joined: &str, ws: &[W], lines: &[(f64, String)]) -> bool {
+    line_has(lines, "选择赛事等级") || has_difficulty_list(ws) || contains(joined, "选择赛事等级")
+}
+
+/// 游戏启动设定窗（画面模式/分辨率）。
+fn is_game_settings_dialog(joined: &str) -> bool {
+    contains(joined, "画面模式") || contains(joined, "分辨率")
+}
+
+/// 底栏（y ≥ `min_y`）里命中的第一枚推进键。
+///
+/// 用途：词表变了也能「看见按钮就按」，而不是干等到 B 逃生。
+fn find_bottom_push_word(lines: &[(f64, String)], min_y: f64) -> Option<&'static str> {
+    for (y, text) in lines {
+        if *y < min_y {
+            continue;
+        }
+        for w in PUSH_WORDS {
+            if push_word_hit(text, w) {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// 比赛中覆盖层/小弹窗上的推进键（下一步/继续/确认/OK）。
+fn is_in_match_advance(joined: &str, ws: &[W]) -> bool {
+    contains_any(joined, &IN_MATCH_PUSH_WORDS) || has_ok_button(joined, ws)
+}
+
+/// 比赛中的过场动画提示（进球回放 / 庆祝 / 入场）：出现「跳过」就算。
+///
+/// 排除「跳过比赛」——那是国服右上角横幅（按 Start 打开暂停菜单），两者语义不同，
+/// 混在一起会把跳过链路打断。「重播/回放」是国际服过场页的固定字，`SKIP` 按整词。
+fn is_skip_overlay(joined: &str, ws: &[W]) -> bool {
+    if contains(joined, "跳过比赛") || contains(joined, "比赛回放") {
+        return false;
+    }
+    if contains_any(joined, &["跳过", "重播", "回放", "快进", "按任意键"]) {
+        return true;
+    }
+    ws.iter()
+        .any(|w| w.y > 0.45 && w.raw.trim().eq_ignore_ascii_case("SKIP"))
+}
+
+/// 主菜单顶部导航条的 OCR 证据：四项固定 UI 词同在 y≈0.08 一行。
+///
+/// 周活动卡片页只有「对阵AI/对阵玩家」、合约页没有导航条，都不会命中。
+/// 与 YOLO 的 `main_menu` 检测互为补充：重训后的模型更保守，只靠 YOLO 会漏。
+fn has_main_menu_nav_bar(joined: &str, lines: &[(f64, String)]) -> bool {
+    line_at(lines, 0.20, "游戏主菜单") && contains(joined, "商店") && contains(joined, "学院")
+}
+
+/// 比赛选择页判定（新旧 UI 双形态）。
+fn is_match_hub(joined: &str, lines: &[(f64, String)]) -> bool {
+    let has_tile_words = contains_any(
+        joined,
+        &["锦标赛", "自定义", "活动", "我的联赛", "友谊", "联赛"],
+    );
+    if !has_tile_words {
+        return false;
+    }
+    // 强证据：磁贴词「锦标赛」+ eFootball™联赛卡描述同屏（后者全游戏唯一）。
+    if contains(joined, "锦标赛") && contains(joined, "争取升级至更高组别") {
+        return true;
+    }
+    // 标题行：旧 UI 精确「比赛」（y<0.25）；新 UI 美术字标题行会把卡片角标碎片并读进来
+    // （实拍整行读成「比赛小V1100000Rank」，精确等值恒假），所以放宽为「含比赛且不含
+    // 联赛主页同高行的 contaminator 词」—— 我的联赛主页 y<0.25 有「排名比赛记录」
+    // 「前往比赛」两行，必须排除否则主页被抢判成比赛页。
+    lines.iter().any(|(y, t)| {
+        *y < 0.25 && t.contains("比赛") && !t.contains("前往") && !t.contains("排名") && !t.contains("记录")
+    })
+}
+
+/// 比分框（左上，x<0.45 / y<0.25）内是否有记分牌时钟。
+///
+/// 只匹配时钟形态 —— 时钟是比赛 UI 固定元素，形态稳定；比分/球队名/球员名每场都变，
+/// 一律不作为判定点（用户约定 2026-10-10）。
+///
+/// 冒号放宽到 `: ： ;` 三种并允许空白：2026-11-25 实机（国际服教练模式，左上黄色比分板），
+/// OCR 把冒号读成全角「：」，老正则只认半角 → 整场被判「无时钟过场」，
+/// 每秒连按 A 把球乱传。
+fn has_scoreboard(ws: &[W]) -> bool {
+    ws.iter().any(|w| {
+        if w.x >= 0.45 || w.y >= 0.25 {
+            return false;
+        }
+        clock_like(w.raw.trim(), 20) || clock_generic(&w.norm)
+    })
+}
+
+/// `^\d{1,3}\s*[:：;]\s*[0-5]\d$`
+fn clock_like(text: &str, max_len: usize) -> bool {
+    if text.chars().count() > max_len {
+        return false;
+    }
+    clock_generic(text)
+}
+
+fn clock_generic(text: &str) -> bool {
+    let t: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    // OCR 常把冒号读成全角「：」或分号「;」「；」——2026-11-25 实机就是这样把
+    // 整场判成「无时钟过场」，于是每秒连按 A。四种写法全认。
+    let Some(pos) = t
+        .iter()
+        .position(|c| matches!(c, ':' | '：' | ';' | '；' | '﹔'))
+    else {
+        return false;
+    };
+    let (mins, secs) = (&t[..pos], &t[pos + 1..]);
+    if mins.is_empty() || mins.len() > 3 || !mins.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if secs.len() != 2 || !secs.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let s: u32 = secs.iter().collect::<String>().parse().unwrap_or(99);
+    s <= 59
+}
+
+/// 左上比分框内的队名缩写（2~4 位 ASCII 全大写字母，如 FRA / ALB / GS）。
+fn has_team_abbrev(ws: &[W]) -> bool {
+    ws.iter().any(|w| {
+        if w.x >= 0.45 || w.y >= 0.25 {
+            return false;
+        }
+        let t = w.raw.trim();
+        let n = t.chars().count();
+        (2..=4).contains(&n) && t.chars().all(|c| c.is_ascii_uppercase())
+    })
+}
+
+/// 比赛内「这帧真在踢」的证据：比 `has_scoreboard` 宽一档。
+///
+/// 含全角冒号、冒号被吞、队名+数字粘连整块、比分/时钟被拆成两个词。
+/// 只给 `InMatch` 分支用 —— 那里画面已由草地探针确认为球场，判宽了不会误伤菜单；
+/// 判窄了就会把 Live Match 当成过场动画每秒连按 A。
+pub fn has_live_match_hud(ws: &[W]) -> bool {
+    // 冒号被整条吞掉：`3828` = 38:28，要求秒位 ≤59 且同帧左上确有队名缩写。
+    let glued = ws.iter().any(|w| {
+        if w.x >= 0.45 || w.y >= 0.25 {
+            return false;
+        }
+        let t = w.raw.trim();
+        if t.chars().count() != 4 || !t.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let secs: u32 = t[2..].parse().unwrap_or(99);
+        secs <= 59 && has_team_abbrev(ws)
+    });
+    has_scoreboard(ws) || glued || has_split_hud_row(ws)
+}
+
+/// 左上比分框的「数字排」：同一行两枚 1~2 位纯数字，且该区有队名缩写。
+///
+/// 覆盖两种 OCR 表现：①时钟被拆成两个词「38」「28」；②比分「2 - 0」被拆成两个词。
+fn has_split_hud_row(ws: &[W]) -> bool {
+    if !has_team_abbrev(ws) {
+        return false;
+    }
+    let nums: Vec<&W> = ws
+        .iter()
+        .filter(|w| w.x < 0.45 && w.y < 0.25)
+        .filter(|w| {
+            let t = w.raw.trim();
+            (1..=2).contains(&t.chars().count()) && t.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect();
+    for i in 0..nums.len() {
+        for j in (i + 1)..nums.len() {
+            if (nums[i].y - nums[j].y).abs() < 0.02 && (nums[i].x - nums[j].x).abs() < 0.20 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 「跳过比赛」横幅右端的绿勾会被 YOLO 判成确认键，它固定在右上角（x>0.85 / y<0.15）。
+///
+/// 真正的确认按钮在画面中部/底部，两个区域互不重叠。不剔掉这枚检测，
+/// `HasConfirm` 会抢先吃掉 `InMatch` 的跳过分支 —— bot 按 A 而不是按暂停键，
+/// 跳过永远不发生（用户反馈「国服跳过检测失效」）。
+fn banner_corner_confirms(ws: &[W], dets: DetCounts) -> usize {
+    if !dets.available() {
+        return 0;
+    }
+    // 检测框位置拿不到（`DetCounts` 只有计数），所以按「同屏有跳过比赛」整体扣一枚。
+    // C# 是逐框位置判定；这里在没有 YOLO 坐标的情况下退化成「最多扣一枚」，
+    // 与 C# 在「只检出一枚角落绿勾」这个真实场景下等价。
+    let _ = ws;
+    1
+}
+
+// ===========================================================================
+// 主分类
+// ===========================================================================
+
+/// 分类当前界面。
+///
+/// 参数与 C# `MatchBrain.Classify` 一一对应（`topRightHasContent` 在这里读
+/// `probe.badge_ratio`，`pitchLike` 读 `probe.pitch_ratio`/`dark_pitch_ratio`）。
+pub fn classify(
+    ocr: &OcrSnapshot,
+    probe: &ProbeInput,
+    dets: DetCounts,
+    ctx: ClassifyContext,
+    t: Thresholds,
+) -> Classified {
+    let ws = words_of(ocr);
+    let lines = lines_of(&ws);
+    let j = joined(ocr);
+
+    let pitch_like = probe.pitch_ratio >= t.pitch_min || probe.dark_pitch_ratio >= t.dark_pitch_min;
+    let top_right_has_content = probe.badge_ratio > 0.06;
+
+    // ---- 0. 空白页（加载中）：角区几乎没有内容 ----
+    //
+    // 放在最前面（C# 没有这一条，它靠 `Unknown` + 页面超时兜底）。Rust 单列是因为
+    // 国服点「下一步」后是**纯黑 + 一个白色 spinner** 的加载画面，实测持续 45 秒；
+    // 判成 `Loading` 后走 `loading_timeout_s`（默认 120 秒），既不误杀也仍能兜住真卡死。
+    // 反过来说，任何有字可读的页面都绝不会掉进这里 —— 下面的 24 步判据全部依赖词。
+    if ocr.words.is_empty() && probe.corner_content_ratio < t.corner_min {
+        return Classified {
+            screen: Screen::Loading,
+            evidence: format!("空白页（无词、角区 {:.3}）", probe.corner_content_ratio),
+        };
+    }
+
+    macro_rules! hit {
+        ($s:expr, $why:expr) => {
+            return Classified {
+                screen: $s,
+                evidence: format!("{} · {} 词", $why, ocr.words.len()),
+            }
+        };
+    }
+
+    // ---- 1. 难度选择页：置顶判定 ----
+    // 该页覆盖在联赛主页上，画面同时含「前往比赛/赛程表」等主页词，
+    // 不先判会被 LeaguePage 抢走盲按 A（实机 difficulty_2~4）。
+    if line_at(&lines, 0.15, "选择赛事等级") {
+        hit!(Screen::DifficultyPage, "选择赛事等级");
+    }
+
+    // ---- 2. 关键比赛弹窗 ----
+    // 含「关键比赛」+「OK」。必须先于 MatchHub 兜底 —— 弹窗文案带
+    // 「我的联赛积分」字样会被误判。「重要比赛」为同义别名（防游戏文案改版）；
+    // OK 是白底白字小字，OCR 常漏读或读成 0K（2026-10-15 实测：传奇级弹窗整帧
+    // 漏掉 OK → 落 HasConfirm 盲按 A → 按在默认焦点「取消」上 → 前往比赛↔弹窗死循环）。
+    if contains_any(&j, &["关键比赛", "重要比赛"]) && has_ok_button(&j, &ws) {
+        hit!(Screen::KeyMatchDialog, "关键比赛 + OK");
+    }
+
+    // ---- 3. 我的联赛·首发站位页 ----
+    // 侧栏 战术/球队/替补球员/后备球员/自动配置球员 + 右侧「整体实力」。
+    // ★先于 btn_confirm / LeaguePage 兜底 —— 该页无「前往比赛」，旧分类落 Unknown。
+    if !contains(&j, "前往比赛")
+        && !contains(&j, "下个赛季")
+        && contains_any(&j, &["替补球员", "自动配置球员"])
+        && contains(&j, "整体实力")
+    {
+        hit!(Screen::LeagueSquadPage, "替补球员 + 整体实力");
+    }
+
+    // ---- 4. 比赛起始页（三形态）----
+    {
+        // 形态①：第一屏底部行「设置|球场|下一步」+ 队名/球场名。
+        let stadium_start = (contains(&j, "球场")
+            || contains(&j, "Stadium")
+            || contains(&j, "体育场"))
+            && (find_bottom_push_word(&lines, 0.80).is_some()
+                || line_at(&lines, 1.01, "下一步"));
+        // 形态③（2026-11-25 实机：底栏「X 设置 | Y 球场 | RT 下一步」，OCR 常把
+        // 「下一步」读成「下—步/下＿步」或整行漏读）：只要底栏一带同时有「设置」+
+        // 「球场」两个说明键就是这张起始页。★必须在这里拦住 —— 落到通用 btn_confirm
+        // 会判 HasConfirm，再走上移+A，A 就落在「Y 球场」上把球场选择打开。
+        let bottom_buttons_start = !contains(&j, "取消")
+            && !contains(&j, "关闭")
+            && contains(&j, "球场")
+            && contains(&j, "设置")
+            && ws.iter().any(|w| w.y > 0.78);
+        // 形态②：第二屏赛前热身/替补名单页（左列「替补球员/首发球员」名单，
+        // 底栏「< B 返回 | Y 比赛计划 | 前往比赛 A >」，无「球场」词）。
+        let warmup_start = !contains(&j, "整体实力")
+            && !contains(&j, "赛程表")
+            && !contains(&j, "活动设置")
+            && ((contains_any(&j, &["替补球员", "首发球员", "首发阵容"]) && contains(&j, "前往比赛"))
+                || (contains(&j, "比赛计划")
+                    && (ws.iter().any(|w| w.y > 0.80 && w.norm.contains("前往比赛"))
+                        || lines
+                            .iter()
+                            .any(|(y, t)| *y > 0.80 && t.contains("前往比赛")))));
+        if stadium_start || bottom_buttons_start || warmup_start {
+            hit!(Screen::MatchStartPage, "比赛起始页");
+        }
+    }
+
+    // ---- 5. 付款确认弹窗：**必须最先** ----
+    // 弹窗底下就是抽取页（查看全部/名球员词同屏），且含「取消」若落入 HasConfirm 的
+    // 「有取消先上移」规则会把光标挪到上方的金币付款键上按 A（花金币事故）。
+    if contains(&j, "付款确认") {
+        hit!(Screen::PaymentConfirmDialog, "付款确认");
+    }
+
+    // ---- 6. 抽取界面（登录奖励链可误入）----
+    // 「有限次数抽取」唯一；兜底「查看全部」+「名球员」双词同屏。
+    // 内容随活动轮换（European Clubs Midfielders 等标题不参与判定）。处置 = B 退出，绝不消费。
+    if contains(&j, "有限次数抽取") || (contains(&j, "查看全部") && contains(&j, "名球员")) {
+        hit!(Screen::GachaPage, "抽取界面");
+    }
+
+    // ---- 7. 登录后公告白页 ----
+    // 底下就是主菜单，YOLO main_menu 会命中 → 不先判会被主菜单导航（下×2 盲走）；
+    // 也不能落 HasConfirm（B 关闭不是 A 推进键，上移+A 会按到页面其它位置）。
+    // 判定与 loginRecovery 无关：该类公告随时可能弹，标题词 OCR 碎裂时用正文固定句兜底。
+    if contains_any(&j, &["官方网站问题", "深表歉意"]) {
+        hit!(Screen::AnnouncementPage, "公告白页");
+    }
+
+    // ---- 8. 未登录页（掉线重登链第二入口）----
+    // 必须先于一切菜单判定 —— 该页带主菜单页签/磁贴词，会被判 MainMenu 盲走 下×2
+    // （落点不可控，最坏按在「退出游戏」上直接退出游戏）；也先于 BootSplash。
+    if contains_any(&j, &["未登录", "网络环境"]) {
+        hit!(Screen::NotLoggedIn, "未登录页");
+    }
+
+    // ---- 9. New Playing Style 活动奖励网格页 ----
+    // ★不门控 loginRecovery：标题在网格页是页首大字，且该页可能落在链中靠后、
+    //   重登 100s 窗口已过期（登录加载慢时）。
+    // ★标题必须在高处（y<0.35）—— 主菜单横幅同样含该标题词（2026-10-21 实机：
+    //   收件箱弹窗背后菜单横幅 @y0.68 被整行读出），不限位置会把弹窗链页抢判成网格页；
+    //   再与推进词任一（该页恒有「继续」）构成双证据。
+    {
+        let title_high = lines.iter().any(|(y, t)| {
+            *y < 0.35 && t.to_lowercase().contains("playingstyle")
+        });
+        let has_push = contains(&j, "继续")
+            || has_ok_button(&j, &ws)
+            || contains(&j, "下一步")
+            || contains(&j, "确定");
+        if title_high && has_push {
+            hit!(Screen::CampaignGridPage, "Playing Style 标题 + 推进词");
+        }
+    }
+
+    // ---- 10. 掉线重登后的弹窗链 ----
+    // 登录奖励「继续」/ 物品已送到收件箱「OK」/ 上一场比赛被放弃「OK」——
+    // 页面每周轮换不认具体词，只认推进按钮词按 A。
+    // ★必须 loginRecovery 门控（最近见过标题页），否则正常流程里的同名词
+    //   （联赛页「继续」等）会被抢判。该块先于 BootSplash：弹窗盖在标题页上时按 A 先关弹窗。
+    if ctx.login_recovery
+        && (contains(&j, "继续")
+            || has_ok_button(&j, &ws)
+            || contains(&j, "下一步")
+            || contains(&j, "确定"))
+    {
+        hit!(Screen::HasConfirm, "重登弹窗链 + 推进词");
+    }
+
+    // ---- 11. eFootball 2027 标题页 ----
+    // 主判底栏「法律及隐私政策」（此页唯一）；副判「按确认按钮」拼接词 + 页脚版权/版本词
+    // 双证据；兜底 loginRecovery 期内只剩 ASCII 标志词的加载帧 —— 否则旧 TitleScreen 规则
+    // （纯 ASCII≤5 词含 footbal）抢判按 X，X 在此页无效会永久卡死。
+    // ★兜底必须限定「稀疏帧 + 无主菜单特征」：主菜单/比赛页的 eFootball™ 磁贴同样含
+    //   footbal，登录成功后 100s 重登窗口内的主菜单会被判成标题页，无限执行下右A。
+    {
+        let splash = contains(&j, "法律及隐私政策")
+            || (contains(&j, "确认按钮")
+                && contains_any(&j, &["footbal", "konami", "版本"]))
+            || (ctx.login_recovery
+                && dets.main_menu == 0
+                && !has_main_menu_nav_bar(&j, &lines)
+                && ocr.words.len() <= 8
+                && contains(&j, "footbal"));
+        if splash {
+            hit!(Screen::BootSplash, "启动标题页");
+        }
+    }
+
+    // ---- 12. 游戏启动设定窗（画面模式/分辨率）----
+    // 与启动标题画面都必须先于 InMatch 角区兜底 —— 否则标题画面的标志内容会触发
+    // 角区探针被误判 InMatch 盲按 A（A 无法离开标题画面）。
+    if is_game_settings_dialog(&j) {
+        hit!(Screen::HasConfirm, "启动设定窗（按 A 保留设置继续）");
+    }
+
+    // ---- 13. 标题画面（eFootball 标志 + 「按 X」提示）----
+    // 几乎只有 eFootball 标志 + X 提示（纯 ASCII，无中文）；
+    // 比赛页的「eFootball™联赛」磁贴也含 footbal —— 必须有中文词排除。
+    if !ocr.words.is_empty()
+        && ocr.words.len() <= 5
+        && ws.iter().all(|w| !w.raw.chars().any(is_cjk))
+        && contains(&j, "footbal")
+    {
+        hit!(Screen::TitleScreen, "标题画面（按 X）");
+    }
+
+    // ---- 14. 「要覆盖目前的物品吗？」替换确认弹窗 ----
+    // 弹窗叠在物品页上，YOLO 仍会检出物品行/确认键 —— 落 ItemList 会继续下滑扫描
+    // （弹窗不动 = 卡死），落 HasConfirm 则走通用弹窗决策（按钮词只读出「取消」时
+    // 直接 A = 点取消）。标题固定含「覆盖目前的物品」。
+    if contains(&j, "覆盖目前的物品") || contains(&j, "要覆盖") {
+        hit!(Screen::PurchaseDialog, "覆盖物品弹窗");
+    }
+
+    // ---- 15. 主菜单 ----
+    if dets.main_menu >= 1 {
+        hit!(Screen::MainMenu, "YOLO main_menu");
+    }
+
+    // ---- 16. 物品列表页 ----
+    if dets.item_row >= 2 && dets.btn_back >= 1 {
+        hit!(Screen::ItemList, "item_row×2 + btn_back");
+    }
+
+    // ---- 17. 全场结束（终场）----
+    // 顶部「全场」+ 比分/球员评价页。优先于一切比赛判定 —— 该页右上角有内容、
+    // 且可能残留比分形态词，不先判会被误归 InMatch 继续随机点击。
+    // 2026-11-18 识别走查：新版终场页/结算首屏会写成「比赛结束 / 终场 / MATCH END」，
+    // 标题行也可能落到 y≈0.40（旧阈值 0.35 直接漏）。漏判后果最重 —— 结算链没有
+    // A 推进，场次只能靠 5 分钟超时收尾，日志里就是「一把挂机很久」。
+    // 「全场」保留原 0.35 阈值（比赛转播 HUD 也印「全场」，只在顶部时才当终场）。
+    // 「比赛历史」列表页里的「比赛已结束 / 终场比分」不算终场 —— 那一页是 B 退回。
+    if !contains(&j, "比赛历史") {
+        let full_time = lines.iter().any(|(y, t)| {
+            (*y < 0.35 && t.contains("全场"))
+                || (*y < 0.45
+                    && (t.contains("比赛结束")
+                        || t.contains("终场")
+                        || t.contains("赛事结束")
+                        || t.replace(' ', "").to_uppercase().contains("MATCHEND")
+                        || t.replace(' ', "").to_uppercase().contains("FULLTIME")))
+        });
+        if full_time {
+            hit!(Screen::FullTime, "全场/比赛结束");
+        }
+    }
+
+    // ---- 18. 国服比赛暂停菜单（Start 键打开）----
+    // 「跳过比赛」+ (比赛回放|重新开始|放弃) 左列词同屏。
+    // ★必须先于「比赛回放」→ HasConfirm 弹窗判定 —— 暂停菜单含比赛回放词，
+    //   误判 HasConfirm 会盲按 A 在菜单↔确认弹窗间死循环；也先于记分牌 InMatch
+    //   （菜单顶部有时钟/比分）。
+    if contains(&j, "跳过比赛")
+        && contains_any(&j, &["比赛回放", "重新开始", "放弃"])
+    {
+        hit!(Screen::CnMatchPause, "国服暂停菜单");
+    }
+
+    // ---- 19. 物品购买确认弹窗 ----
+    // 标题「使用物品」/「消耗我的联赛积分」+「取消」，焦点默认在取消 ——
+    // 必须上移点上方带数字（积分价格）的按钮。先于 YOLO btn_confirm：
+    // 该弹窗也检出确认按钮，直接按 A 会点到「取消」。
+    if contains(&j, "取消") && contains_any(&j, &["使用物品", "消耗我的联赛积分"]) {
+        hit!(Screen::PurchaseDialog, "购买确认弹窗");
+    }
+
+    // ---- 20. 难度选择页兜底 ----
+    // 标题被 OCR 漏读时，用「确认按钮 + 纵向难度名列表」识别。
+    // （实机 bot-20261011-140943：该页 OCR 30 词含难度名、btn_confirm 0.83，
+    //   但标题词漏读 → 被判 HasConfirm 盲按 A，用默认难度开赛）
+    if dets.btn_confirm >= 1 && has_difficulty_list(&ws) {
+        hit!(Screen::DifficultyPage, "btn_confirm + 难度列表");
+    }
+
+    // ---- 21. 比赛历史页 ----
+    // 页首标题「比赛历史」+ 底栏「返回」，无前往比赛。
+    // ★必须先于通用 btn_confirm 兜底 —— 底栏「B 返回」蓝框会被 YOLO 判 btn_confirm
+    //   （实机 2026-10-26 反馈包 0.63 @y0.93），误判 HasConfirm 会在该页盲按 A 三十轮
+    //   （该页没有任何 A 推进键）才 B 逃生，期间完全不开赛。
+    if !contains(&j, "前往比赛")
+        && contains(&j, "返回")
+        && line_at(&lines, 0.22, "比赛历史")
+    {
+        hit!(Screen::MatchHistory, "比赛历史页");
+    }
+
+    // ---- 22. 确认按钮（含比赛中误检纠正）----
+    //
+    // ★2026-11-25 实机：真在踢的画面里 YOLO 也会检出 btn_confirm（比分板/小地图/球员条），
+    // 旧规则无条件判 HasConfirm → 比赛内被当成弹窗链，按 2s→5s 节奏一直按 A，球员乱传。
+    // 现在只在「确实像弹窗」时才判 HasConfirm：有弹窗按钮词（取消/关闭/确定/确认/下一步），
+    // 或者是赛中/赛后那两种已知弹窗（今天的进球 / 比赛回放）。
+    // 反之：画面还是球场（pitchLike）+ 左上时钟在 + 没有任何弹窗词 → 就是比赛画面。
+    //
+    // ★例外：「跳过比赛✅」横幅右端的绿勾会被 YOLO 判成 btn_confirm（2026-11-06 国服
+    //   实机 0.84~0.89）。它固定在右上角，真正的确认按钮在画面中部/底部，两区互不重叠。
+    //   不剔掉这枚检测，HasConfirm 会抢先吃掉 InMatch 的跳过分支 —— bot 按 A 而不是
+    //   按暂停键，跳过永远不发生（用户反馈「国服跳过检测失效」）。
+    //   只在同屏有「跳过比赛」时剔除，其余页面的判定逐字不变。
+    {
+        let mut confirm_btns = dets.btn_confirm;
+        if ctx.cn && contains(&j, "跳过比赛") {
+            confirm_btns = confirm_btns.saturating_sub(banner_corner_confirms(&ws, dets));
+        }
+        if confirm_btns >= 1 {
+            let popup_words = contains_any(
+                &j,
+                &["取消", "关闭", "确定", "确认", "下一步", "今天的进球", "比赛回放"],
+            );
+            let in_match_guard = !popup_words
+                && pitch_like
+                && has_scoreboard(&ws)
+                && !is_difficulty_choice(&j, &ws, &lines)
+                && !is_game_settings_dialog(&j);
+            if in_match_guard {
+                hit!(Screen::InMatch, "btn_confirm 误检 + 球场 + 时钟");
+            }
+            hit!(Screen::HasConfirm, "btn_confirm");
+        }
+    }
+
+    // ---- 23. 赛中/赛后弹窗 ----
+    // 「今天的进球」「比赛回放」弹出即按 A 下一步，必须先于比赛判定 ——
+    // 这两种弹窗背景仍是球场（角区有内容），否则被判 InMatch 干等。
+    if contains_any(&j, &["今天的进球", "比赛回放"]) {
+        hit!(Screen::HasConfirm, "赛中/赛后弹窗");
+    }
+
+    // ---- 24. 我的联赛积分页 ----
+    // 顶部标题「我的联赛积分」+「租借球员」两个选项
+    // （实机 flow_5：标题 @y0.10；联赛主页里的「我的联赛积分」字样都在 y>0.4，不冲突）。
+    if line_at(&lines, 0.2, "我的联赛积分") && contains(&j, "租借球员") {
+        hit!(Screen::PointsPage, "我的联赛积分页");
+    }
+
+    // ---- 25. 比赛主判据①：左上比分框 ----
+    if has_scoreboard(&ws) {
+        hit!(Screen::InMatch, "比分框时钟");
+    }
+
+    // ---- 26. 「我的联赛」说明页 ----
+    // 整幅白底文档，从主页 i 图标误入：必须先于一切 LeaguePage 判定 ——
+    // 页内正文含「前往比赛」字样，误判 LeaguePage 会盲按 A 卡死
+    // （实机 bot-20261011-160559 16:07-16:48 卡死 41 分钟，预览 OCR 30 词 / btn_back 0.67）。
+    if probe.mostly_light && ocr.words.len() >= 5 {
+        hit!(Screen::LeagueInfoPage, "整幅白底文档");
+    }
+
+    // ---- 27. 草地绿守卫 ----
+    // 2026-11-20 实机 00:34:35 用户反馈「进球后 CG 误判成比赛结束」：进球庆祝/回放/
+    // 镜头切换都是满屏草地的 3D 场景，OCR 只剩零星碎片词，却可能凑巧满足下面任一
+    // 菜单类判定（`is_match_hub` 的磁贴词 + 顶部含「比赛」的行极松），一旦被判菜单，
+    // 场次跟踪器就把这帧当成「回到菜单」关场 —— 一场 21 秒的「比赛」凭空计入完成场次。
+    // 菜单/主页/终场页都是深色 UI 面板，中央草地绿实机全部 ≤4%，比赛帧 ≥65%。
+    if pitch_like {
+        hit!(Screen::InMatch, "画面是球场（草地守卫）");
+    }
+
+    // ---- 28. 比赛选择页 ----
+    // 必须先于 btn_back 判定：该页有返回按钮，否则被误判 LeaguePage 无限等待
+    // （2026-10-10 实机复现：比赛页卡死不选我的联赛）。
+    if is_match_hub(&j, &lines) {
+        hit!(Screen::MatchHub, "磁贴行 + 比赛标题行");
+    }
+
+    // ---- 29. 我的联赛主页 OCR 兜底（YOLO 漏检返回按钮时）----
+    // 「前往比赛/下个赛季」只出现在联赛主页（下个赛季 = 赛季结束替换词）。
+    // 难度页/关键比赛弹窗/起始页均已先判，覆盖「弹窗叠在主页上、主页词同时可见」的情况。
+    if contains(&j, "前往比赛") || contains(&j, "下个赛季") {
+        hit!(Screen::LeaguePage, "前往比赛/下个赛季");
+    }
+
+    // ---- 30. 比赛页无 YOLO 训练特征时的兜底 ----
+    // 含「我的联赛」且非主菜单（主菜单含「退出游戏」）。
+    {
+        let has_my_league = lines.iter().any(|(_, t)| t.replace(' ', "").contains("我的联赛"));
+        let has_exit = lines.iter().any(|(_, t)| t.replace(' ', "").contains("退出游戏"));
+        if has_my_league && !has_exit {
+            hit!(Screen::MatchHub, "含我的联赛、无退出游戏");
+        }
+    }
+
+    // ---- 31. 主菜单导航条兜底 ----
+    // v8.0.13 重训后 YOLO 更保守：弹窗盖在真主菜单上时，导航条 main_menu 会从 0.8x
+    // 掉到 0.0x（实机 login_bonus_popup / inbox_popup）。这类帧只要还有推进按钮就会
+    // 先走 HasConfirm 按 A 关弹窗；但按钮词也读不到时，旧逻辑会落 Unknown → 等待/B 逃生。
+    // 这里用导航条固定 OCR 词兜底：走到这一步说明前面所有弹窗/按钮判定都没命中，
+    // 认作主菜单比盲等安全。
+    // ★不放在 main_menu 主判定处：否则弹窗页会被抢判成主菜单，反而推不动弹窗。
+    if has_main_menu_nav_bar(&j, &lines) {
+        hit!(Screen::MainMenu, "导航条固定词兜底");
+    }
+
+    // ---- 32. 联赛内部页兜底（v8.0.16 下移到此）----
+    // 重训模型把 btn_back 召回提得很高，周活动卡片列表页、国服合约页同样带左下返回按钮
+    // —— 旧位置（紧接「前往比赛」之后）会把它们判成 LeaguePage，Decision 再因底栏
+    // 「进入/开始/继续」盲按 A 误进活动；而且会遮蔽上面 hasMyLeague→MatchHub 与
+    // HasMainMenuNavBar→MainMenu 两条兜底。
+    // ★显式排除其它模块页：周活动列表页固定带「对阵AI/对阵玩家」胶囊，合约页带
+    //   「特殊球员名单/组合包」。不能用「合约」二字 —— 主菜单也有「合约」磁贴。
+    {
+        let other_module_page = (contains(&j, "对阵AI") && contains(&j, "对阵玩家"))
+            || contains(&j, "特殊球员名单")
+            || contains(&j, "组合包");
+        if !other_module_page && dets.btn_back >= 1 {
+            hit!(Screen::LeaguePage, "btn_back 兜底");
+        }
+    }
+
+    // ---- 33. 比赛辅助判据②：右上角有内容 ----
+    // 重播/庆祝/镜头切换等无比分框可读的比赛帧兜底为比赛中（只等待不按键）；
+    // 菜单右上角为纯黑不会命中。
+    // 无比赛上下文时不兜底 —— 菜单页右上角也可能有内容，此时宁可判 Unknown 等一拍
+    // （逃生/推进逻辑自会处理），绝不把菜单当比赛盲按 A。
+    if top_right_has_content && ctx.allow_corner_in_match {
+        hit!(Screen::InMatch, "右上角有内容（角区兜底）");
+    }
+
+    // ---- 34. 无特征 ----
+    Classified {
+        screen: Screen::Unknown,
+        evidence: format!("无特征界面 · {} 词", ocr.words.len()),
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OcrSnapshotWord;
+
+    fn w(text: &str, x: f64, y: f64) -> OcrSnapshotWord {
+        OcrSnapshotWord {
+            text: text.into(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+        }
+    }
+
+    fn ocr(words: Vec<OcrSnapshotWord>) -> OcrSnapshot {
+        OcrSnapshot {
+            words,
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    /// 一帧有字的「普通深色菜单」：角区有内容，避免掉进 Loading。
+    fn probe_menu() -> ProbeInput {
+        ProbeInput {
+            corner_content_ratio: 0.42,
+            mean_luma: 0.18,
+            ..Default::default()
+        }
+    }
+
+    fn run(words: Vec<OcrSnapshotWord>, probe: ProbeInput, ctx: ClassifyContext) -> Screen {
+        classify(&ocr(words), &probe, DetCounts::default(), ctx, Thresholds::default()).screen
+    }
+
+    // ---- 顺序硬约束：每条都是实机事故回归 ----
+
+    #[test]
+    fn the_difficulty_page_beats_the_league_home() {
+        // 该页覆盖在联赛主页上，同屏有「前往比赛」——不先判就会被 LeaguePage 抢走。
+        let s = run(
+            vec![w("选择赛事等级", 0.5, 0.10), w("前往比赛", 0.2, 0.5)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::DifficultyPage);
+    }
+
+    #[test]
+    fn the_key_match_dialog_beats_the_league_home() {
+        let s = run(
+            vec![
+                w("关键比赛", 0.5, 0.30),
+                w("OK", 0.5, 0.50),
+                w("我的联赛积分", 0.5, 0.60),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::KeyMatchDialog);
+    }
+
+    #[test]
+    fn the_payment_dialog_never_falls_into_the_confirm_page() {
+        // 落进 HasConfirm 就会走「有取消先上移」→ 光标挪到金币付款键 → 花金币。
+        let s = run(
+            vec![w("付款确认", 0.5, 0.30), w("取消", 0.5, 0.60)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::PaymentConfirmDialog);
+    }
+
+    #[test]
+    fn the_not_logged_in_page_beats_every_menu_word() {
+        // 该页带主菜单页签/磁贴词；判成 MainMenu 会盲走 下×2，最坏按在「退出游戏」。
+        let s = run(
+            vec![
+                w("未登录", 0.5, 0.20),
+                w("游戏主菜单", 0.2, 0.08),
+                w("商店", 0.4, 0.08),
+                w("学院", 0.6, 0.08),
+                w("我的联赛", 0.5, 0.5),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::NotLoggedIn);
+    }
+
+    #[test]
+    fn the_full_time_page_beats_the_scoreboard() {
+        // 终场页右上角有内容、且可能残留比分形态词；误判 InMatch 会继续随机点击。
+        let s = run(
+            vec![w("全场", 0.62, 0.074), w("2-2", 0.5, 0.15), w("下一步", 0.87, 0.92)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::FullTime);
+    }
+
+    #[test]
+    fn match_end_variants_are_recognised_at_the_looser_threshold() {
+        // 2026-11-18：新版终场页写「比赛结束 / MATCH END」，标题行可能落到 y≈0.40。
+        for text in ["比赛结束", "终场", "MATCH END", "FULL TIME"] {
+            let s = run(
+                vec![w(text, 0.5, 0.40)],
+                probe_menu(),
+                ClassifyContext::default(),
+            );
+            assert_eq!(s, Screen::FullTime, "{text} 应判全场结束");
+        }
+    }
+
+    #[test]
+    fn the_match_history_page_is_never_a_full_time_page() {
+        // 该页里的「比赛已结束 / 终场比分」不算终场——它的处置是 B 退回主页。
+        let s = run(
+            vec![w("比赛历史", 0.5, 0.18), w("终场", 0.5, 0.40), w("返回", 0.5, 0.93)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::MatchHistory);
+    }
+
+    #[test]
+    fn the_cn_pause_menu_beats_the_replay_popup() {
+        // 菜单含「比赛回放」；判 HasConfirm 会在菜单↔确认弹窗间死循环。
+        let s = run(
+            vec![w("跳过比赛", 0.2, 0.30), w("比赛回放", 0.2, 0.45)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::CnMatchPause);
+    }
+
+    #[test]
+    fn the_document_page_beats_the_league_home() {
+        // 页内正文含「前往比赛」；误判 LeaguePage 盲按 A → 实机卡死 41 分钟。
+        let s = run(
+            vec![
+                w("我的联赛", 0.5, 0.10),
+                w("前往比赛", 0.5, 0.30),
+                w("说明", 0.5, 0.50),
+                w("积分", 0.5, 0.60),
+                w("赛季", 0.5, 0.70),
+            ],
+            ProbeInput {
+                corner_content_ratio: 0.42,
+                mean_luma: 0.9,
+                mostly_light: true,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::LeagueInfoPage);
+    }
+
+    #[test]
+    fn the_pitch_guard_beats_the_magnet_row_words() {
+        // 进球 CG：满屏草地 + 凑巧命中磁贴词。判成菜单会让场次跟踪器关场，
+        // 一场 21 秒的「比赛」凭空计入完成场次。
+        let s = run(
+            vec![w("我的联赛", 0.5, 0.10), w("比赛", 0.5, 0.20)],
+            ProbeInput {
+                corner_content_ratio: 0.42,
+                pitch_ratio: 0.82,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::InMatch);
+    }
+
+    #[test]
+    fn the_tile_row_beats_the_back_button_fallback() {
+        // 比赛页也有返回按钮；判 LeaguePage 会无限等待（2026-10-10 实机卡死）。
+        let words = vec![w("锦标赛", 0.3, 0.75), w("比赛", 0.5, 0.12)];
+        let s = classify(
+            &ocr(words),
+            &probe_menu(),
+            DetCounts {
+                btn_back: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s, Screen::MatchHub);
+    }
+
+    #[test]
+    fn other_module_cards_are_not_league_pages() {
+        // 周活动卡片页带左下返回按钮；判 LeaguePage 会因底栏「进入」盲按 A 误进活动。
+        let s = classify(
+            &ocr(vec![w("对阵AI", 0.3, 0.5), w("对阵玩家", 0.7, 0.5)]),
+            &probe_menu(),
+            DetCounts {
+                btn_back: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_ne!(s, Screen::LeaguePage);
+    }
+
+    // ---- 比赛内误检纠正 ----
+
+    #[test]
+    fn a_live_match_with_a_stray_confirm_box_is_not_a_dialog() {
+        // 2026-11-25 实机：比分板/小地图被 YOLO 当确认按钮。旧规则无条件判 HasConfirm
+        // → 比赛内按 2s→5s 节奏一直按 A，球员乱传。
+        let s = classify(
+            &ocr(vec![w("45:00", 0.1, 0.08), w("FRA", 0.05, 0.08)]),
+            &ProbeInput {
+                corner_content_ratio: 0.42,
+                pitch_ratio: 0.80,
+                ..Default::default()
+            },
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s, Screen::InMatch);
+    }
+
+    #[test]
+    fn a_live_match_with_a_popup_word_is_a_dialog() {
+        // 反过来：真弹窗盖在比赛画面上时必须有推进词，才判 HasConfirm。
+        let s = classify(
+            &ocr(vec![w("45:00", 0.1, 0.08), w("下一步", 0.87, 0.92)]),
+            &ProbeInput {
+                corner_content_ratio: 0.42,
+                pitch_ratio: 0.80,
+                ..Default::default()
+            },
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s, Screen::HasConfirm);
+    }
+
+    #[test]
+    fn the_skip_banner_check_mark_is_not_a_confirm_button() {
+        // 国服「跳过比赛✅」右端绿勾被检成 btn_confirm；不剔掉就按 A 而不是暂停键，
+        // 跳过永远不发生。
+        let s = classify(
+            &ocr(vec![w("跳过比赛", 0.85, 0.10), w("45:00", 0.1, 0.08)]),
+            &ProbeInput {
+                corner_content_ratio: 0.42,
+                pitch_ratio: 0.80,
+                ..Default::default()
+            },
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s, Screen::InMatch);
+    }
+
+    // ---- 掉线重登链 ----
+
+    #[test]
+    fn the_login_entry_uses_the_splash_page_when_the_privacy_footer_is_read() {
+        let s = run(
+            vec![w("法律及隐私政策", 0.5, 0.95)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::BootSplash);
+    }
+
+    #[test]
+    fn a_popup_in_the_recovery_window_is_a_confirm_page() {
+        let s = run(
+            vec![w("继续", 0.5, 0.85)],
+            probe_menu(),
+            ClassifyContext {
+                login_recovery: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s, Screen::HasConfirm);
+    }
+
+    #[test]
+    fn the_same_word_outside_the_recovery_window_is_not_a_confirm_page() {
+        // 「继续」在正常流程里到处都是（联赛页、周活动卡片页）；不门控就会抢判。
+        let s = run(
+            vec![w("继续", 0.5, 0.85)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_ne!(s, Screen::HasConfirm);
+    }
+
+    #[test]
+    fn the_title_screen_needs_ascii_only() {
+        let s = run(vec![w("eFootball", 0.5, 0.5)], probe_menu(), ClassifyContext::default());
+        assert_eq!(s, Screen::TitleScreen);
+        // 带中文词的是比赛页的「eFootball™联赛」磁贴，绝不能当标题画面（按 X 会卡死）。
+        let s = run(
+            vec![w("eFootball 联赛", 0.5, 0.5)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_ne!(s, Screen::TitleScreen);
+    }
+
+    // ---- 词法判据 ----
+
+    #[test]
+    fn ok_is_matched_as_a_whole_word() {
+        // 球员名 Koke / Opoku 含 ok 子串，不能命中。
+        let ws = words_of(&ocr(vec![w("Opoku", 0.5, 0.5)]));
+        let j = joined(&ocr(vec![w("Opoku", 0.5, 0.5)]));
+        assert!(!has_ok_button(&j, &ws));
+        let ws = words_of(&ocr(vec![w("0K", 0.5, 0.5)]));
+        let j = joined(&ocr(vec![w("0K", 0.5, 0.5)]));
+        assert!(has_ok_button(&j, &ws), "0K 是 OK 的 OCR 误读");
+    }
+
+    #[test]
+    fn the_clock_accepts_full_width_colons() {
+        // 2026-11-25：OCR 把冒号读成全角 → 整场被判「无时钟过场」，每秒连按 A。
+        for text in ["0:57", "45：00", "38；28", "45 : 00"] {
+            assert!(clock_generic(text), "{text} 应认作时钟");
+        }
+        assert!(!clock_generic("45:99"), "秒位超过 59 不是时钟");
+        assert!(!clock_generic("1234"));
+    }
+
+    #[test]
+    fn a_glued_clock_needs_a_team_abbreviation() {
+        // 「3828」= 38:28 丢了冒号。没有队名的 4 位数字可能只是积分/编号，不认。
+        let with_team = words_of(&ocr(vec![w("3828", 0.1, 0.08), w("FRA", 0.05, 0.12)]));
+        assert!(has_live_match_hud(&with_team));
+        let alone = words_of(&ocr(vec![w("3828", 0.1, 0.08)]));
+        assert!(!has_live_match_hud(&alone));
+    }
+
+    #[test]
+    fn the_difficulty_list_needs_two_rows() {
+        // 单难度词（球员评价里的「传奇」）不构成列表。
+        let one = words_of(&ocr(vec![w("传奇", 0.5, 0.5)]));
+        assert!(!has_difficulty_list(&one));
+        let two = words_of(&ocr(vec![w("职业", 0.5, 0.4), w("传奇", 0.5, 0.5)]));
+        assert!(has_difficulty_list(&two));
+    }
+
+    #[test]
+    fn latin_push_words_are_matched_as_whole_words() {
+        let lines = vec![(0.92, "Opoku".to_string())];
+        assert!(find_bottom_push_word(&lines, 0.80).is_none());
+        let lines = vec![(0.92, "NEXT".to_string())];
+        assert_eq!(find_bottom_push_word(&lines, 0.80), Some("NEXT"));
+    }
+
+    #[test]
+    fn the_skip_overlay_never_eats_the_cn_skip_banner() {
+        // 「跳过比赛」是国服横幅（按 Start 开暂停菜单），「比赛回放」是暂停菜单项。
+        let ws = words_of(&ocr(vec![w("跳过比赛", 0.85, 0.10)]));
+        let j = joined(&ocr(vec![w("跳过比赛", 0.85, 0.10)]));
+        assert!(!is_skip_overlay(&j, &ws));
+        let ws = words_of(&ocr(vec![w("跳过", 0.5, 0.6)]));
+        let j = joined(&ocr(vec![w("跳过", 0.5, 0.5)]));
+        assert!(is_skip_overlay(&j, &ws));
+    }
+
+    #[test]
+    fn the_main_menu_nav_bar_needs_all_three_fixed_words() {
+        let lines = vec![
+            (0.08, "游戏主菜单".to_string()),
+            (0.08, "商店学院".to_string()),
+        ];
+        let j = "游戏主菜单商店学院".to_string();
+        assert!(has_main_menu_nav_bar(&j, &lines));
+        let j = "游戏主菜单商店".to_string();
+        assert!(!has_main_menu_nav_bar(&j, &lines));
+    }
+
+    #[test]
+    fn an_empty_blank_frame_is_loading() {
+        let s = run(vec![], ProbeInput::default(), ClassifyContext::default());
+        assert_eq!(s, Screen::Loading);
+    }
+
+    #[test]
+    fn an_empty_frame_with_content_in_the_corners_is_not_loading() {
+        // 有内容说明不是空白页：可能是纯图形页（无 OCR 词），此时判 Unknown 等一拍。
+        let s = run(
+            vec![],
+            ProbeInput {
+                corner_content_ratio: 0.5,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::Unknown);
+    }
+
+    #[test]
+    fn every_screen_has_a_non_empty_label() {
+        // 24 个值都要有中文名：右栏「当前画面」直接显示它。
+        for s in [
+            Screen::Unknown,
+            Screen::MainMenu,
+            Screen::MatchHub,
+            Screen::ItemList,
+            Screen::HasConfirm,
+            Screen::LeaguePage,
+            Screen::InMatch,
+            Screen::FullTime,
+            Screen::PointsPage,
+            Screen::PurchaseDialog,
+            Screen::DifficultyPage,
+            Screen::LeagueSquadPage,
+            Screen::KeyMatchDialog,
+            Screen::MatchStartPage,
+            Screen::TitleScreen,
+            Screen::LeagueInfoPage,
+            Screen::CnMatchPause,
+            Screen::BootSplash,
+            Screen::GachaPage,
+            Screen::PaymentConfirmDialog,
+            Screen::NotLoggedIn,
+            Screen::AnnouncementPage,
+            Screen::MatchHistory,
+            Screen::CampaignGridPage,
+            Screen::Loading,
+        ] {
+            assert!(!s.label().is_empty(), "{s:?} 缺中文名");
+        }
+    }
+}

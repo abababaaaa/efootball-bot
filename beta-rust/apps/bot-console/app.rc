@@ -1,0 +1,9 @@
+// 资源脚本：只做一件事 —— 把 app.manifest 以 RT_MANIFEST(id=1) 塞进 exe。
+//
+// 为什么需要它：本程序必须 requireAdministrator（见 app.manifest 里的三条理由）。
+// gpui-ce 自己也会 embed 一个 asInvoker 的 manifest（它的 `windows-manifest`
+// 默认特性），两个 .res 里都有 RT_MANIFEST/1 时，链接器报
+// `.rsrc merge failure: multiple non-default manifests` 并保留其中一个。
+// 所以这里必须验证产物：build 完用 FindResourceW(24) 读出来看
+// requestedExecutionLevel 是哪一档，不能只看编译过没过。
+1 RT_MANIFEST "app.manifest"

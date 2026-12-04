@@ -1,0 +1,1120 @@
+//! 国服「我的联赛」状态机（`CnMyLeagueScenario.cs` 的逐条移植）。
+//!
+//! ## 为什么不能和国际服共用一个状态机
+//!
+//! 国服客户端是手游移植的触屏前端，和国际服至少四处结构性不同，任何一处按国际服
+//! 的写法走都会卡死：
+//!
+//! 1. **主页是页签 + 大卡**（推荐 / 比赛 / 签约 / 商店），我的联赛是「比赛」页签下的
+//!    一张卡。国际服的主菜单是「下×5 → 磁贴定位 → 左×6 → 右×offset」的磁贴行，
+//!    两种版式互不通用。国服的主页导航是固定边：
+//!    上×2（进页签行）→ 左×4（回最左「推荐」）→ 右（「比赛」页签）→ 下（落天梯巅峰赛卡）
+//!    → 右（我的联赛卡）→ A。
+//! 2. **关键比赛有前置预告弹窗**，按钮是「确定 / 取消」而不是 OK，且**选中态是青色**
+//!    （白色 255 只是按钮底色）。共享 `PopupBrain` 的「白底 = 焦点」规则在这里判反了，
+//!    A 每轮都落在下方的「取消」上 —— 实机 2026-11-11 16:20:32 起连 60+ 轮零场次。
+//! 3. **难度页有两个版本**：2026-10-18 旧版（无底行「取消/确认」，A = 勾选、RT = 确定）
+//!    与 2026-11-04 起的新版（国际服同款底行，确认钮 = A 焦点）。只写一套配方必有一种
+//!    版本开不了赛。
+//! 4. **确认键印的是 RT**（2026-11-25 客户改版），A 退成兜底，网页层页面还要后台鼠标。
+//!    这套阶梯在 [`crate::cn_advance`] 里，本模块只负责「什么时候按」。
+//!
+//! ## 反判据：天梯巅峰赛的兜底不能抢走联赛主页
+//!
+//! `PeakLadderBrain` 的「前往比赛 + 比赛记录」兜底与国服我的联赛主页**同构**（国服
+//! 联赛主页的赛程入口就叫「比赛记录」，国际服才是「比赛记录 / 赛季纪录」两个词）。
+//! 不分青红皂白地把它当天梯残留页 B 退，就是 2026-10-17 实机那次「进主页即被退回、
+//! 永远开不了赛」。所以残留页判定必须先过 [`has_peak_ladder_evidence`]（「本周可参赛
+//! 场次」或任意位置的「天梯巅峰赛」字样）。
+
+use bot_engine::decide::{ActionKind, Screen};
+use bot_engine::SideEffect;
+use bot_vision::OcrResult;
+
+use crate::cn_advance;
+use crate::{check_stop, ModuleContext, Scenario, StepOutcome};
+
+/// 引擎一拍的名义间隔。所有毫秒等待都换算成「拍」，与其它模块保持一致。
+const POLL_MS: u32 = 200;
+const fn frames(ms: u32) -> u32 {
+    ms.div_ceil(POLL_MS)
+}
+
+/// 主页导航连续失败几次后暂停。
+const MAX_HOME_ATTEMPTS: u32 = 4;
+/// 残留页 B 退连续失败几次后暂停。
+const MAX_ESCAPE_ATTEMPTS: u32 = 6;
+/// 卡死时的暂停时长（正式版 `return 8000`）。
+const STUCK_PAUSE_MS: u32 = 8000;
+/// 主页导航的等待时长（正式版 `return 3200`）。
+const HOME_NAV_WAIT_MS: u32 = 3200;
+/// 残留页 B 退的等待时长（正式版 `return 2400`）。
+const BACK_WAIT_MS: u32 = 2400;
+/// 关键比赛弹窗每一招的等待时长（正式版 `return 2600`）。
+const POPUP_WAIT_MS: u32 = 2600;
+/// 关键比赛弹窗的阶梯长度：九轮全败就停止并提示手动开赛，绝不无限空按。
+pub const KEY_MATCH_ROUNDS: u32 = 9;
+/// 旧版难度页在无进展时最多试几轮（正式版 `_diffAttempts > 6`）。
+const MAX_LEGACY_DIFF_ATTEMPTS: u32 = 6;
+/// 新版难度页最多试几轮（正式版 `_diffRound > 9`）。
+const MAX_MODERN_DIFF_ROUNDS: u32 = 9;
+/// 新版难度页的 B 逃生轮次（正式版 `DifficultyLegPlan` 返回 null 的两轮）。
+const MODERN_DIFF_BACK_ROUNDS: [u32; 2] = [4, 7];
+/// 确认页连续多少轮无进展就 B 退出自愈（正式版 `streak >= 12 && (streak - 12) % 5 == 0`）。
+const STUCK_CONFIRM_STREAK: u32 = 12;
+
+/// 国服主页导航序列：上×2 归位页签行 → 左×4 回最左「推荐」→ 右进「比赛」页签
+/// → 下（默认焦点落在天梯巅峰赛卡）→ 右（我的联赛卡）→ A。
+///
+/// 正式版原注释：「任意焦点/页签状态皆可达，到头多按无害」—— 每一步都是饱和方向键，
+/// 所以不依赖进入时的焦点位置。
+pub const HOME_NAV: [ActionKind; 10] = [
+    ActionKind::Up,
+    ActionKind::Up,
+    ActionKind::Left,
+    ActionKind::Left,
+    ActionKind::Left,
+    ActionKind::Left,
+    ActionKind::Right,
+    ActionKind::Down,
+    ActionKind::Right,
+    ActionKind::Confirm,
+];
+
+/// 国服天梯巅峰赛的页级判据。只用于「别的模块残留页」，**不含主页底部那张卡**
+/// （主界面底部「天梯巅峰赛」在 y≈0.79，天梯选择页的「天梯巅峰赛-手动/教练」在 y≈0.605，
+/// 教练主页标题「教练天梯巅峰赛」在 y≈0.093 —— 三处都含这四个字，不能只看词存不存在）。
+pub fn is_peak_ladder_mode_select(ocr: &OcrResult) -> bool {
+    ocr.joined_contains("剩余时间") && ocr.contains("天梯巅峰赛")
+}
+
+/// 天梯活动主页：只认「前往比赛 + 比赛记录」，且必须另有天梯专属证据。
+///
+/// 缺了后面那半条判据，国服我的联赛主页（同样有「前往比赛」「比赛记录」）会被抢判成
+/// 天梯主页并 B 退出去。
+pub fn is_peak_ladder_activity_home(ocr: &OcrResult) -> bool {
+    ocr.contains("前往比赛") && ocr.contains("比赛记录") && has_peak_ladder_evidence(ocr)
+}
+
+/// 参赛模式选择弹窗（「请选择参赛模式」/「单场比赛 + 连续比赛」）。
+pub fn is_peak_ladder_mode_dialog(ocr: &OcrResult) -> bool {
+    ocr.joined_contains("请选择参赛模式") || (ocr.contains("单场比赛") && ocr.contains("连续比赛"))
+}
+
+/// 帧内是否有天梯巅峰赛专属证据。
+///
+/// 照 C# `HasPeakLadderEvidence`：场次行「本周可参赛场次」或任意位置的「天梯巅峰赛」字样。
+/// 二者皆无时，`PeakLadderBrain` 的 `ActivityHome` 只可能来自「前往比赛 + 比赛记录」兜底 ——
+/// 那组词与国服我的联赛主页无法区分，不构成天梯证据。
+pub fn has_peak_ladder_evidence(ocr: &OcrResult) -> bool {
+    ocr.joined_contains("本周可参赛场次") || ocr.contains("天梯巅峰赛")
+}
+
+/// 当前帧是否国服主页（顶部页签行「推荐 / 签约 / 商店」同时可读）。
+///
+/// 用页签行而不是「有我的联赛卡」：后者在联赛主页、赛程表、赛后小结上都读得到。
+pub fn is_cn_home(ocr: &OcrResult) -> bool {
+    bot_vision::has_top_tabs(ocr)
+}
+
+/// 国服「关键比赛」预告弹窗判定（实机 2026-11-11 帧）。
+///
+/// 正文固定两段：「即将进行的是关键比赛」/「下一场比赛有固定的赛事等级。你将获得额外的
+/// 我的联赛积分和经验值。」；按钮是「确定 / 取消」。主页与赛程表从不出现这两句，
+/// 固定文案即可安全区分；整句漏读时用「关键比赛 + 中部有确定/取消 按钮词」兜底。
+pub fn is_key_match_popup(ocr: &OcrResult) -> bool {
+    if !ocr.contains("关键比赛") && !ocr.contains("重要比赛") {
+        return false;
+    }
+    if ocr.joined_contains("即将进行的是关键比赛") || ocr.joined_contains("下一场比赛有固定的赛事等级")
+    {
+        return true;
+    }
+    ocr.words.iter().any(|w| {
+        w.y > 0.30
+            && w.y < 0.92
+            && w.x > 0.10
+            && w.x < 0.90
+            && (w.norm().contains("确定") || w.norm().contains("取消"))
+    })
+}
+
+/// 弹窗「确定」按钮词（按钮带 y 0.30~0.92、x 0.10~0.90；同词多枚取字高最大者）。
+pub fn find_key_match_confirm_word(ocr: &OcrResult) -> Option<(f64, f64)> {
+    let mut best: Option<&bot_vision::OcrWord> = None;
+    for w in &ocr.words {
+        if !(w.y > 0.30 && w.y < 0.92 && w.x > 0.10 && w.x < 0.90) {
+            continue;
+        }
+        let t = w.norm();
+        let hit = t.contains("确定") || t.contains("確認") || t.contains("确认") || t.eq("OK");
+        if !hit {
+            continue;
+        }
+        if best.is_none_or(|b| w.h > b.h) {
+            best = Some(w);
+        }
+    }
+    best.map(|w| (w.x, w.y))
+}
+
+/// 难度页所有可读档位，按画面自上而下排序。
+///
+/// 关键比赛的受限难度页只出现高档位若干项（实机 P1：仅「超级球星 + 传奇」两项），
+/// 所以落位一律按**当帧实际项数**算，不能写死七档。
+pub fn detect_difficulty_options(ocr: &OcrResult) -> Vec<String> {
+    const LEVELS: [&str; 7] = ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+    let mut found: Vec<(String, f64)> = Vec::new();
+    for name in LEVELS {
+        if let Some(w) = ocr.words.iter().find(|w| w.norm().contains(name)) {
+            found.push((name.to_string(), w.y));
+        }
+    }
+    found.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    found.into_iter().map(|(n, _)| n).collect()
+}
+
+/// 某个难度词在 OCR 里的 (中心 x, 中心 y, 宽, 高)。
+fn level_word(ocr: &OcrResult, name: &str) -> Option<(f64, f64, f64, f64)> {
+    ocr.words
+        .iter()
+        .find(|w| w.norm().contains(name))
+        .map(|w| (w.x, w.y, w.w, w.h))
+}
+
+/// 蓝像素计数（共享给两套勾选探针）。
+///
+/// `xa..xb` / `ya..yb` 是归一化窗口，步进 2px（与正式版一致：4K 帧也不至于跑几十万次）。
+fn count_blue(bgra: &[u8], w: u32, h: u32, xa: f64, xb: f64, ya: f64, yb: f64) -> u32 {
+    let w = w as i64;
+    let h = h as i64;
+    let x0 = ((xa * w as f64) as i64).clamp(0, w);
+    let x1 = ((xb * w as f64) as i64).clamp(0, w);
+    let y0 = ((ya * h as f64) as i64).clamp(0, h);
+    let y1 = ((yb * h as f64) as i64).clamp(0, h);
+    let mut n = 0u32;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let i = ((y * w + x) * 4) as usize;
+            if i + 3 < bgra.len() {
+                let (b, g, r) = (bgra[i], bgra[i + 1], bgra[i + 2]);
+                if b > 120 && b > g.saturating_add(40) && b > r.saturating_add(40) {
+                    n += 1;
+                }
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    n
+}
+
+/// 检测当前光标行的难度（难度词左右两侧 ±0.06 窗的蓝像素数，最大且 ≥20 才算）。
+///
+/// 旧版难度页专用：新版底行结构用 [`detect_checked_difficulty`]。
+pub fn detect_selected_difficulty(
+    frame: Option<(&[u8], u32, u32)>,
+    ocr: &OcrResult,
+) -> Option<String> {
+    let (bgra, w, h) = frame?;
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let (mut best, mut best_blue) = (None::<String>, 0u32);
+    for name in ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"] {
+        let Some((cx, cy, cw, _)) = level_word(ocr, name) else {
+            continue;
+        };
+        let mut blue = 0u32;
+        // 词左窗 + 词右窗
+        blue += count_blue(bgra, w, h, cx - cw / 2.0 - 0.06, cx - cw / 2.0, cy - 0.03, cy + 0.03);
+        blue += count_blue(bgra, w, h, cx + cw / 2.0, cx + cw / 2.0 + 0.06, cy - 0.03, cy + 0.03);
+        if blue > best_blue {
+            best_blue = blue;
+            best = Some(name.to_string());
+        }
+    }
+    if best_blue >= 20 {
+        best
+    } else {
+        None
+    }
+}
+
+/// 检测难度页当前勾选（✓）的档位 —— 新版难度页专用。
+///
+/// 校准窗（两张实机帧锁定回归）：x = 词左缘 `[-0.034, -0.004]`（只含勾图标；卡左边线在
+/// -0.05 开外）、y = 词中心 ±0.016（勾与词同高；框横边线在 ±0.029）。实测勾行 22~24 票、
+/// 其余行全 0，阈值取 12。
+///
+/// 为什么不用宽窗：宽窗会把光标行的蓝框描边一起扫进来，是否入带随捕获宽度漂移
+/// （实机 2026-10-20 两帧：1280 宽帧光标行 0 票判定正确，1227 宽帧光标行 68 票压过
+/// 勾行 22 票 —— 同一会话判定在勾行/光标行之间来回抖的根源）。
+pub fn detect_checked_difficulty(
+    frame: Option<(&[u8], u32, u32)>,
+    ocr: &OcrResult,
+) -> Option<String> {
+    let (bgra, w, h) = frame?;
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let (mut best, mut best_blue) = (None::<String>, 0u32);
+    for name in ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"] {
+        let Some((cx, cy, cw, _)) = level_word(ocr, name) else {
+            continue;
+        };
+        let blue = count_blue(
+            bgra,
+            w,
+            h,
+            cx - cw / 2.0 - 0.034,
+            cx - cw / 2.0 - 0.004,
+            cy - 0.016,
+            cy + 0.016,
+        );
+        if blue > best_blue {
+            best_blue = blue;
+            best = Some(name.to_string());
+        }
+    }
+    if best_blue >= 12 {
+        best
+    } else {
+        None
+    }
+}
+
+/// 关键比赛：难度由游戏指定（受限页只出高档位），按默认直接确认，绝不导航改选。
+pub fn respect_game_difficulty(next_match_is_key: bool, ocr: &OcrResult) -> bool {
+    next_match_is_key || ocr.joined_contains("关键比赛")
+}
+
+/// 新版难度页的底行结构证据：「取消」「确认」两词同在页面底部（y > 0.85）且页内读出难度名。
+///
+/// 难度词证据是为了挡住兑换积分弹窗 / 购买弹窗（它们同样含「取消 + 确认」）——
+/// 购买弹窗另有结构词分类器前置拦截，这里是双保险。
+pub fn has_bottom_confirm_row(ocr: &OcrResult) -> bool {
+    if !ocr.contains("取消") || !ocr.contains("确认") {
+        return false;
+    }
+    let bottom = ocr
+        .words
+        .iter()
+        .any(|w| (w.norm().contains("取消") || w.norm().contains("确认")) && w.y > 0.85);
+    bottom && !detect_difficulty_options(ocr).is_empty()
+}
+
+/// 新版难度页的一条「确认腿」：先饱和上移到顶、再落到目标行、再右移到确认钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DifficultyLeg {
+    pub up_first: bool,
+    pub downs: u32,
+    pub rights: u32,
+}
+
+/// 新版难度页的落位计划（round 自 1 起）。
+///
+/// - **第 1 轮只按确认**：对话框打开时光标可能直接落在「确认」上 —— 光标位置是游戏记忆的，
+///   并非恒在列表第 1 行。确认已聚焦时一次就开赛；落在列表行上按确认是空操作，无副作用
+///   （2026-10-21 实机视频）。
+/// - 第 2 轮起重试腿：上×9 饱和回顶 → 下×10 饱和落底行 → 右×N（取消 → 确认）；
+///   偶数轮右×2 防吞键。
+/// - 第 4 / 7 轮返回 `None` = B 逃生（关对话框回主页重进，光标复位）。
+/// - 超过 9 轮由调用方停止挂机（弹窗遮挡类，按腿无解）。
+pub fn difficulty_leg_plan(round: u32) -> Option<DifficultyLeg> {
+    if MODERN_DIFF_BACK_ROUNDS.contains(&round) {
+        return None;
+    }
+    if round > MAX_MODERN_DIFF_ROUNDS {
+        return None;
+    }
+    if round == 1 {
+        return Some(DifficultyLeg { up_first: false, downs: 0, rights: 0 });
+    }
+    Some(DifficultyLeg {
+        up_first: true,
+        downs: 10,
+        rights: if round.is_multiple_of(2) { 2 } else { 1 },
+    })
+}
+
+/// 旧版难度页的落位规划。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyDifficultyPlan {
+    /// 饱和上移行数（一律取难度表长度：列表到头即停、不回绕）。
+    pub up_strokes: u32,
+    /// 落位后下移行数（按**难度表行号**而不是当帧检出的子集 —— 漏读一行就会错位一行）。
+    pub down_strokes: u32,
+    /// 落位后是否还需要按一次勾选。
+    pub check_first: bool,
+    pub summary: String,
+}
+
+/// 旧版难度页落位规划（纯函数）。
+///
+/// 光标起始位置未知 → 一律「上×难度表长度」饱和归位首行（列表到头即停，与全库饱和归位
+/// 约定一致），再按难度表行号下移落位。目标名不在难度表 → `None`（绝不导航）。
+pub fn plan_legacy_difficulty(selected: Option<&str>, wanted: &str) -> Option<LegacyDifficultyPlan> {
+    const LEVELS: [&str; 7] = ["新手", "业余", "标准", "职业", "顶尖球员", "超级球星", "传奇"];
+    let to = LEVELS.iter().position(|x| *x == wanted)?;
+    let check = selected.is_some_and(|s| s != wanted && LEVELS.contains(&s));
+    let summary = match selected {
+        Some(s) if check => format!("{s} → {wanted}（第 {} 行）", to + 1),
+        Some(s) if s == wanted => format!("已是 {wanted}（第 {} 行），落位后确认", to + 1),
+        Some(s) => format!("当前 {s} 不在难度表，落位 {wanted}（第 {} 行）后确认", to + 1),
+        None => format!("当前难度未读出，落位 {wanted}（第 {} 行）后确认", to + 1),
+    };
+    Some(LegacyDifficultyPlan {
+        up_strokes: LEVELS.len() as u32,
+        down_strokes: to as u32,
+        check_first: check,
+        summary,
+    })
+}
+
+/// 国服我的联赛的当前阶段（只用于诊断输出，决策以 OCR 为准）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CnMlPhase {
+    Home,
+    /// 主页导航进联赛的途中。
+    Navigating,
+    /// 关键比赛弹窗。
+    KeyMatchPopup,
+    /// 起始页（底栏印 RT 下一步）。
+    StartPage,
+    /// 难度页。
+    Difficulty,
+    InMatch,
+    Result,
+    Done,
+}
+
+pub struct CnMyLeague {
+    phase: CnMlPhase,
+    queue: std::collections::VecDeque<ActionKind>,
+    cooldown: u32,
+    effects: Vec<SideEffect>,
+    /// 主页导航连败次数。
+    home_attempts: u32,
+    /// 残留页 B 退连败次数。
+    escape_attempts: u32,
+    /// 旧版难度页的确认次数。
+    diff_attempts: u32,
+    /// 新版难度页的轮次。
+    diff_round: u32,
+    /// 关键比赛弹窗的阶梯轮次。
+    key_match_rounds: u32,
+    /// 本场是否关键比赛（难度页用来决定「不改选」）。
+    next_match_is_key: bool,
+}
+
+impl Default for CnMyLeague {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CnMyLeague {
+    pub fn new() -> Self {
+        Self {
+            phase: CnMlPhase::Home,
+            queue: std::collections::VecDeque::new(),
+            cooldown: 0,
+            effects: Vec::new(),
+            home_attempts: 0,
+            escape_attempts: 0,
+            diff_attempts: 0,
+            diff_round: 0,
+            key_match_rounds: 0,
+            next_match_is_key: false,
+        }
+    }
+
+    pub fn phase(&self) -> CnMlPhase {
+        self.phase
+    }
+
+    pub fn key_match_rounds(&self) -> u32 {
+        self.key_match_rounds
+    }
+
+    fn log(&mut self, level: &'static str, text: impl Into<String>) {
+        self.effects.push(SideEffect::Log { level, text: text.into() });
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.log("Info", text);
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.log("Warn", text);
+    }
+
+    /// 压入一串按键并立即吐第一枚。
+    ///
+    /// 冷却 = 等待拍数 + 键数：等待是从**最后一枚键发完**才开始算的，否则一段 10 枚键的
+    /// 导航会在第 2 枚之后就开始倒计时，最后那枚 A 之后的 3 秒缩水成 1 秒，页面还没变
+    /// 就重发一次。
+    fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
+        for a in seq {
+            self.queue.push_back(*a);
+        }
+        self.cooldown = frames(wait_ms) + seq.len() as u32;
+        self.next()
+    }
+
+    fn begin_one(&mut self, action: ActionKind, wait_ms: u32) -> StepOutcome {
+        self.begin(&[action], wait_ms)
+    }
+
+    fn wait(&mut self, ms: u32) -> StepOutcome {
+        self.cooldown = frames(ms);
+        StepOutcome::Wait
+    }
+
+    fn next(&mut self) -> StepOutcome {
+        match self.queue.pop_front() {
+            Some(a) => StepOutcome::Act(a),
+            None => StepOutcome::Wait,
+        }
+    }
+
+    /// 队列优先 / 冷却递减。`None` = 本拍可以继续走业务判定。
+    fn gate(&mut self) -> Option<StepOutcome> {
+        if !self.queue.is_empty() {
+            return Some(self.next());
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return Some(StepOutcome::Wait);
+        }
+        None
+    }
+
+    /// 国服「进入 / 确认」：走 RT → A → 后台鼠标的国服阶梯。
+    ///
+    /// `fallback` 是 OCR 定位不到按钮时的版面落点，`what` 只用于日志。
+    fn confirm_like(
+        &mut self,
+        ctx: &ModuleContext<'_>,
+        what: &str,
+        fallback: Option<(f64, f64)>,
+    ) -> StepOutcome {
+        cn_advance::advance(ctx, what, fallback, &[], &mut self.effects)
+    }
+
+    /// 关键比赛弹窗的九轮阶梯。
+    ///
+    /// 实机证据：A 直接按在「取消」上、弹窗关掉回主页，B 退出联赛重进后焦点回默认位仍是
+    /// 取消 —— 所以单靠 A/B 永远过不去，必须**换输入方式与焦点位置**：
+    /// ①RT（2026-11-25 改版后弹窗底栏确认键也印 RT，先试它）②上×1+A（把光标挪到上方
+    /// 「确定」）③直接 A（不挪光标，原样再试）④鼠标点「确定」（网页层只吃鼠标的先例）
+    /// ⑤下×1+A（反向布局兜底）⑥上×2+A（三键布局饱和到最上）⑦B 关弹窗 ⑧B×2 退出联赛
+    /// 由主页重进 ⑨九轮全败 → 停止并提示手动开赛，绝不无限空按。
+    fn key_match_ladder(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        self.key_match_rounds += 1;
+        let round = self.key_match_rounds;
+        self.phase = CnMlPhase::KeyMatchPopup;
+        match round {
+            1 => {
+                self.warn("关键比赛弹窗 ①：按底栏所印的 RT（国服改版后确认键）");
+                self.begin_one(ActionKind::Next, POPUP_WAIT_MS)
+            }
+            2 => {
+                self.warn("关键比赛弹窗 ②：RT 未推进，上×1 把光标挪到上方「确定」→ A");
+                self.begin(&[ActionKind::Up, ActionKind::Confirm], POPUP_WAIT_MS)
+            }
+            3 => {
+                self.warn("关键比赛弹窗 ③：直接 A（不挪光标，原样再试）");
+                self.begin_one(ActionKind::Confirm, POPUP_WAIT_MS)
+            }
+            4 => {
+                let (nx, ny) = find_key_match_confirm_word(ctx.ocr).unwrap_or((0.5, 0.59));
+                self.warn(format!(
+                    "关键比赛弹窗 ④：RT/A 未推进，改鼠标点确定按钮（{nx:.3},{ny:.3}）；\
+                     鼠标点击需本程序以管理员运行才被国服接收"
+                ));
+                self.effects.push(SideEffect::Click { x: nx, y: ny, hold_ms: 70, foreground: false });
+                self.wait(POPUP_WAIT_MS)
+            }
+            5 => {
+                self.warn("关键比赛弹窗 ⑤：下×1+A（反向布局兜底：确定在下、取消在上）");
+                self.begin(&[ActionKind::Down, ActionKind::Confirm], POPUP_WAIT_MS)
+            }
+            6 => {
+                self.warn("关键比赛弹窗 ⑥：上×2+A（三键布局饱和推到最上）");
+                self.begin(
+                    &[ActionKind::Up, ActionKind::Up, ActionKind::Confirm],
+                    POPUP_WAIT_MS,
+                )
+            }
+            7 => {
+                self.warn("关键比赛弹窗 ⑦：B 收掉弹窗回主页，重新前往比赛");
+                self.begin_one(ActionKind::Back, POPUP_WAIT_MS)
+            }
+            8 => {
+                self.warn("关键比赛弹窗 ⑧：B×2 退出联赛由主页重进（光标回默认位）");
+                self.begin(&[ActionKind::Back, ActionKind::Back], HOME_NAV_WAIT_MS)
+            }
+            _ => {
+                self.log(
+                    "Error",
+                    "关键比赛弹窗：RT/上移+A/A/鼠标/下移+B 重进全部无效（9 轮），停止挂机 —— \
+                     关键比赛弹窗只吃某一种输入，请在游戏里手动点一次「确定」开赛后重新开始挂机",
+                );
+                // 正式版这里是 `StopWithError`；模块层用 `Error` 表达「停下来并说明原因」。
+                StepOutcome::Error("国服关键比赛弹窗点不动，请手动开赛后重新开始挂机".into())
+            }
+        }
+    }
+
+    /// 主页导航进我的联赛。
+    fn home_nav(&mut self) -> StepOutcome {
+        self.home_attempts += 1;
+        if self.home_attempts > MAX_HOME_ATTEMPTS {
+            self.home_attempts = 0;
+            self.warn("主页导航多轮未进入我的联赛，暂停 8s 后重试（若反复出现请回报日志）");
+            return self.wait(STUCK_PAUSE_MS);
+        }
+        self.phase = CnMlPhase::Navigating;
+        self.info(
+            "主页导航：上×2 左×4 归位推荐 → 右进比赛页签 → 下（落天梯巅峰赛）→ 右 → A 进我的联赛",
+        );
+        self.begin(&HOME_NAV, HOME_NAV_WAIT_MS)
+    }
+
+    /// 其他模块残留页：B 退回主页。
+    fn escape_residual(&mut self, what: &str) -> StepOutcome {
+        self.escape_attempts += 1;
+        if self.escape_attempts > MAX_ESCAPE_ATTEMPTS {
+            self.escape_attempts = 0;
+            self.warn("残留页面多次未退出，暂停 8s 后重试（若反复出现请回报日志）");
+            return self.wait(STUCK_PAUSE_MS);
+        }
+        self.info(format!("其他模块残留页面（{what}），B 退回主页"));
+        self.begin_one(ActionKind::Back, BACK_WAIT_MS)
+    }
+
+    /// 旧版难度页：（2026-10-18 版）A = 勾选、RT = 确定，没有底行「取消/确认」。
+    fn legacy_difficulty(&mut self, ctx: &ModuleContext<'_>, streak: u32) -> StepOutcome {
+        self.phase = CnMlPhase::Difficulty;
+        if streak < 1 {
+            self.diff_attempts = 0;
+            self.diff_round = 0;
+            return self.wait(800);
+        }
+        self.diff_attempts += 1;
+        if self.diff_attempts > MAX_LEGACY_DIFF_ATTEMPTS {
+            self.warn("难度页多次确认未生效，B 返回主页重走「前往比赛」");
+            self.diff_attempts = 0;
+            return self.begin_one(ActionKind::Back, BACK_WAIT_MS);
+        }
+        if respect_game_difficulty(self.next_match_is_key, ctx.ocr) {
+            self.info("关键比赛：难度由游戏指定，直接确认开赛（不改选）");
+            return self.confirm_like(ctx, "难度页确认", None);
+        }
+        let selected = detect_selected_difficulty(ctx.frame, ctx.ocr);
+        let Some(plan) = plan_legacy_difficulty(selected.as_deref(), &ctx.config.difficulty) else {
+            self.warn(format!(
+                "难度「{}」不在难度表，按游戏默认确认开赛",
+                ctx.config.difficulty
+            ));
+            return self.confirm_like(ctx, "难度页确认", None);
+        };
+        self.info(format!(
+            "难度页：{}：上×{} 归位 → 下×{}{} → 确认（RT 优先、A 兜底）",
+            plan.summary,
+            plan.up_strokes,
+            plan.down_strokes,
+            if plan.check_first { " → 勾选" } else { "" }
+        ));
+        let mut seq: Vec<ActionKind> = Vec::new();
+        for _ in 0..plan.up_strokes {
+            seq.push(ActionKind::Up);
+        }
+        for _ in 0..plan.down_strokes {
+            seq.push(ActionKind::Down);
+        }
+        if plan.check_first {
+            seq.push(ActionKind::Confirm);
+        }
+        seq.push(ActionKind::Confirm);
+        self.begin(&seq, 3500)
+    }
+
+    /// 新版难度页（国际服同款底行「取消 | 确认」）。
+    fn modern_difficulty(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        self.phase = CnMlPhase::Difficulty;
+        let wanted = ctx.config.difficulty.clone();
+        if let Some(checked) = detect_checked_difficulty(ctx.frame, ctx.ocr) {
+            if checked != wanted {
+                self.warn(format!(
+                    "注意：蓝勾在「{checked}」而配置要「{wanted}」—— 新式难度页列表按确认不改选，按当前勾选确认"
+                ));
+            }
+        }
+        self.diff_round += 1;
+        let round = self.diff_round;
+        if round > MAX_MODERN_DIFF_ROUNDS {
+            self.log(
+                "Error",
+                "新式难度页连续 9 轮确认无效（疑似有识别不到的弹窗遮挡），停止挂机",
+            );
+            return StepOutcome::Error("难度页反复确认无效，请手动查看游戏画面是否有弹窗".into());
+        }
+        let Some(leg) = difficulty_leg_plan(round) else {
+            self.warn(format!("新式难度页第 {round} 轮仍未确认：B 退出对话框重进（光标复位）"));
+            return self.begin_one(ActionKind::Back, 3500);
+        };
+        let desc = if leg.downs == 0 && leg.rights == 0 {
+            "只按 RT（国服改版后底行确认键印 RT；不生效逐轮退阶到 A、鼠标点确认）".to_string()
+        } else {
+            format!(
+                "{}下×{} 右×{} → RT（不生效退阶 A、鼠标）",
+                if leg.up_first { "上×9 " } else { "" },
+                leg.downs,
+                leg.rights
+            )
+        };
+        self.info(format!("新式难度页第 {round} 轮确认：{desc}"));
+        let mut seq: Vec<ActionKind> = Vec::new();
+        if leg.up_first {
+            for _ in 0..9 {
+                seq.push(ActionKind::Up);
+            }
+        }
+        for _ in 0..leg.downs {
+            seq.push(ActionKind::Down);
+        }
+        for _ in 0..leg.rights {
+            seq.push(ActionKind::Right);
+        }
+        if seq.is_empty() {
+            // 第 1 轮：只按确认（正式版 `Downs: 0, Rights: 0` 时 desc 写「只按 RT」）。
+            self.begin_one(ActionKind::Next, 3500)
+        } else {
+            seq.push(ActionKind::Next);
+            self.begin(&seq, 3500)
+        }
+    }
+
+    /// 判定当前帧是不是「别的模块的残留页」，返回可读名。
+    fn residual_name(&self, ctx: &ModuleContext<'_>) -> Option<String> {
+        if is_peak_ladder_mode_select(ctx.ocr) {
+            return Some("天梯选择页".into());
+        }
+        if is_peak_ladder_activity_home(ctx.ocr) {
+            return Some("天梯活动主页".into());
+        }
+        if is_peak_ladder_mode_dialog(ctx.ocr) {
+            return Some("天梯参赛模式弹窗".into());
+        }
+        let wk = crate::weekly_brain::classify(ctx.ocr, ctx.frame);
+        if wk != crate::weekly_brain::WkScreen::None {
+            return Some(format!("周活动·{}", wk.label()));
+        }
+        None
+    }
+}
+
+impl Scenario for CnMyLeague {
+    fn id(&self) -> &'static str {
+        bot_core::catalog::ids::CN_MY_LEAGUE
+    }
+
+    fn in_match(&self) -> bool {
+        self.phase == CnMlPhase::InMatch
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn take_effects(&mut self) -> Vec<SideEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    fn step(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        if self.phase == CnMlPhase::Done {
+            return StepOutcome::Done("国服我的联赛已完成".into());
+        }
+
+        if let Some(reason) = check_stop(ctx) {
+            self.phase = CnMlPhase::Done;
+            return StepOutcome::Done(reason);
+        }
+
+        // 比赛中：只发「跳过比赛」。A 是传球、鼠标会落到球场。
+        if ctx.screen == Screen::InMatch {
+            self.phase = CnMlPhase::InMatch;
+            self.next_match_is_key = false;
+            if ctx.ocr.contains_any(&["跳过比赛", "跳過比賽"]) {
+                return StepOutcome::Act(ActionKind::Confirm);
+            }
+            return StepOutcome::Wait;
+        }
+
+        // 队列 / 冷却优先：一段导航发完之前不要重新判页，否则会在同一拍里插进新序列。
+        if let Some(out) = self.gate() {
+            return out;
+        }
+
+        // ---- ① 关键比赛弹窗（最先判：它的按钮带「确定/取消」，会被任何确认页规则吃掉）----
+        if is_key_match_popup(ctx.ocr) {
+            self.next_match_is_key = true;
+            return self.key_match_ladder(ctx);
+        }
+        // 已进入比赛流程（难度页 / 起始页 / 比赛 / 终场）= 弹窗这一关过去了：阶梯清零。
+        let in_launch_chain = ctx.screen == Screen::FullTime
+            || ctx.ocr.contains("选择赛事等级")
+            || ctx.ocr.contains("选择比赛难度")
+            || ctx.ocr.contains("开始比赛");
+        if in_launch_chain {
+            self.key_match_rounds = 0;
+        }
+
+        // ---- ② 主页：饱和归位导航进我的联赛 ----
+        if is_cn_home(ctx.ocr) || ctx.screen == Screen::MainMenu && ctx.ocr.contains("推荐") {
+            self.phase = CnMlPhase::Home;
+            return self.home_nav();
+        }
+
+        // ---- ③ 其他模块残留页：B 退回主页 ----
+        if let Some(what) = self.residual_name(ctx) {
+            return self.escape_residual(&what);
+        }
+        // 离开主页 / 残留页（已进联赛或过场）：两个预算复位，下次回主页从零计。
+        self.home_attempts = 0;
+        self.escape_attempts = 0;
+
+        // ---- ④ 起始页：底栏印「RT 下一步」，走国服键序 ----
+        if ctx.ocr.contains("开始比赛") || ctx.ocr.contains("開始比賽") {
+            self.phase = CnMlPhase::StartPage;
+            return self.confirm_like(ctx, "起始页", Some((0.850, 0.920)));
+        }
+
+        // ---- ⑤ 难度页：按底行结构分派两套配方 ----
+        if ctx.ocr.contains("选择赛事等级") || ctx.ocr.contains("选择比赛难度") {
+            if has_bottom_confirm_row(ctx.ocr) {
+                return self.modern_difficulty(ctx);
+            }
+            return self.legacy_difficulty(ctx, ctx.streak);
+        }
+        self.diff_attempts = 0;
+
+        // ---- ⑥ 终场 / 赛后小结：国服键序推进一步 ----
+        if ctx.screen == Screen::FullTime {
+            self.phase = CnMlPhase::Result;
+            self.key_match_rounds = 0;
+            self.next_match_is_key = false;
+            return self.confirm_like(ctx, "赛后小结", None);
+        }
+
+        // ---- ⑦ 死页逃生：同一确认页连续 12 轮画面仍不动 → B 退出自愈 ----
+        if ctx.screen == Screen::HasConfirm
+            && ctx.streak >= STUCK_CONFIRM_STREAK
+            && (ctx.streak - STUCK_CONFIRM_STREAK) % 5 == 0
+        {
+            self.warn("确认页国服键序（RT/A/鼠标）均无进展，B 退出自愈");
+            return self.begin_one(ActionKind::Back, BACK_WAIT_MS);
+        }
+
+        // ---- ⑧ 其余页面：有推进词才走国服阶梯，认不出的画面交给通用兜底 ----
+        let looks_advanceable = ctx.ocr.contains_any(&cn_advance::ADVANCE_WORDS)
+            || ctx.ocr.contains_any(&cn_advance::ENTER_WORDS);
+        if looks_advanceable {
+            return self.confirm_like(ctx, "联赛页面", None);
+        }
+        crate::advance(ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ModuleConfig;
+    use bot_vision::{OcrResult, OcrWord};
+
+    fn word(text: &str, x: f64, y: f64) -> OcrWord {
+        OcrWord::new(text, x, y, 0.1, 0.02)
+    }
+
+    fn ocr(words: Vec<OcrWord>) -> OcrResult {
+        OcrResult { words, ..Default::default() }
+    }
+
+    fn plain(texts: &[&str]) -> OcrResult {
+        OcrResult {
+            words: texts.iter().map(|t| word(t, 0.5, 0.5)).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn ctx<'a>(o: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
+        ModuleContext {
+            screen,
+            ocr: o,
+            streak: 1,
+            matches_done: 0,
+            key_matches: 0,
+            frame: None,
+            config: ModuleConfig::default(),
+        }
+    }
+
+    /// 跑到真的发出一个动作（跳过「阶段切换那一拍只 wait」的空拍）。
+    fn run(m: &mut CnMyLeague, c: &ModuleContext<'_>) -> StepOutcome {
+        for _ in 0..40 {
+            let out = m.step(c);
+            if !matches!(out, StepOutcome::Wait) {
+                return out;
+            }
+        }
+        StepOutcome::Wait
+    }
+
+    #[test]
+    fn the_module_id_is_the_cn_league() {
+        assert_eq!(CnMyLeague::new().id(), bot_core::catalog::ids::CN_MY_LEAGUE);
+    }
+
+    #[test]
+    fn key_match_popup_body_is_recognised() {
+        assert!(is_key_match_popup(&plain(&["即将进行的是关键比赛"])));
+        // 第二段正文单独一句不含「关键比赛」，但实机弹窗两句同屏，
+        // 所以按「关键比赛 + 第二段」组合断言（C# 的第一道门也要求「关键比赛」在场）。
+        assert!(is_key_match_popup(&plain(&[
+            "关键比赛",
+            "下一场比赛有固定的赛事等级"
+        ])));
+        // 只有标题 + 按钮词也认（整句漏读时的兜底）
+        assert!(is_key_match_popup(&ocr(vec![
+            word("关键比赛", 0.5, 0.20),
+            word("取消", 0.5, 0.60),
+        ])));
+        // 只有「关键比赛」一词（赛程表上的标签）不算弹窗
+        assert!(!is_key_match_popup(&plain(&["关键比赛"])));
+    }
+
+    #[test]
+    fn the_first_key_match_round_tries_rt() {
+        let o = plain(&["即将进行的是关键比赛"]);
+        let c = ctx(&o, Screen::HasConfirm);
+        let mut m = CnMyLeague::new();
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m.key_match_rounds(), 1);
+        assert_eq!(m.phase(), CnMlPhase::KeyMatchPopup);
+    }
+
+    #[test]
+    fn the_fourth_key_match_round_clicks_the_confirm_button() {
+        let o = plain(&["即将进行的是关键比赛"]);
+        let c = ctx(&o, Screen::HasConfirm);
+        let mut m = CnMyLeague::new();
+        // 前三轮：RT / 上+A / A
+        for _ in 0..3 {
+            m.queue.clear();
+            m.cooldown = 0;
+            m.step(&c);
+        }
+        m.queue.clear();
+        m.cooldown = 0;
+        assert_eq!(m.step(&c), StepOutcome::Wait);
+        let effects = m.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, SideEffect::Click { hold_ms: 70, foreground: false, .. })),
+            "第 4 轮必须落一次后台鼠标点击，实际 {effects:?}"
+        );
+    }
+
+    #[test]
+    fn the_key_match_ladder_gives_up_after_nine_rounds() {
+        let o = plain(&["即将进行的是关键比赛"]);
+        let c = ctx(&o, Screen::HasConfirm);
+        let mut m = CnMyLeague::new();
+        let mut last = StepOutcome::Wait;
+        for _ in 0..KEY_MATCH_ROUNDS {
+            m.queue.clear();
+            m.cooldown = 0;
+            last = m.step(&c);
+        }
+        match last {
+            StepOutcome::Error(e) => assert!(e.contains("手动开赛"), "错误文案要告诉用户怎么办，实际 {e}"),
+            other => panic!("第 9 轮应当 Error，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_cn_home_is_recognised_by_its_top_tabs() {
+        let o = ocr(vec![
+            word("推荐", 0.25, 0.06),
+            word("签约", 0.45, 0.06),
+            word("商店", 0.65, 0.06),
+        ]);
+        assert!(is_cn_home(&o));
+        assert!(!is_cn_home(&plain(&["前往比赛"])), "联赛主页不是主页");
+    }
+
+    #[test]
+    fn home_navigation_queues_the_documented_sequence() {
+        let o = ocr(vec![
+            word("推荐", 0.25, 0.06),
+            word("签约", 0.45, 0.06),
+            word("商店", 0.65, 0.06),
+        ]);
+        let c = ctx(&o, Screen::MainMenu);
+        let mut m = CnMyLeague::new();
+        let mut seq = Vec::new();
+        seq.push(m.step(&c));
+        while !m.queue.is_empty() {
+            seq.push(m.next());
+        }
+        let acts: Vec<ActionKind> = seq
+            .into_iter()
+            .filter_map(|s| match s {
+                StepOutcome::Act(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            acts,
+            vec![
+                ActionKind::Up,
+                ActionKind::Up,
+                ActionKind::Left,
+                ActionKind::Left,
+                ActionKind::Left,
+                ActionKind::Left,
+                ActionKind::Right,
+                ActionKind::Down,
+                ActionKind::Right,
+                ActionKind::Confirm,
+            ],
+            "主页导航必须逐键对齐正式版"
+        );
+    }
+
+    #[test]
+    fn a_peak_ladder_page_is_a_residual_page() {
+        let o = plain(&["剩余时间", "天梯巅峰赛"]);
+        let c = ctx(&o, Screen::MainMenu);
+        let mut m = CnMyLeague::new();
+        assert_eq!(run(&mut m, &c), StepOutcome::Act(ActionKind::Back));
+    }
+
+    #[test]
+    fn a_league_home_that_merely_has_a_match_log_is_not_residual() {
+        // 国服联赛主页的赛程入口就叫「比赛记录」—— 与天梯「前往比赛+比赛记录」兜底同构。
+        // 没有天梯专属证据时绝不能判成残留页（2026-10-17 实机：进主页即被 B 退回）。
+        let o = plain(&["前往比赛", "比赛记录"]);
+        let c = ctx(&o, Screen::MainMenu);
+        let mut m = CnMyLeague::new();
+        assert_ne!(run(&mut m, &c), StepOutcome::Act(ActionKind::Back));
+    }
+
+    #[test]
+    fn the_difficulty_leg_plan_matches_the_official_recipe() {
+        assert_eq!(
+            difficulty_leg_plan(1),
+            Some(DifficultyLeg { up_first: false, downs: 0, rights: 0 })
+        );
+        assert_eq!(
+            difficulty_leg_plan(2),
+            Some(DifficultyLeg { up_first: true, downs: 10, rights: 2 })
+        );
+        assert_eq!(
+            difficulty_leg_plan(3),
+            Some(DifficultyLeg { up_first: true, downs: 10, rights: 1 })
+        );
+        assert_eq!(difficulty_leg_plan(4), None, "第 4 轮是 B 逃生轮");
+        assert_eq!(difficulty_leg_plan(7), None, "第 7 轮是 B 逃生轮");
+        assert_eq!(difficulty_leg_plan(10), None, "超过 9 轮无解");
+    }
+
+    #[test]
+    fn the_legacy_plan_lands_on_the_target_row() {
+        let plan = plan_legacy_difficulty(Some("新手"), "传奇").expect("传奇在难度表里");
+        assert_eq!(plan.up_strokes, 7, "饱和上移按难度表长度");
+        assert_eq!(plan.down_strokes, 6, "传奇是第 7 行");
+        assert!(plan.check_first, "从别档改选要先勾一次");
+        // 已在目标档：只落位，不再勾
+        let same = plan_legacy_difficulty(Some("传奇"), "传奇").unwrap();
+        assert!(!same.check_first);
+        // 配置值非法：绝不导航
+        assert!(plan_legacy_difficulty(Some("新手"), "不存在的档位").is_none());
+    }
+
+    #[test]
+    fn a_bottom_confirm_row_needs_difficulty_words() {
+        let with = ocr(vec![
+            word("选择赛事等级", 0.18, 0.11),
+            word("新手", 0.10, 0.30),
+            word("取消", 0.30, 0.93),
+            word("确认", 0.66, 0.93),
+        ]);
+        assert!(has_bottom_confirm_row(&with));
+        // 只有取消+确认但没有难度名：兑换积分 / 购买弹窗，不是难度页
+        let without = ocr(vec![
+            word("取消", 0.30, 0.50),
+            word("确认", 0.66, 0.50),
+        ]);
+        assert!(!has_bottom_confirm_row(&without));
+    }
+
+    #[test]
+    fn the_modern_difficulty_page_only_presses_rt_on_the_first_round() {
+        let o = ocr(vec![
+            word("选择赛事等级", 0.18, 0.11),
+            word("新手", 0.10, 0.30),
+            word("取消", 0.30, 0.93),
+            word("确认", 0.66, 0.93),
+        ]);
+        let c = ctx(&o, Screen::MainMenu);
+        let mut m = CnMyLeague::new();
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m.phase(), CnMlPhase::Difficulty);
+    }
+
+    #[test]
+    fn a_stuck_confirm_page_backs_out_after_twelve_rounds() {
+        let o = plain(&["确认"]);
+        let mut cfg = ModuleConfig::default();
+        cfg.difficulty = "标准".into();
+        let c = ModuleContext {
+            screen: Screen::HasConfirm,
+            ocr: &o,
+            streak: STUCK_CONFIRM_STREAK,
+            matches_done: 0,
+            key_matches: 0,
+            frame: None,
+            config: cfg,
+        };
+        let mut m = CnMyLeague::new();
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Back));
+    }
+
+    #[test]
+    fn a_match_in_progress_only_advances_with_rt() {
+        let o = plain(&["下一步"]);
+        let c = ctx(&o, Screen::InMatch);
+        let mut m = CnMyLeague::new();
+        assert_eq!(m.step(&c), StepOutcome::Wait, "比赛中没有「跳过比赛」就不按");
+        assert!(m.in_match());
+    }
+
+    #[test]
+    fn reset_forgets_every_budget() {
+        let o = plain(&["即将进行的是关键比赛"]);
+        let c = ctx(&o, Screen::HasConfirm);
+        let mut m = CnMyLeague::new();
+        m.step(&c);
+        assert_eq!(m.key_match_rounds(), 1);
+        m.reset();
+        assert_eq!(m.key_match_rounds(), 0);
+        assert_eq!(m.phase(), CnMlPhase::Home);
+    }
+}

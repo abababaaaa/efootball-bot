@@ -1,0 +1,3052 @@
+//! bot-engine —— 挂机会话引擎（Rust 重写）。
+//!
+//! 设计要点：**IO 全部走 trait**，引擎本体是纯编排。
+//! 这样单测可以用假 IO 跑完整状态机，实机再注入真抓帧/推理/手柄。
+//!
+//! ```text
+//!   Observe → Classify → Decide → PadCommand → Execute
+//!      ↑                                          │
+//!      └──────────── loop (按 OcrIntervalMs 节流) ─┘
+//! ```
+//!
+//! 与正式版的对应关系：
+//! - `BotEngine.ObserveAsync`      → [`EngineIo::observe`]
+//! - `MatchBrain.Classify/Decide`  → [`crate::decide`]
+//! - `MatchPlay`                   → [`crate::Session`] 的场次记账
+//! - `IPad` 三后端                 → [`EngineIo::tap`]
+
+pub mod classify;
+pub mod decide;
+pub mod liveness;
+pub mod perf;
+pub mod reconnect;
+pub mod schedule;
+pub mod session;
+pub mod tracker;
+
+pub use classify::{
+    classify, Classified, ClassifyContext, DetCounts, ProbeInput, Thresholds as ClassifyThresholds,
+};
+pub use decide::{ActionKind, Decision, PopupAction, PopupProbe, QuickHint, Screen};
+pub use liveness::{LivenessVerdict, LivenessWatch};
+pub use perf::{IoTiming, PerfTrace};
+pub use schedule::{ScheduleOptions, ScheduleVerdict, SessionScheduler};
+pub use reconnect::{ReconnectAction, ReconnectProbe, ReconnectVerdict, ReconnectWatch};
+pub use session::{EngineConfig, EngineStats, Session, SessionPhase, TimeoutKind};
+pub use tracker::{MatchEndReason, MatchTick, MatchTracker};
+
+use std::time::{Duration, Instant};
+
+use crate::reconnect::{RECONNECT_ACT_COOLDOWN_MS, RECONNECT_PENDING_LOG_MS};
+
+/// 「作息休息中」日志的节流间隔：休息期每拍一条会刷屏。
+const SCHEDULE_LOG_INTERVAL_MS: u64 = 30_000;
+
+/// 性能摘要的报盘间隔（对应 C# `PerfTrace` 的 60 秒节奏）。
+///
+/// 为什么不是每拍：一行 7 个数字，`OcrIntervalMs=900` 时每 0.9 秒一条，
+/// 十几分钟就把日志刷到看不见真正的事件。
+const PERF_LOG_INTERVAL_MS: u64 = 60_000;
+
+/// 弹窗处置结论的重复心跳：结论没变时，每 20 轮同屏才再写一行。
+///
+/// 为什么是「轮」不是「秒」：同屏轮数是引擎自己的节拍（菜单态约 0.9s 一轮），
+/// 用它算节流不受抓帧快慢影响；20 轮≈18 秒，正好是一个弹窗「明显卡住了」的量级。
+const POPUP_LOG_HEARTBEAT: u32 = 20;
+
+/// 右摇杆拨动的保持时长（毫秒）。
+///
+/// 正式版 `Pad.RsFlick` → `FlickRightStickAsync(dir, Jitter(160), Jitter(200))`：
+/// 保持 160ms、相隔 200ms。这里不抖 —— 拨动是「一次到位」的动作，抖动只会让
+/// 偶发落空（`130ms` 时实机上会「拨了但面板没换」）。
+const FLICK_HOLD_MS: u32 = 160;
+
+/// 作息调度的启动盐：每次进程启动抽一次。
+///
+/// 同一个进程里所有会话共用（跨天重新抽的是「日期哈希」而不是盐），
+/// 换进程则换一组排程 —— 服务端无法反推「哪几天会休息」。
+fn start_seed() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678);
+    nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// 见 [`start_seed`]。
+static START_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn seed() -> u64 {
+    *START_SEED.get_or_init(start_seed)
+}
+
+/// 引擎与外界的所有边界。实机实现抓帧/OCR/手柄；测试实现返回脚本化数据。
+///
+/// 之所以是 `Send`：worker 可能把引擎挪到线程上跑，而 IO 里的设备句柄跨线程移动是安全的
+/// （每个后端自己保证串行使用）。
+pub trait EngineIo {
+    /// 抓一帧并识别，返回当前界面与证据。
+    fn observe(&mut self) -> anyhow::Result<Observation>;
+    /// 执行一个手柄动作。`hold_ms` 是该键的保持时长。
+    fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()>;
+    /// 写一条运行日志。
+    fn log(&mut self, level: &str, text: &str);
+    /// 上报统计（GUI 侧栏直显）。
+    fn report_stats(&mut self, stats: &EngineStats);
+    /// 当前毫秒时间戳（供节流/超时判定，可注入假时钟）。
+    fn now_ms(&mut self) -> u64;
+
+    /// 取最近一帧的预览图（BGRA）。默认没有——只有真实抓帧的 IO 才实现。
+    ///
+    /// 返回 `(bgra, width, height)`。GUI 右栏的实时画面用它。
+    fn preview_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        None
+    }
+
+    /// 取本帧的 OCR 结果。默认空——只有接了推理的 IO 才实现。
+    ///
+    /// 模块状态机（`bot_modules::Scenario`）靠它做菜单判定。
+    fn ocr_result(&mut self) -> Option<crate::OcrSnapshot> {
+        None
+    }
+
+    /// 借出本帧的原始像素（BGRA，行优先）给模块做像素探针。
+    ///
+    /// 与 [`EngineIo::preview_frame`] 的区别是**借用**而不是交出所有权：
+    /// 预览是「取走一帧给界面画」，探针是「看一眼就还回来」——同一帧要同时
+    /// 供右栏画面和模块判定，`take` 会让界面黑一帧。
+    ///
+    /// 默认 `None`：只有真实抓帧的 IO（`RealIo`）有；测试用 IO 不必实现，
+    /// 探针在无帧时会自然落到页面兜底档。
+    fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
+        None
+    }
+
+    /// 上一帧是不是「感知全盲」（整幅全黑）。
+    ///
+    /// 引擎用它做两件事：① `tick()` 里挂起整拍决策（见 `Observation::blind`）；
+    /// ② 主循环里判断「GDI 兜底 + 后台停靠 = 黑帧」这个组合要不要放弃停靠。
+    fn last_frame_blind(&self) -> bool {
+        false
+    }
+
+    /// 当前抓帧后端是不是 GDI PrintWindow 兜底。
+    ///
+    /// 只为一件事存在：正式版 `BotEngine.cs:487-497` 那条守卫 ——
+    /// 「GDI 兜底捕获在停靠状态下取到黑帧（PrintWindow 取不到屏外 D3D 内容）→
+    /// 停掉停靠、还原窗口、本次运行不再停靠，放弃隐藏优先保证挂机可用」。
+    fn capture_backend_is_gdi(&self) -> bool {
+        false
+    }
+
+    /// 本帧对「掉线重连弹窗」的识别结论；`None` = 不是（或证据不足，引擎不碰）。
+    ///
+    /// 识别在 `RealIo` 里做（`bot_vision::reconnect` + `bot_vision::dialog_panel`），
+    /// 引擎只吃结论：`bot-engine` 不依赖 `bot-vision`，否则引擎单测要拖进整条视觉链路。
+    ///
+    /// 为什么必须在引擎层做而不是模块层：这枚弹窗是系统级的，盖在任何界面上，
+    /// 七个模块都看不见它；不拦就会「盲按 A 落在『取消』上 → 放弃重连 → 挂机整夜空转」。
+    fn reconnect_probe(&mut self) -> Option<ReconnectProbe> {
+        None
+    }
+
+    /// 弹窗焦点识别结论（读白底高光、认按钮词），只在 `Screen::HasConfirm` 时才被调用。
+    ///
+    /// 对应 C# `PopupBrain.Decide`：国服确认弹窗的默认焦点**不一定**在推进键上
+    /// （关键比赛提示 `OK` 在上、`取消` 在下且焦点在 `取消`；购买替换弹窗焦点在
+    /// 下方蓝色 `取消`；跳过比赛确认窗焦点在 `关闭`）。盲按 A 会把弹窗关掉但该做的
+    /// 事没做 —— 奖励没领、比赛没进。
+    ///
+    /// 识别放在 `bot_vision::popup`（要读像素），引擎只吃结论。
+    fn popup_probe(&mut self) -> Option<PopupProbe> {
+        None
+    }
+
+    /// 「右下角下一步」快通道（对应 C# `MatchBrain.Decide.cs:34-61` 的 `quickAdvance`）。
+    ///
+    /// 返回 `Some` 时引擎立刻按 A，不等挂机节奏：右下角印着一枚推进键的过渡页
+    /// 本来就该「看到就点」，等 1~4 秒纯属白等。
+    ///
+    /// **三条否决由识别层做完**（弹窗 / 设置难度面板 / 带「取消·关闭」的页面），
+    /// 引擎不再判：这里看不到 OCR 也看不到像素，判一遍就是第三份实现。
+    fn quick_hint(&mut self) -> Option<QuickHint> {
+        None
+    }
+
+    /// 当前这一屏的**文字指纹**（对应 C# `InputLivenessProbe.TextSignature`）。
+    ///
+    /// 返回 `None` 表示这一拍不参与输入活性判定：空页、字数太少、
+    /// 或者只剩水印/版本号的加载页（水印页必须排除，否则加载超过 45 秒就会被
+    /// 误判成「手柄输入已死」把挂机停掉 —— 2026-11-20 00:52 实机）。
+    ///
+    /// 指纹与像素无关：菜单背景动画不影响它，页面内容一变就会变。
+    fn liveness_signature(&mut self) -> Option<String> {
+        None
+    }
+
+    /// 跑一次完整的输入活性探测序列：依次按 下 / A / B，每次之后强制重读一次
+    /// 页面文字；任何一次变了就判活。
+    ///
+    /// 返回 `None` 表示「这个 IO 不会探测」（演练 / 测试 IO）：此时引擎保守判活，
+    /// 绝不因为「探测不了」就把用户的会话停掉。
+    ///
+    /// 为什么整段序列放在 IO 层而不是引擎：每一步之后都要「强制重跑一次 OCR」，
+    /// 而 OCR 在 `RealIo` 手里（异步 sidecar + 节流）。引擎只该看到结论。
+    fn liveness_probe(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// 本地日历时间（`(日期序号, 当日分钟数)`）；作息调度要用它判「几点、几号」。
+    ///
+    /// 返回 `None` 表示这个 IO 不知道真实时间（测试 / 演练）：此时调度器不参与判定，
+    /// 绝不因为「读不到时间」把用户的会话停掉。
+    fn local_now(&self) -> Option<(i64, u32)> {
+        None
+    }
+
+    /// 把所有可能还按着的键全部松手（对应正式版 `Pad360.ResetAll()`）。
+    ///
+    /// 作息进入休息期、暂停、异常收尾时都会调；默认实现什么都不做
+    /// （DryRun 本来就没真按键）。
+    fn reset_pad(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// 上一拍 `observe()` 内部的分段耗时（取帧 / 指纹 / OCR / YOLO）。
+    ///
+    /// 返回 `None` 表示「这个 IO 不统计」（测试 / 演练）：此时引擎的分段统计
+    /// 只算「整轮」与「动作」两项，其余按 0 计 —— 绝不让「没数据」变成
+    /// 一条假日志说「OCR 0ms」。
+    fn last_timing(&self) -> Option<crate::perf::IoTiming> {
+        None
+    }
+
+    /// 把当前帧存成一张带标签的训练样本。默认什么也不做。
+    ///
+    /// 训练帧采集是**开发者选项**，正式挂机路径永不触发；
+    /// 所以这里给空默认实现，让所有测试用 IO（Fake/Scripted/DryRun）不必实现它。
+    /// 失败的实现应当只记日志、不返回错误 —— 采不到一帧样本不该让整场会话失败。
+    fn capture_frame(&mut self, _tag: &str, _reason: &str) {}
+
+    /// 在游戏客户区内按**归一化坐标**点一下鼠标（后台注入，不动全局光标）。
+    ///
+    /// 为什么点击必须是一等能力：国服（网易「实况足球在线」）的前端是手游移植的
+    /// 触屏 UI —— 启动页的「开始游戏」、主界面底部五张大卡、赛前的「前往比赛」，
+    /// **手柄 A 完全无效**（实测：发 A 前后截图 sha256 逐字节一致）。
+    /// 只有真鼠标点击能推进，所以 `ModuleStep::Act` 不够用。
+    ///
+    /// 默认实现什么都不做（返回 Ok）：让所有测试用 IO 不必实现它，
+    /// 也让「只在国服走点击」这条策略不会被国际服路径拖累。
+    fn click_norm(&mut self, _x: f64, _y: f64, _hold_ms: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// 带模式选择的点击。`foreground` 为真时要求用「真鼠标」（抢光标/前台）。
+    ///
+    /// 默认实现退回 [`EngineIo::click_norm`]：绝大多数 IO 只有一条路径，
+    /// 有两条路径的（`RealIo`）自己覆盖。这样加这个能力不会让
+    /// `dry_run_io` / `ScriptedIo` / `FakeIo` 全部要改。
+    fn click_norm_mode(
+        &mut self,
+        x: f64,
+        y: f64,
+        hold_ms: u32,
+        _foreground: bool,
+    ) -> anyhow::Result<()> {
+        self.click_norm(x, y, hold_ms)
+    }
+
+    /// 向游戏窗口投递一次后台键盘按键（`WM_KEYDOWN` → 保持 → `WM_KEYUP`）。
+    ///
+    /// 对应正式版 `BackgroundKeyboard.TapAsync`。国服「网页层」页面只认键盘，
+    /// 手柄与鼠标都点不动（2026-11-07 实机：段位积分页按钮写「C 下一步」）。
+    ///
+    /// 默认实现什么都不做（返回 Ok）：DryRun / Scripted / Fake 测试 IO 不必实现。
+    fn key_press(&mut self, _vk: i32, _hold_ms: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// OCR 结果的跨 crate 快照。
+///
+/// 为什么不直接用 `bot_vision::OcrResult`：`bot-engine` 不该依赖 `bot-vision`
+/// （否则引擎会拖进整条视觉链路，单测也变重）。这里用中性结构，
+/// 由上层（`bot-worker`/`bot-console`）负责转换。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OcrSnapshot {
+    pub words: Vec<OcrSnapshotWord>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrSnapshotWord {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// 模块状态机的跨 crate 契约。
+///
+/// 与 `bot_modules::Scenario` 同形，但定义在这里是为了不让引擎依赖 `bot-modules`
+/// （否则引擎会拖进七个模块，引擎单测就得加载整套业务）。
+/// 上层用一个薄适配器把两者接起来即可。
+pub trait ModuleBrain {
+    /// 跑一轮，返回动作意图。
+    fn step(&mut self, frame: &ModuleFrame<'_>) -> ModuleStep;
+    /// 当前是否在比赛中。
+    fn in_match(&self) -> bool;
+    /// 复位（游戏重启时）。
+    fn reset(&mut self);
+
+    /// 取走本拍积压的副作用（日志 / 存帧）。
+    ///
+    /// 为什么模块不直接 `io.log()`：`Scenario` 是**纯状态机**，单测里不接任何设备
+    /// 也能跑。需要落盘或写日志时先把请求攒起来，由引擎在同一个 `&mut self`
+    /// 作用域里替它执行 —— 这样「模块不碰 IO」这条边界不用破。
+    fn take_effects(&mut self) -> Vec<SideEffect> {
+        Vec::new()
+    }
+}
+
+/// 模块希望引擎替它做的事。
+///
+/// 刻意做得很小：只有「写日志」「把当前帧存成训练样本」「后台点一下鼠标」三类。
+/// 手柄动作必须走 `ModuleStep::Act`；点击之所以放在这里，是因为它需要一个
+/// **二维坐标**，而 `ActionKind` 是纯枚举（把坐标塞进去会让 `Decision`
+/// 与「动作即按键」这个前提全部失效）。
+///
+/// 为什么不用新的 `ModuleStep::Click`：`ModuleStep` 表达的是「这一拍该做什么」，
+/// 每个分支都要在 `to_action`/重发抑制里过一遍；而点击是**一次性副作用**
+/// （点完就作废，不需要重发窗口以外的语义），放 `SideEffect` 里引擎能天然
+/// 用「同坐标 + retap 窗口」去重，模块侧一行 push 就够。
+#[derive(Debug, Clone, PartialEq)]
+pub enum SideEffect {
+    /// 写一条运行日志。`level` 用引擎既有的字符串约定（Info/Warn/Error/Success）。
+    Log { level: &'static str, text: String },
+    /// 把当前帧按标签存盘（训练帧采集用）。
+    Capture { tag: String, reason: String },
+    /// 在游戏客户区内按归一化坐标（0~1）点一下鼠标。
+    ///
+    /// 只给「手柄按键无效」的国服触屏式前端用（启动页 / 主界面卡片 / 前往比赛）。
+    /// 引擎会按「同坐标 + `retap_after_ms`」去重，所以模块可以每帧都 push，
+    /// 不必自己管节流。
+    ///
+    /// `foreground`：是否强制走真鼠标（抢光标/前台）。默认 `false` —— 后台
+    /// 窗口消息不动光标、不抢前台，**窗口被停靠到屏幕外也能点**。只有后台
+    /// 连续几轮打不动时才由模块升级到 `true`（照正式版 `CnAdvance` 的阶梯）。
+    Click {
+        x: f64,
+        y: f64,
+        hold_ms: u32,
+        foreground: bool,
+    },
+    /// 向游戏窗口投递一次**后台键盘**按键（`WM_KEYDOWN` / `WM_KEYUP`）。
+    ///
+    /// 为什么点击和按键要并列成两种副作用：国服客户端个别页面是「网页层」UI，
+    /// 只认它自己印在按钮上的键盘提示。实机 2026-11-07 段位积分页右下按钮写的
+    /// 是「C 下一步」—— 同一帧 A 连按 5 次、B 连按 6 次画面一动不动，只有后台
+    /// 键盘能过。`vk` 用 Win32 虚拟键码（见 `bot_input::vk`）。
+    KeyPress { vk: i32, hold_ms: u32 },
+}
+
+/// 传给模块状态机的一帧快照。
+pub struct ModuleFrame<'a> {
+    pub screen: Screen,
+    pub ocr: &'a OcrSnapshot,
+    pub streak: u32,
+    pub matches_done: u64,
+    pub key_matches: u64,
+    /// 本帧原始像素（BGRA，行优先）。没有真实抓帧时为 `None`。
+    ///
+    /// 供模块跑像素探针（国服赛后「球员评价」页的白卡没有可 OCR 的按钮文字，
+    /// 只能靠 `bot_vision::locate_result_card` 在像素上找卡）。
+    pub frame: Option<(&'a [u8], u32, u32)>,
+}
+
+/// 模块状态机的输出。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModuleStep {
+    Act(ActionKind),
+    Wait,
+    Done(String),
+    Error(String),
+}
+
+impl ModuleStep {
+    /// 转成引擎内部的 `Decision`（只取动作部分）。
+    fn to_action(&self) -> ActionKind {
+        match self {
+            Self::Act(a) => *a,
+            _ => ActionKind::None,
+        }
+    }
+}
+
+/// 一帧的观察结果。
+#[derive(Debug, Clone, Default)]
+pub struct Observation {
+    pub screen: Screen,
+    /// 分类置信度 0~1。
+    pub score: f64,
+    /// 证据摘要（OCR 命中词 / 探针结论），写进 GUI 的「感知」行。
+    pub evidence: String,
+    /// 这一帧 OCR 读出的词数（对应 C# `ScreenEvent.Screen` 里的「OCR N 词」）。
+    ///
+    /// 正式版原文（`BotEngine.cs:1926-1936`）：
+    /// `string summary = $"OCR {ocr.Words.Count} 词" + (yoloOn ? $" / 检测 {dets.Count} 框" : "");`
+    /// `ScreenChanged?.Invoke(new ScreenEvent { Screen = summary, Score = yoloOn ? dets.Count : ocr.Words.Count, ... })`
+    /// —— GUI 的「当前画面」显示的就是这条摘要，不是枚举名。
+    pub words: usize,
+    /// 这一帧目标检测的框数（本仓库检测走 sidecar，主循环侧没有独立检测段，恒 0）。
+    pub dets: usize,
+    /// 这一帧是不是「感知全盲」（整幅全黑）。
+    ///
+    /// 正式版原文（`BotEngine.cs:512-521`）：「盲操作防护：捕获产出全黑帧
+    /// （PrintWindow 取不到屏外 D3D 内容/驱动异常/输出属主不匹配）→ 感知全盲，
+    /// 此时的任何『识别』都是噪声。挂起场景决策，绝不盲按：2026-10-11 用户实机，
+    /// 黑帧被角区探针连续判成 InMatch，随机按 A 把联赛主页当比赛挂机、误开新比赛、
+    /// 不选难度不买道具。」
+    ///
+    /// 引擎在 `blind` 为真时**整拍挂起**：不发键、不点鼠标、不推进场次状态机。
+    /// 判定放在 IO 侧（只有抓帧器知道像素到底黑不黑），引擎只负责遵守。
+    pub blind: bool,
+}
+
+/// 引擎主循环的返回值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopOutcome {
+    /// 继续下一轮。
+    Continue,
+    /// 会话正常结束（完成场次 / 到达组别 / 全部完成）。
+    Completed(String),
+    /// 出错了（页面超时、IO 失败）。
+    ///
+    /// **比赛超时不在此列**：它只是「这场等太久了」，作废本场后会话继续跑
+    /// （见 `tick()` 里的软处置分支）。把比赛超时归到这里，会让用户在一场
+    /// 打了一半时重启软件后立刻被停会话 —— 那就是「中断过的比赛开不起来」。
+    Failed(String),
+}
+
+/// 引擎本体：持有会话与 IO，驱动主循环。
+pub struct Engine<I: EngineIo> {
+    io: I,
+    session: Session,
+    config: EngineConfig,
+    started: Option<Instant>,
+    last_observe_ms: u64,
+    /// 上一次发出的动作与当时的界面（用于抑制重复发键）。
+    last_action: ActionKind,
+    last_screen: Screen,
+    /// 同一 (界面, 动作) 已连续出现几轮。
+    same_action_streak: u32,
+    /// 上一次点击的归一化坐标与时刻（用于抑制「同一张卡被连点」）。
+    last_click_x: f64,
+    last_click_y: f64,
+    last_click_ms: u64,
+    /// 上一次「比赛内挂机随机点击」的时刻（`IdleTapAsync` 的节奏基准）。
+    ///
+    /// 与 `last_action_ms` 分开存：那个是「界面没变就等重发窗口」的抑制基准，
+    /// 这个只服务于「比赛里多久没动手了」。混用会让比赛内的随机点击被
+    /// `retap_after_ms` 拦住（1.5 秒的窗口 < 4 秒的上限，节奏永远发不出来）。
+    last_idle_ms: Option<u64>,
+    /// 上一次真正发出动作的时刻（重发窗口判定）。
+    last_action_ms: u64,
+    /// 模块状态机（可选）。有它时决策走模块，没有时走共享 `decide`。
+    brain: Option<Box<dyn ModuleBrain>>,
+    /// 接力时用来新建模块状态机的工厂。
+    ///
+    /// 为什么不直接在这里 `bot_modules::create(...)`：`ARCH-ENGINE-KNOWLEDGE`
+    /// 要求引擎不认识任何具体场景（`BotEngine.cs` 里也确实没有）。工厂由 GUI
+    /// 侧注入，引擎只知道「按 id 要一台状态机」这件事。
+    brain_factory: Option<Box<dyn FnMut(&str) -> Option<Box<dyn ModuleBrain>>>>,
+    /// 会话已因失败/完成而终止。
+    ///
+    /// 2026-12-01 实机事故：模块报错之后 `tick()` 仍然每 100ms 被调一次，
+    /// 模块状态机没有复位，于是同一条 `ModuleStep::Error` 被反复返回 ——
+    /// 22:26:47 到 22:27:29 之间刷了 **206 条**「模块报错 → 引擎已停止会话」。
+    /// 日志滚到看不见真实原因，用户以为软件坏了。
+    ///
+    /// 修法：`Failed` / `Completed` 之后置位，`tick()` 直接早退；
+    /// 只有 `start()`（新会话）和 `stop()`（用户手动停）会清掉它。
+    halted: bool,
+    /// 上次打「捕获画面全黑」告警的时刻（30 秒节流）。
+    ///
+    /// 黑帧会连续几十拍，不节流会把日志刷满、把真正的原因挤出可见范围。
+    last_black_log_ms: Option<u64>,
+    /// 掉线重连弹窗的三档判定器（对应正式版 `PopupBrain.ReconnectWatch`）。
+    reconnect: ReconnectWatch,
+    /// 上一次「掉线重连已按过键」的时刻（`RECONNECT_ACT_COOLDOWN_MS` 冷却）。
+    last_reconnect_ms: Option<u64>,
+    /// 重连待确认告警的节流时刻（30 秒）。
+    last_reconnect_log_ms: Option<u64>,
+    /// 弹窗焦点决策「挪格失效就退回直接 A」的计数（对应 `ConfirmRepositionRounds`）。
+    popup_reposition: u32,
+    /// 上一条弹窗处置日志的「结论」与当时的同屏轮数。
+    ///
+    /// 为什么要记：弹窗页每帧都会重新判一次焦点，结论不变时**不该再写一行** ——
+    /// 之前 `弹窗：不动 —— 未识别到按钮词` 会每个决策拍刷一条（截图里那一屏
+    /// 「国服天梯：第 N 轮」之间夹着的全是它）。正式版的做法是「只在换招时说话」，
+    /// 这里照搬：结论变了必写，没变就按 20 轮心跳一次。
+    popup_last_note: Option<String>,
+    /// 上一条弹窗日志的同屏轮数（心跳节奏用）。
+    popup_last_log_streak: u32,
+    /// 右下角「下一步」快通道上一次按下的时刻。
+    ///
+    /// 快通道有自己的节奏（C# `MatchAction.DelayMs`：200 / 350 / 400），
+    /// 不能用 `retap_after_ms`（1500）——那是给「普通重试」用的，
+    /// 右下角那枚蓝键通常只闪 1~2 秒，等 1.5 秒就整段过渡白等。
+    last_quick_ms: Option<u64>,
+    /// 这一拍的动作是快通道给的（跳过 `retap_after_ms` 重发窗口）。
+    quick_due: bool,
+    /// 手柄输入活性判定器（对应 C# `InputLivenessProbe`）。
+    ///
+    /// 为什么必须做：掌机 / 笔记本睡眠唤醒后 Steam Input 转发层偶发卡死，
+    /// 设备全部「在线」、bot 照常按键，但游戏一个键都收不到。
+    /// 旧实现只能等到页面超时抛一个技术栈，用户看到的是一句莫名其妙的错误。
+    liveness: LivenessWatch,
+    /// 作息调度器（对应 C# `SessionScheduler`）。
+    ///
+    /// 配置在 `EngineConfig.schedule` 里；`enabled = false` 时整套判定直接放行，
+    /// 一次多余的 `local_now()` 都不调。
+    scheduler: SessionScheduler,
+    /// 上一次打「作息休息中」日志的时刻（30 秒节流，否则休息期每拍一条）。
+    last_schedule_log_ms: Option<u64>,
+    /// 观察循环分段耗时（对应 C# `PerfTrace`，P1-14）。
+    ///
+    /// 每次 `start()` 复位：上一场的平均值混进本轮，用户看「轮 480ms」会
+    /// 以为是新会话变慢了，其实是上一场加载页的陈旧数据。
+    perf: PerfTrace,
+    /// 上一次打性能摘要的时刻（60 秒节流，对应 C# `PerfTrace` 的报盘节奏）。
+    last_perf_log_ms: Option<u64>,
+    /// 这一拍动作耗时（各次 `tap` 的累计），供本轮 `perf.record` 使用。
+    action_ms: f64,
+    /// 最近一帧的观察结果（供 GUI 的「感知」行与「当前画面」显示）。
+    ///
+    /// 正式版每个观察帧都会 `ScreenChanged?.Invoke(...)`（`BotEngine.cs:1929`），
+    /// 由 Worker 转成 `EvScreen(summary, score, evidence)` 推给界面。Rust 这边
+    /// 事件走 [`EngineIo`]，但 IO 不知道界面长什么样，所以引擎把最后一帧留在
+    /// 这里，由 GUI 线程每拍读一次 —— 与 `stats()` 是同一套做法。
+    last_observation: Option<Observation>,
+}
+
+impl<I: EngineIo> Engine<I> {
+    pub fn new(io: I, config: EngineConfig) -> Self {
+        // 先把作息配置拷出来：`config` 马上会被移进结构体，之后再碰它就是用后即移。
+        let schedule = config.schedule.clone();
+        Self {
+            io,
+            session: Session::new(),
+            config,
+            started: None,
+            last_observe_ms: 0,
+            last_action: ActionKind::None,
+            last_screen: Screen::Unknown,
+            same_action_streak: 0,
+            last_click_x: f64::NAN,
+            last_click_y: f64::NAN,
+            last_click_ms: 0,
+            last_idle_ms: None,
+            last_action_ms: 0,
+            brain: None,
+            brain_factory: None,
+            halted: false,
+            last_black_log_ms: None,
+            reconnect: ReconnectWatch::new(),
+            last_reconnect_ms: None,
+            last_reconnect_log_ms: None,
+            popup_reposition: 0,
+            popup_last_note: None,
+            popup_last_log_streak: 0,
+            last_quick_ms: None,
+            quick_due: false,
+            liveness: LivenessWatch::new(),
+            scheduler: SessionScheduler::new(schedule, seed()),
+            last_schedule_log_ms: None,
+            perf: PerfTrace::new(),
+            last_perf_log_ms: None,
+            action_ms: 0.0,
+            last_observation: None,
+        }
+    }
+
+    /// 挂上模块状态机。装上之后，决策由模块负责，`decide` 只作为兜底。
+    pub fn set_brain(&mut self, brain: Box<dyn ModuleBrain>) {
+        self.brain = Some(brain);
+    }
+
+    /// 注入「按模块 id 造状态机」的工厂（接力用）。
+    ///
+    /// 引擎自己不认识任何具体场景：`ARCH-ENGINE-KNOWLEDGE` 要求
+    /// `BotEngine.cs` 里不出现场景类型，Rust 侧同理。接力发生时才需要新建
+    /// 下一个模块的状态机，所以工厂必须由 GUI 侧给。
+    pub fn set_brain_factory(
+        &mut self,
+        factory: Box<dyn FnMut(&str) -> Option<Box<dyn ModuleBrain>>>,
+    ) {
+        self.brain_factory = Some(factory);
+    }
+
+    /// 是否已挂状态机。
+    pub fn has_brain(&self) -> bool {
+        self.brain.is_some()
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// 可变会话句柄（单测里手工推进场次 / 状态用）。
+    ///
+    /// 刻意只给测试与引擎内部用：GUI 侧不该直接改会话状态，那等于绕过
+    /// `start/stop/pause` 的状态机校验。
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    pub fn io_mut(&mut self) -> &mut I {
+        &mut self.io
+    }
+
+    /// 启动会话：校验模块 id 与接力目标，进入 Running。
+    pub fn start(&mut self, module_id: &str, handoff_to: Option<&str>) -> Result<(), String> {
+        self.session.start(module_id, handoff_to)?;
+        self.started = Some(Instant::now());
+        // 新会话必须清掉上一轮的死状态，否则 resume 一个失败过的会话什么都不会发生。
+        self.halted = false;
+        self.last_black_log_ms = None;
+        self.reconnect.reset();
+        self.last_reconnect_ms = None;
+        self.last_reconnect_log_ms = None;
+        self.popup_reposition = 0;
+        self.popup_last_note = None;
+        self.popup_last_log_streak = 0;
+        self.last_quick_ms = None;
+        self.liveness.reset();
+        // 上一场的分段耗时混进本轮会让用户以为「新会话变慢了」——
+        // 其实是上一场加载页/结算页的陈旧数据。
+        self.perf.reset();
+        self.last_perf_log_ms = None;
+        self.action_ms = 0.0;
+        self.io.log(
+            "Info",
+            &format!("会话启动：{} · {} · {:?}", module_id, self.config.capture, self.config.pad_backend),
+        );
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> Result<(), String> {
+        self.session.pause()
+    }
+
+    pub fn resume(&mut self) -> Result<(), String> {
+        self.session.resume()
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        let result = self.session.stop();
+        if result.is_ok() {
+            self.started = None;
+            // 用户手动停 → 允许下一次 start 继续跑，所以这里清 halted；
+            // 顺便把「同屏同动作」的连击计数清掉，否则新会话第一拍会被
+            // 上一轮遗留的 streak 直接判成「重复发键」而静默。
+            self.halted = false;
+            self.same_action_streak = 0;
+            self.last_action = ActionKind::None;
+            self.last_screen = Screen::Unknown;
+            self.last_click_x = f64::NAN;
+            self.last_click_y = f64::NAN;
+            self.last_click_ms = 0;
+            self.last_idle_ms = None;
+            self.last_action_ms = 0;
+            self.last_black_log_ms = None;
+            self.reconnect.reset();
+            self.last_reconnect_ms = None;
+            self.last_reconnect_log_ms = None;
+            self.popup_reposition = 0;
+        self.popup_last_note = None;
+        self.popup_last_log_streak = 0;
+            self.last_quick_ms = None;
+            self.liveness.reset();
+            // 停止后侧栏还挂着上一次的「性能」字样，用户会以为软件还在跑。
+            self.perf.reset();
+            self.last_perf_log_ms = None;
+            self.action_ms = 0.0;
+            self.io.log("Info", "会话已停止");
+        }
+        result
+    }
+
+    /// 是否已因失败/完成而终止（GUI 用这个决定要不要把「开始」按钮点亮）。
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// 跑一轮：观察 → 判定 → 动作。调用方按节奏反复调。
+    pub fn step(&mut self) -> LoopOutcome {
+        self.timed_tick(false)
+    }
+
+    /// 单步：暂停态下强行走一拍（观察 + 决策），随后继续保持暂停。
+    ///
+    /// 与 `step()` 的两处差别，都是为了「排障时看到它到底看到了什么」：
+    /// ① 不因为暂停就早退；② 不吃 OCR 节流（用户点了就立刻要结果，不能等下一轮）。
+    pub fn step_once(&mut self) -> LoopOutcome {
+        self.timed_tick(true)
+    }
+
+    /// 包一层计时，把「整轮」写进分段统计。
+    ///
+    /// 为什么放在这里而不是 `tick` 内部：`tick` 里有十几个提前 return，
+    /// 每个 return 点都要记一次就会漏掉一半（尤其是「节流跳过」这种最常见的）。
+    /// 挂在外层只有一个出口，天然覆盖全部路径 —— 节流跳过的那几拍本来也不该
+    /// 采样（它们没抓帧、没判定，算进「整轮」只会把平均值拉向 0）。
+    fn timed_tick(&mut self, force: bool) -> LoopOutcome {
+        let t0 = Instant::now();
+        let outcome = self.tick(force);
+        let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // 只有真的跑过一轮观察才采样：`tick` 因节流/暂停/已终止早退时
+        // 整轮耗时接近 0，混进平均值会把「轮」这一项拉成几十毫秒的假象。
+        if round_ms >= 1.0 {
+            let timing = self.io.last_timing();
+            self.perf.record(timing, self.action_ms, round_ms);
+            let now = self.io.now_ms();
+            if self
+                .last_perf_log_ms
+                .map_or(true, |t| now.saturating_sub(t) >= PERF_LOG_INTERVAL_MS)
+            {
+                self.last_perf_log_ms = Some(now);
+                let line = format!("性能：{}", self.perf.describe());
+                self.io.log("Debug", &line);
+            }
+        }
+        outcome
+    }
+
+    fn tick(&mut self, force: bool) -> LoopOutcome {
+        // 已经报过错 / 已完成：不再决策、不再发键、不再刷日志。
+        // 这是 206 条重复「模块报错」的补丁（见字段 `halted` 的注释）。
+        if self.halted {
+            return LoopOutcome::Continue;
+        }
+        // 暂停态不动作，但仍允许 GUI 看到状态
+        if !self.session.is_running() && !(force && self.session.is_paused()) {
+            return LoopOutcome::Continue;
+        }
+        // 单步只在暂停态有意义：运行中直接走正常循环，别让人以为「单步」有额外语义。
+        if force && self.session.is_running() {
+            return LoopOutcome::Continue;
+        }
+
+        // 节流：不到 OcrIntervalMs 就不抓帧（比赛态用更宽的间隔）。
+        // 单步不吃节流——用户点了按钮就立刻要看到这一拍的结果。
+        let now = self.io.now_ms();
+        if !force {
+            let interval = if self.session.in_match() {
+                self.config.ocr_interval_in_match_ms
+            } else {
+                self.config.ocr_interval_ms
+            };
+            if now.saturating_sub(self.last_observe_ms) < interval {
+                return LoopOutcome::Continue;
+            }
+        }
+        self.last_observe_ms = now;
+
+        // 作息调度（对应 C# `BotEngine.cs:463-476`）。
+        //
+        // 放在抓帧**之前**是刻意的：休息期连抓帧都不该做（正式版把捕获节奏压到
+        // 2000ms 空转），更不该喂场景 —— 喂了它就会在休息期继续推进页面。
+        //
+        // 先处理 `pause_just_began` 再判断：进入休息的那一拍要先把所有键松手，
+        // 否则休息期间游戏里会一直按着最后一个方向键（角色自己跑）。
+        if self.config.schedule.enabled {
+            if let Some((day, minute)) = self.io.local_now() {
+                let verdict = self.scheduler.should_run(day, minute);
+                if self.scheduler.pause_just_began {
+                    // 正式版原句：`if (_scheduler.PauseJustBegan) Pad360.ResetAll();`
+                    if let Err(e) = self.io.reset_pad() {
+                        self.io.log("Warn", &format!("作息休息：复位手柄失败：{e}"));
+                    }
+                }
+                if let ScheduleVerdict::Rest(reason) = verdict {
+                    if self
+                        .last_schedule_log_ms
+                        .map_or(true, |t| now.saturating_sub(t) >= SCHEDULE_LOG_INTERVAL_MS)
+                    {
+                        self.last_schedule_log_ms = Some(now);
+                        self.io.log("Info", &format!("作息调度：{reason}"));
+                    }
+                    return LoopOutcome::Continue;
+                }
+                if self.last_schedule_log_ms.is_some() {
+                    // 刚恢复活跃：把「休息中」的日志位清掉，下一次进入休息要重新报。
+                    self.last_schedule_log_ms = None;
+                    self.io.log("Info", "作息调度：已恢复活跃时段，继续挂机");
+                }
+            }
+        }
+
+        let observation = match self.io.observe() {
+            Ok(o) => o,
+            Err(e) => {
+                self.io.log("Error", &format!("抓帧失败：{e}"));
+                return LoopOutcome::Failed(format!("抓帧失败：{e}"));
+            }
+        };
+
+        // 这一拍的动作耗时从 0 开始累计（下面每次 `tap` 都往上加）。
+        // 放在 observe 之后而不是函数开头：抓帧失败时提前 return，
+        // 残留的累计值会算进下一拍，把「动作」那一项虚高。
+        self.action_ms = 0.0;
+        // 留着给 GUI 的「感知」行。放在 blind 判定**之前**：
+        // 黑帧本身也是有用信息（「全黑帧，已暂停」），不该在界面上什么都不显示。
+        self.last_observation = Some(observation.clone());
+
+        // 盲操作防护：捕获产出全黑帧 → 感知全盲，这一拍**什么都不做**。
+        //
+        // 正式版原文（`BotEngine.cs:512-521`）：「捕获产出全黑帧（PrintWindow 取不到
+        // 屏外 D3D 内容/驱动异常/输出属主不匹配）→ 感知全盲，此时的任何『识别』都是
+        // 噪声。挂起场景决策，绝不盲按：2026-10-11 用户实机，黑帧被角区探针连续判成
+        // InMatch，随机按 A 把联赛主页当比赛挂机、误开新比赛、不选难度不买道具。」
+        //
+        // 两条都不做：① 不调 `session.observe_at` —— 黑帧的界面分类是噪声，
+        // 喂给 `MatchTracker` 会让它误判「回到菜单」而关掉本场，场次跟着乱；
+        // ② 不推进节流窗口之外的东西 —— 直接 return Continue，下一拍重新抓帧。
+        if observation.blind {
+            if self.last_black_log_ms.map_or(true, |t| now.saturating_sub(t) >= 30_000) {
+                self.last_black_log_ms = Some(now);
+                self.io.log("Warn", "画面全黑：已暂停操作，等待恢复（勿最小化游戏）");
+            }
+            return LoopOutcome::Continue;
+        }
+        // 这里**不能**清 `last_black_log_ms`。改之前是 `self.last_black_log_ms = None;`，
+        // 意味着「盲帧 ↔ 正常帧」来回抖一下就把节流窗口重置，下一条盲帧立刻再报一条。
+        // 2026-12-02 实测日志（12:40:37 / 12:40:39 / 12:40:43 … 20 条），两秒一条。
+        // 正式版 `BotEngine.cs:508-512` 的 `_lastBlackLogAt` 只在报的时候写，恢复不碰它，
+        // 那里同样是「30 秒内最多一条」。
+
+        // 手柄输入活性判定（对应 C# `InputLivenessProbe`）。
+        //
+        // 为什么要在掉线重连之前：一个是「游戏没弹窗但我们按不进去」，
+        // 一个是「游戏弹窗了要挑对按钮」。前者不判死就会一直盲按到页面超时，
+        // 用户看到的是「没出错却自己停了」；后者至少还有得救。
+        //
+        // 放在 `check_timeout` **之前**也是刻意的：两者都以 45 秒为界，
+        // 页面超时只会给一句「页面超时：xx」，而这里的提示能告诉用户
+        // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
+        let signature = self.io.liveness_signature();
+        match self.liveness.observe(signature.as_deref(), now) {
+            LivenessVerdict::Idle | LivenessVerdict::Watching => {}
+            LivenessVerdict::Probe => {
+                if self.probe_liveness(signature.as_deref()) {
+                    // 判活：页面在按键之后变了，说明输入链路是通的。
+                    self.io.log(
+                        "Debug",
+                        "输入活性探测：按键后页面有变化，输入链路正常",
+                    );
+                    self.liveness.reset();
+                } else {
+                    self.io.log("Error", crate::liveness::DEAD_MESSAGE);
+                    let _ = self.session.stop();
+                    self.halted = true;
+                    return LoopOutcome::Completed(crate::liveness::DEAD_MESSAGE.to_string());
+                }
+            }
+        }
+
+        // 掉线重连弹窗：**引擎层统一拦截**，优先于一切场景逻辑。
+        //
+        // 正式版原文（`PopupBrain` / `BotEngine.cs:508-556`）：「掉线重连弹窗（系统级）：
+        // 与服务器通讯中断时游戏自己弹出，盖在任何界面上（实机 2026-11-20 11:10：天梯巅峰赛
+        // 跑到一半弹出『要重新连接吗？』和『和 实况足球 进行通讯时发生未知错误』/ 上＝取消
+        // （默认焦点）、下＝重试）。场景层对此页只有『Unknown → 盲按』，而盲按 A 正好落在
+        // 『取消』上 = 放弃重连，游戏随后退回标题/黑屏，挂机整夜空转。统一在引擎层拦截：
+        // 向下挪一格到『重试』再 A，场内场外、所有模块都逃不掉。识别不到就不碰（绝不盲按）。」
+        //
+        // 三档（`ReconnectWatch`）：「文字证据（弹窗带里的标题整词 + 『重试』整词）一票通过；
+        // 只有版式证据要连成两轮才动手；没证据就什么都不做。2026-11-20 15:23 实机：天梯活动页
+        // 被老版『四周暗 + 中央亮』判成掉线弹窗，于是每 6 秒『下 + A』在活页面上乱点 ——
+        // 单帧版式证据从此一律不按键。」
+        let probe = self.io.reconnect_probe();
+        match self.reconnect.observe(probe.as_ref()) {
+            ReconnectVerdict::None => {}
+            ReconnectVerdict::Pending => {
+                if self
+                    .last_reconnect_log_ms
+                    .map_or(true, |t| now.saturating_sub(t) >= RECONNECT_PENDING_LOG_MS)
+                {
+                    self.last_reconnect_log_ms = Some(now);
+                    self.io.log(
+                        "Warn",
+                        "[掉线重连] 画面版式像掉线弹窗，但没有文字证据：先观察一轮，暂不按键",
+                    );
+                }
+                // 不确定就整拍挂起：既不喂场景（场景会把它当 Unknown 盲按 A），
+                // 也不动任何键。
+                return LoopOutcome::Continue;
+            }
+            ReconnectVerdict::Act => {
+                // 按完之后至少等 2.5 秒：重连握手要好几秒，重复按键会被游戏
+                // 当成连点「重试」，直接判失败（正式版 `Delay(2500)`）。
+                let cooling = self
+                    .last_reconnect_ms
+                    .is_some_and(|t| now.saturating_sub(t) < RECONNECT_ACT_COOLDOWN_MS);
+                if cooling {
+                    return LoopOutcome::Continue;
+                }
+                if let Some(probe) = probe.as_ref() {
+                    if let Some(dir) = probe.action.direction() {
+                        let key = if dir { ActionKind::Up } else { ActionKind::Down };
+                        if let Err(e) = self.tap_counted(key, self.config.tap_hold_ms) {
+                            self.io.log("Error", &format!("发手柄失败：{e}"));
+                            return LoopOutcome::Failed(format!("发手柄失败：{e}"));
+                        }
+                        self.liveness.note_action();
+                    }
+                    if let Err(e) = self.tap_counted(ActionKind::Confirm, self.config.tap_hold_ms) {
+                        self.io.log("Error", &format!("发手柄失败：{e}"));
+                        return LoopOutcome::Failed(format!("发手柄失败：{e}"));
+                    }
+                    self.liveness.note_action();
+                    self.io.log(
+                        "Warn",
+                        &format!(
+                            "[掉线重连] 已确认为掉线弹窗（{}），处置：{} —— {}",
+                            if probe.text_evidence { "有文字证据" } else { "版式证据连成两轮" },
+                            probe.action.label(),
+                            probe.note
+                        ),
+                    );
+                }
+                self.last_reconnect_ms = Some(now);
+                self.reconnect.reset();
+                return LoopOutcome::Continue;
+            }
+        }
+
+        // 吃帧 + 推进场次状态机。
+        //
+        // 两个动作合并成一个入口是刻意的：`streak`/`in_match` 与「这一帧结束了一场
+        // 比赛吗」必须基于**同一帧**判断。分成两次调用后，中间任何一处早退（比如
+        // 页面超时）都会让两者看到不同的画面，场次就会漏计或虚高。
+        let match_tick = self.session.observe_at(&observation, now);
+
+        // 判到「回到菜单」但本场还不到 1 分钟 —— 一律按识别误判处理，先打日志。
+        //
+        // 这不是降噪，是给用户看的事实：真比赛一场 6~20 分钟，60 秒内回菜单只可能是
+        // 进球庆祝/回放 CG 被角区探针认成了菜单。正式版为这条踩过「21 秒的比赛被计入
+        // 完成场次」，日志里必须留下痕迹，否则用户只看到场次莫名 +1。
+        if match_tick.menu_close_suppressed && self.session.menu_veto_log_due(now) {
+            self.io.log(
+                "Warn",
+                &format!(
+                    "疑似误判：判到「{}」但本场才 {}（<1 分钟），不计场次",
+                    observation.screen.label(),
+                    match_tick.duration_text()
+                ),
+            );
+        }
+
+        // 超时判定优先于决策：卡住时要能自己动，而不是一直按 A。
+        //
+        // 两类超时的处置**必须分开**：
+        // - 比赛超时：这场等太久了（正常 6~20 分钟），游戏还在跑。作废本场 +
+        //   按一次 B 回菜单 + 继续挂机。用户在一场进行到一半时重启软件、或者
+        //   加时/点球把真实时长顶过上限，都属于这种情况 —— 把会话停掉等于
+        //   「中断过的比赛永远开不起来」，这是用户 2026-12-02 报的那个 bug。
+        // - 页面超时：同一页按什么都没反应，继续跑只是空转，必须停会话。
+        if let Some(kind) = self.session.check_timeout(&self.config, now) {
+            // 日志与返回值都用 `message()`：`TimeoutKind` 是分类（决定处置方式），
+            // 给用户看的是它自己拼好的整句。
+            let text = kind.message();
+            if kind.is_fatal() {
+                self.io.log("Warn", &text);
+                self.io.log("Warn", "页面长时间没有变化，会话已停止");
+                let _ = self.session.stop();
+                // 超时也是「已经结束」，必须置 halt：否则外层每 100ms 还会进来，
+                // `!is_running()` 虽然能挡住决策，但反复进出仍让看门狗与日志看起来在动。
+                self.halted = true;
+                return LoopOutcome::Completed(text);
+            }
+
+            // 比赛超时的软处置：作废本场，按一次 B 逃生，然后继续跑。
+            self.io.log("Warn", &text);
+            self.session.void_match(now);
+            self.io.log(
+                "Warn",
+                "本场按超时作废（不计场次），按 B 返回菜单后继续挂机",
+            );
+            // 必须给一个撤离动作，否则下一帧还在比赛里，永远等不到菜单。
+            // 用 B 而不是 A：国服结算页按 A 会直接进下一场信息页，B 才是「返回」。
+            if let Err(e) = self.tap_counted(ActionKind::Back, self.config.tap_hold_ms) {
+                self.io.log("Error", &format!("发手柄失败：{e}"));
+                return LoopOutcome::Failed(format!("发手柄失败：{e}"));
+            }
+            self.session.note_void_escape(now);
+            self.liveness.note_action();
+            // 刚发过 B：把重发窗口与随机节奏一起按住，避免同一拍紧跟一个 A
+            // 把「退出确认」当成确认掉。
+            self.last_action = ActionKind::Back;
+            self.same_action_streak = 0;
+            self.last_action_ms = now;
+            self.last_idle_ms = Some(now);
+            return LoopOutcome::Continue;
+        }
+
+        // 作废后的补按：第一下 B 被过场/回放吞掉时，画面还停在比赛里。
+        // 这个时候比赛计时被 `match_voided` 压住了，不补按就是**静默卡死**
+        // （比原来的「每半小时超时一次」更糟）。每 8 秒补一下，最多 15 次。
+        if self.session.void_escape_due(now) {
+            match self.tap_counted(ActionKind::Back, self.config.tap_hold_ms) {
+                Ok(()) => {
+                    let tries = self.session.note_void_escape(now);
+                    self.io.log(
+                        "Debug",
+                        &format!("本场已作废但仍在比赛内：补按 B 第 {tries} 次促其回菜单"),
+                    );
+                    self.liveness.note_action();
+                    self.last_action = ActionKind::Back;
+                    self.same_action_streak = 0;
+                    self.last_action_ms = now;
+                    self.last_idle_ms = Some(now);
+                }
+                Err(e) => {
+                    self.io.log("Error", &format!("发手柄失败：{e}"));
+                    return LoopOutcome::Failed(format!("发手柄失败：{e}"));
+                }
+            }
+            return LoopOutcome::Continue;
+        }
+
+        // 弹窗焦点决策**不抢先**：正式版里它是共享决策 `MatchBrain.Decide` 的
+        // `case Popup:` 分支内的一次细化（`PopupBrain.Decide`），场景层仍然在前
+        // —— 国服「奖励已发放至收件箱」那类弹窗必须由 `cn_reward` 先接住，
+        // 引擎抢先按 A 会把它当普通弹窗关掉，奖励就没了。
+        //
+        // 所以这里只在「屏是 Popup、且模块/共享决策给出的就是直接 A」时才接管，
+        // 把「直接 A」细化成「按上下关系挪一格再 A」。
+        //
+        // 与正式版一致的两条退路：
+        //   ① 挪格两轮画面还不变（`CONFIRM_REPOSITION_ROUNDS`）→ 退回「直接 A」。
+        //      有些页面的高光框是入场动画，挪格反而离目标更远。
+        //   ② streak ≥ `CONFIRM_ESCAPE_STREAK` 且每 5 轮 → B 逃生（A 永不生效的
+        //      RT 型页面，一直按 A 只会空转到页面超时）。
+        if !observation.screen.is_popup_like() {
+            self.popup_reposition = 0;
+        self.popup_last_note = None;
+        self.popup_last_log_streak = 0;
+        }
+        // 为什么模块优先：共享 `decide` 只认「界面形态」，它能做的是
+        // 「弹窗确认 / 结算连按 / 主页开赛」这类通用推进；
+        // 而「周活动的挑战清单要不要重进」「种马要不要继续买」只有模块自己知道。
+        let decision = if let Some(brain) = self.brain.as_mut() {
+            let ocr = self.io.ocr_result().unwrap_or_default();
+            // 像素只借不取：`preview_frame()` 是 `take`，这拍被模块拿去跑探针，
+            // 右栏就等于少了一帧画面（用户会看到闪黑）。
+            let pixels = self.io.frame_bgra();
+            let frame = ModuleFrame {
+                screen: observation.screen,
+                ocr: &ocr,
+                streak: self.session.streak(),
+                // 模块看到的是**本模块自己的**场次（扣掉接力基线）：
+                // 接力过去的模块如果拿到全程累计，配了「N 场后停」就会第一拍就 Done。
+                matches_done: self.session.module_matches_done(),
+                key_matches: self.session.module_key_matches(),
+                frame: pixels,
+            };
+            let step = brain.step(&frame);
+            // 模块攒下的副作用（日志 / 存帧）在这里落地。
+            //
+            // 为什么不让模块直接调 io：`Scenario` 必须能在**不接任何设备**的单测里跑，
+            // 一旦它持有 `&mut dyn EngineIo`，那 40 多个状态机单测就全要造假 IO。
+            // 副作用收集还带来一个好处：本拍写盘失败也只是丢一张样本，不会打断会话。
+            for effect in brain.take_effects() {
+                match effect {
+                    SideEffect::Log { level, text } => self.io.log(level, &text),
+                    SideEffect::Capture { tag, reason } => self.io.capture_frame(&tag, &reason),
+                    SideEffect::Click {
+                        x,
+                        y,
+                        hold_ms,
+                        foreground,
+                    } => {
+                        // 点击去重：同坐标在 `retap_after_ms` 内只点一次。
+                        //
+                        // 为什么必须去重：模块是每帧都跑的，而「点一下卡片」这件事
+                        // 需要 1~3 秒游戏才切换画面（load 图 + 服务器往返）。不去重
+                        // 的话一张卡会被连点十几次 —— 国服前端会把第二次点击当成
+                        // 「再进一层」，于是流程直接跑飞（实测：连点主界面卡片会进
+                        // 到二级菜单并在那里一直点）。
+                        //
+                        // 阈值复用 `retap_after_ms`（默认 1500ms），与手柄重发窗口
+                        // 同一套语义：界面该变了就允许再点，没变就等。
+                        let same_point = (self.last_click_x - x).abs() < 1e-3
+                            && (self.last_click_y - y).abs() < 1e-3;
+                        let due = !same_point
+                            || now.saturating_sub(self.last_click_ms) >= self.config.retap_after_ms;
+                        if due {
+                            if let Err(e) = self.io.click_norm_mode(x, y, hold_ms, foreground) {
+                                self.io
+                                    .log("Warn", &format!("点击 ({x:.3},{y:.3}) 失败：{e}"));
+                            } else {
+                                self.last_click_ms = now;
+                            }
+                            self.last_click_x = x;
+                            self.last_click_y = y;
+                        }
+                    }
+                    SideEffect::KeyPress { vk, hold_ms } => {
+                        // 不参与点击去重：键盘按键的语义是「一次明确的按键」，
+                        // 模块自己决定这一拍要不要按（国服的「C 下一步」是单发）。
+                        if let Err(e) = self.io.key_press(vk, hold_ms) {
+                            self.io
+                                .log("Warn", &format!("后台键盘 vk=0x{vk:02X} 失败：{e}"));
+                        } else {
+                            self.liveness.note_action();
+                        }
+                    }
+                }
+            }
+            match step {
+                ModuleStep::Done(reason) => {
+                    self.io.log("Info", &format!("模块完成：{reason}"));
+                    // 模块干完了：配了接力就换模块继续跑，否则停会话。
+                    //
+                    // 正式版原文（`BotEngine.cs:720-734`）：「全部完成 → 接力
+                    // 「{next.Name}」继续挂机（同一会话，场次从 0 重新计数）」。
+                    // 用户 2026-11-28 的要求是「周活动刷完接着挂我的联赛」，
+                    // 若这里直接 `stop()`，接力配置等于没有。
+                    let target = self.session.handoff_to().map(|s| s.to_string());
+                    if let Some(target) = target {
+                        let next = match self.brain_factory.as_mut() {
+                            Some(f) => f(&target),
+                            None => None,
+                        };
+                        match next {
+                            Some(brain) => {
+                                let name = bot_core::catalog::find(&target)
+                                    .map(|m| m.name)
+                                    .unwrap_or(target.as_str());
+                                match self.session.hand_off(&target) {
+                                    Ok(()) => {
+                                        self.brain = Some(brain);
+                                        // 换模块后必须清掉「同动作连续几拍」与
+                                        // 「上次动作」——新模块的第一拍不该被
+                                        // 旧模块的最后一次按键压住。
+                                        self.last_action = ActionKind::None;
+                                        self.same_action_streak = 0;
+                                        self.last_action_ms = 0;
+                                        self.last_idle_ms = None;
+                                        self.last_quick_ms = None;
+                                        self.last_click_ms = 0;
+                                        self.last_click_x = f64::NAN;
+                                        self.last_click_y = f64::NAN;
+                                        self.reconnect.reset();
+                                        self.popup_reposition = 0;
+        self.popup_last_note = None;
+        self.popup_last_log_streak = 0;
+                                        self.liveness.reset();
+                                        self.io.log(
+                                            "Success",
+                                            &format!(
+                                                "{reason} → 接力「{name}」继续挂机\
+                                                 （同一会话，本模块场次从 0 重新计数）"
+                                            ),
+                                        );
+                                        return LoopOutcome::Continue;
+                                    }
+                                    Err(e) => {
+                                        self.io
+                                            .log("Warn", &format!("接力「{target}」失败：{e}"));
+                                    }
+                                }
+                            }
+                            None => {
+                                self.io.log(
+                                    "Warn",
+                                    &format!("接力目标「{target}」没有状态机，改为停止挂机"),
+                                );
+                            }
+                        }
+                    }
+                    let _ = self.session.stop();
+                    self.halted = true;
+                    return LoopOutcome::Completed(reason);
+                }
+                ModuleStep::Error(e) => {
+                    self.io.log("Error", &format!("模块报错：{e}"));
+                    // 停会话 + 置 halt：不置的话下一拍模块会返回同一个 Error，
+                    // 每 100ms 一条，几十秒就把日志刷满（实测 206 条）。
+                    let _ = self.session.stop();
+                    self.halted = true;
+                    return LoopOutcome::Failed(e);
+                }
+                other => {
+                    let action = other.to_action();
+                    // 场次记账由**引擎**判定，不由模块上报。
+                    //
+                    // 这是 AGENTS.md `ARCH-MATCHPLAY-OWNED` 的要求：模块里出现
+                    // 「MatchesDone++」是违规——模块不知道自己是不是真的打完了
+                    // （可能只是进了详情页又退回）。
+                    //
+                    // 判据交给 `MatchTracker`（对应正式版 `MatchSessionTracker`），
+                    // 它把「见到终场页 / 回到菜单 / 5 分钟无比赛特征」三种收尾分开，
+                    // 并且只有前两种算可信。旧的「上一帧 InMatch 且这一帧 ResultConfirm」
+                    // 会在角区误判时重复计数（正式版实测：完成场次 76、游戏战绩 29 场）。
+                    decide::Decision {
+                        action,
+                        match_finished: match_tick.ended_trusted,
+                        key_match: match_tick.key_match,
+                        reason: format!("模块决策：{action:?}"),
+                    }
+                }
+            }
+        } else {
+            decide::decide_with(
+                observation.screen,
+                &observation.evidence,
+                self.session.streak(),
+                self.session.in_match(),
+                self.config.result_a_key_count,
+            )
+        };
+
+        // 结束判定一律以 `MatchTracker` 为准：共享 `decide` 的 `streak >= 3` 只是
+        // 「结算页按够 3 下」的意思，不能拿来当「这场比赛算不算打完」。
+        let mut decision = decide::Decision {
+            match_finished: match_tick.ended_trusted,
+            key_match: match_tick.key_match,
+            ..decision
+        };
+
+        // 弹窗焦点细化（对应 C# `MatchBrain.Decide` 的 `case Popup:` →
+        // `PopupBrain.Decide`）。放在这里、不在模块之前：模块/共享决策已经
+        // 决定「要按 A」，这一步只决定「先挪一格再按 A」。
+        self.refine_popup(&mut decision, observation.screen);
+
+        // 右下角「下一步」快通道（对应 C# `MatchBrain.Decide.cs:34-61`）。
+        // 放在弹窗细化之后：弹窗优先，快通道只在「没有弹窗可挑」时才生效。
+        self.refine_quick(&mut decision, observation.screen, now);
+
+        if decision.action != ActionKind::None {
+            // 同一界面上重复同一个动作只在**必要时**重发：
+            //
+            // 1. 第一次必发；
+            // 2. 之后要等「重发窗口」——按键没生效（界面没变）时，
+            //    隔 `retap_after_ms` 再补一次，而不是每帧狂按；
+            // 3. 界面变了立刻允许再发。
+            //
+            // 为什么不能每帧发：真实游戏里同一个按钮连按，第二次常被当成
+            // 「再点一次」——会进二级菜单、重复开赛、或在弹窗上连点跳过奖励。
+            // 为什么又不能只发一次：按键被吞（手柄丢帧）时界面永远不动，
+            // 会话就卡死到页面超时。所以留一个迟到的重试窗口。
+            let same_as_last =
+                self.last_action == decision.action && self.last_screen == observation.screen;
+            let repeat = if same_as_last { self.same_action_streak + 1 } else { 1 };
+
+            // 方向键**不受重发窗口限制**：它的语义就是「连续按多次移动多格」。
+            // 如果按同一套抑制规则，光标只会动一格就停，永远选不到第 3 项。
+            //
+            // 代价：方向键会每帧都发。这是可接受的——D-pad 移动是幂等的，
+            // 按住就是持续移动，游戏本身也是这么处理的。
+            let due = if self.quick_due {
+                // 快通道自带节奏（`last_quick_ms` + `hold_ms`）已经判过一次了，
+                // 再套 `retap_after_ms`（1500）等于把 200/350/400 直接作废。
+                true
+            } else if decision.action.is_direction() {
+                true
+            } else if !same_as_last {
+                true
+            } else {
+                now.saturating_sub(self.last_action_ms) >= self.config.retap_after_ms
+            };
+
+            if due {
+                if let Err(e) = self.send_action(decision.action) {
+                    let msg = format!("发手柄失败：{e}");
+                    self.io.log("Error", &msg);
+                    return LoopOutcome::Failed(msg);
+                }
+                self.session.note_action(decision.action);
+                self.liveness.note_action();
+                self.last_action_ms = now;
+            }
+
+            self.last_action = decision.action;
+            self.same_action_streak = repeat;
+        }
+
+        // 比赛内挂机节奏（对应正式版 `MatchPlay.IdleTapAsync`）。
+        //
+        // 为什么必须做：从判到 InMatch 到终场页有 6~20 分钟，全程零输入会被游戏的
+        // 「零输入判定」踢出去，也拿不到任何成就。正式版为此在 `MatchPlay` 里做了
+        // 一份共享实现，因为「此前 5 个模块各抄一份，漏改就是场次虚高/漏计」。
+        //
+        // 只在「比赛内 + 本帧没有别的动作」时点：有其他动作说明模块正在推进某个
+        // 页面，此时插一个随机 A/RT 会打断它（国服结算页的确认按钮就会被打偏）。
+        if decision.action == ActionKind::None {
+            if let Some((idle_action, wait_ms)) =
+                self.session
+                    .idle_tap(&self.config, observation.screen, now, self.last_idle_ms)
+            {
+                if let Err(e) = self.tap_counted(idle_action, self.config.tap_hold_ms) {
+                    self.io.log("Error", &format!("发手柄失败：{e}"));
+                    return LoopOutcome::Failed(format!("发手柄失败：{e}"));
+                }
+                self.last_idle_ms = Some(now);
+                self.liveness.note_action();
+                if self.session.idle_log_due(now) {
+                    self.io.log(
+                        "Debug",
+                        &format!(
+                            "比赛挂机中：按用户节奏随机点击 {}（{:.1}s 间隔）",
+                            if self.config.idle_use_trigger { "RT" } else { "A" },
+                            wait_ms as f64 / 1000.0
+                        ),
+                    );
+                }
+            }
+        }
+
+        // `last_screen` 必须**每帧**更新，不能只在发动作时更新。
+        //
+        // 原因：比赛内状态机不按键（`ActionKind::None`），如果只在发动作时记录界面，
+        // 「上一帧在比赛内」这个事实就永远记不下来——于是
+        // 「比赛 → 结算」的场次判定永远不成立，场次永远是 0。
+        // 这个 bug 是 `--selftest` 端到端跑出来的，单测覆盖不到。
+        self.last_screen = observation.screen;
+
+        // 场次记账：只在 MatchPlay 等价层（Session）里 +1
+        if decision.match_finished {
+            self.session.record_match(decision.key_match);
+            let stats = self.session.stats(self.started);
+            self.io.report_stats(&stats);
+            // 文案对齐正式版 `MatchPlay.cs:118`：一行说清「打完了什么、用了多久、
+            // 累计几场、凭什么判定结束」。依据不能省 —— 场次虚高是这套脚本历史上
+            // 最大的投诉，用户拿日志对账时全靠这一个词区分「真终场」和「误判」。
+            self.io.log(
+                "Success",
+                &format!(
+                    "一场比赛结束（{}用时 {}，累计 {} 场；判定依据：{}）",
+                    if decision.key_match { "关键比赛，" } else { "" },
+                    match_tick.duration_text(),
+                    stats.matches_done,
+                    self.session.tracker().last_end_reason().label()
+                ),
+            );
+            if let Some(reason) = self.session.check_stop_condition(&self.config) {
+                self.io.log("Info", &reason);
+                let _ = self.session.stop();
+                return LoopOutcome::Completed(reason);
+            }
+        }
+
+        LoopOutcome::Continue
+    }
+
+    /// 发一个键，并把耗时累计到本拍的「动作」项。
+    ///
+    /// 为什么要包一层而不是在 `observe` 里估：正式版 `PerfTrace.ActionMs`
+    /// 统计的是「场景在一轮里花在 Pad 上的累计时间」，而虚拟手柄的一次
+    /// `tap` 要等按下、保持、抬起、再等 gap，实机 200~400ms 很常见 ——
+    /// 这一段常常是整轮里最大的一块，估出来就失去了「谁慢」的意义。
+    fn tap_counted(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
+        let t0 = Instant::now();
+        let out = self.io.tap(action, hold_ms);
+        self.action_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        out
+    }
+
+    /// 把「直接 A」细化成「按上下关系挪一格再 A」（对应 C# `PopupBrain.Decide`）。
+    ///
+    /// **只在**屏是 `Popup` 且当前决策已经是「直接确认」时才动手 —— 模块若给了
+    /// 别的动作（比如 `cn_reward` 的点击/RT），一律不碰。正式版也是这个位置：
+    /// `MatchBrain.Decide` 的 `case Popup:` 里调一次 `PopupBrain.Decide`，改的只是
+    /// 那一句「按 A」的细节，不改「要不要按」。
+    fn refine_popup(&mut self, decision: &mut Decision, screen: Screen) {
+        if !screen.is_popup_like() || decision.action != ActionKind::Confirm {
+            self.popup_reposition = 0;
+            self.popup_last_note = None;
+            self.popup_last_log_streak = 0;
+            return;
+        }
+        // A 永不生效的 RT 型页面：30 轮后每 5 轮按一次 B 逃生（`PeriodicBackAction`）。
+        // 这条要在焦点判定**之前**，因为那时按什么都不重要了，先脱身。
+        let streak = self.session.streak();
+        if decide::popup_escape_due(streak) {
+            decision.action = ActionKind::Back;
+            self.log_popup_change(streak, format!("久按无效（{streak} 轮），B 逃生"), "Info");
+            return;
+        }
+        let probe = self.io.popup_probe();
+        let (action, note) = match probe {
+            Some(p) => (p.action, p.note),
+            None => (
+                PopupAction::PressConfirm,
+                "没读到焦点（无像素帧或读不出高光）→ 直接 A".to_string(),
+            ),
+        };
+        // 挪格两次画面还不变 → 退回「直接 A」。
+        //
+        // 用同屏轮数当「画面没变」的判据：streak 只在界面不变时累加，
+        // 换了画面它就归 1，所以「挪了两轮还在同一屏」正好等价于「没效果」。
+        let repositioning =
+            matches!(action, PopupAction::UpThenConfirm | PopupAction::DownThenConfirm);
+        if repositioning {
+            self.popup_reposition = self.popup_reposition.saturating_add(1);
+            if self.popup_reposition > decide::CONFIRM_REPOSITION_ROUNDS {
+                self.popup_reposition = 0;
+                self.log_popup_change(
+                    streak,
+                    format!(
+                        "高光挪格 {} 轮以上画面未变，改用直接 A（原判：{note}）",
+                        decide::CONFIRM_REPOSITION_ROUNDS
+                    ),
+                    "Warn",
+                );
+                return;
+            }
+        } else {
+            self.popup_reposition = 0;
+        }
+        // 只在**结论变了**或**很久没说话**时才写一行。
+        //
+        // 正式版 `PopupBrain.Decide` 是同一条路子：它返回「按哪个键」，
+        // 打不打日志由上层按「这一拍结论是否与上一拍相同」决定。不这么做的话，
+        // 一个 20 秒没按钮词的弹窗会刷出 20 多条一模一样的「弹窗：不动」。
+        self.log_popup_change(streak, format!("{} —— {note}", action.label()), "Info");
+
+        // 「先挪一格再 A」是**两个**手柄消息。这里直接落成复合动作
+        // （正式版 `PadUpConfirm` / `PadDownConfirm`），由 `send_action`
+        // 在一拍内按正式版的原配方展开 —— 中间留 250ms，正式版原注释：
+        // 「上移后留时给游戏刷新焦点，否则 A 落在旧焦点(取消)上」。
+        if let Some(dir) = action.direction() {
+            decision.action = if dir {
+                ActionKind::UpConfirm
+            } else {
+                ActionKind::DownConfirm
+            };
+        }
+    }
+
+    /// 弹窗结论日志的节流：结论变化立即写，没变化每 [`POPUP_LOG_HEARTBEAT`] 轮写一次。
+    fn log_popup_change(&mut self, streak: u32, note: String, level: &str) {
+        let changed = self.popup_last_note.as_deref() != Some(note.as_str());
+        let due = changed
+            || streak.saturating_sub(self.popup_last_log_streak) >= POPUP_LOG_HEARTBEAT;
+        if !due {
+            return;
+        }
+        self.popup_last_note = Some(note.clone());
+        self.popup_last_log_streak = streak;
+        self.io.log(level, &format!("弹窗：{note}"));
+    }
+
+    /// 发一个动作。复合动作（`UpConfirm` / `LoginNav` / `BackAfterConfirm`）
+    /// 在这里按正式版 `MatchActionExecutor` 的原配方展开成一串单键。
+    ///
+    /// 为什么展开点放在引擎而不是模块：模块只看得到「这一步该干什么」，
+    /// 而「上移之后必须留 250ms」是**手感**，属于执行层。模块自己排队发的话，
+    /// 间隔由 `poll_ms` 决定（菜单态 900ms），A 会晚到将近一秒 —— 焦点早就
+    /// 被别的动画抢走了，等于白挪。正式版把这些键序收敛在
+    /// `MatchActionExecutor.ExecuteAsync` 一处，改一次全模块生效。
+    fn send_action(&mut self, action: ActionKind) -> anyhow::Result<()> {
+        let hold = self.config.tap_hold_ms;
+        match action {
+            ActionKind::UpConfirm => {
+                self.tap_counted(ActionKind::Up, hold)?;
+                // 正式版原注释：「上移后留时给游戏刷新焦点，否则 A 落在旧焦点(取消)」。
+                std::thread::sleep(Duration::from_millis(250));
+                self.tap_counted(ActionKind::Confirm, hold)
+            }
+            ActionKind::DownConfirm => {
+                self.tap_counted(ActionKind::Down, hold)?;
+                self.tap_counted(ActionKind::Confirm, hold)
+            }
+            ActionKind::LoginNav => {
+                self.tap_counted(ActionKind::Down, hold)?;
+                self.tap_counted(ActionKind::Right, hold)?;
+                self.tap_counted(ActionKind::Confirm, hold)
+            }
+            ActionKind::BackAfterConfirm => {
+                // 正式版原注释：「B 多次无效：先上移把焦点从「取消」移到确认键，
+                // 再 A 确认（直接 A 可能落在取消键上继续死循环），最后 B 返回」。
+                self.tap_counted(ActionKind::Up, hold)?;
+                self.tap_counted(ActionKind::Confirm, hold)?;
+                self.tap_counted(ActionKind::Back, hold)
+            }
+            // 右摇杆拨动的保持时长与普通按键不同：正式版 `Pad.RsFlick` 走
+            // `FlickRightStickAsync(dir, Jitter(160), Jitter(200))`，而普通
+            // `TapHoldMs` 是 130。用 130 拨动时，实机上偶尔会「拨了但面板没换」
+            // —— 摇杆要停在偏转态撑够时间才被识别成一次拨动。
+            action if action.is_flick() => self.tap_counted(action, FLICK_HOLD_MS),
+            other => self.tap_counted(other, hold),
+        }
+    }
+
+    /// 右下角「下一步」快通道（对应 C# `MatchBrain.Decide.cs:34-61`）。
+    ///
+    /// 三条否决（弹窗带取消词 / 设置难度面板 / 右下角没有推进键）全部在识别层
+    /// （`bot_vision::quick`）做完 —— 引擎这一层既看不到 OCR 也看不到像素。
+    /// 这里只管两件事：**这一拍该不该发**、**隔多久才允许再发**。
+    ///
+    /// 为什么不能直接复用 `retap_after_ms`：那是给「普通重试」用的 1500ms，
+    /// 而官方给的快通道节奏是 200（纯推进覆盖层）/ 350（像素兜底）/ 400（比赛中），
+    /// 右下角那枚蓝键常常只闪 1~2 秒，等 1.5 秒就整段过渡白等。
+    ///
+    /// 为什么只在 `decision.action == None` 时接管：正式版这条通道在
+    /// `MatchBrain.Decide` 的最前面，只有场景层这一拍没给动作时才会走到；
+    /// 模块已经给了 RT/点击/翻页，插一枚 A 会把它打断。
+    fn refine_quick(&mut self, decision: &mut Decision, screen: Screen, now: u64) {
+        self.quick_due = false;
+        if decision.action != ActionKind::None {
+            return;
+        }
+        // `Screen` 已按 C# `MatchScreen` 全量展开：正式版这条快通道覆盖的是
+        // 「比赛内 / 终场 / 结算弹窗 / 认不出的页面」，对应 24 值里的
+        // `InMatch`、`FullTime`、`HasConfirm`（旧粗分类把它和终场合并成
+        // `ResultConfirm`）与 `Unknown`。`CnMatchPause` 刻意不在内：那一页要按
+        // B 回比赛，快通道把 A 连点上去只会停在暂停菜单里空转。
+        let allowed = matches!(
+            screen,
+            Screen::InMatch | Screen::FullTime | Screen::HasConfirm | Screen::Unknown
+        );
+        if !allowed {
+            return;
+        }
+        // 同屏卡了 30 轮以上：这枚键根本推不动（A 永不生效的触点），
+        // 快通道再快也是空转，交给 B 逃生与页面超时。
+        if self.session.streak() >= decide::CONFIRM_ESCAPE_STREAK {
+            return;
+        }
+        let Some(hint) = self.io.quick_hint() else {
+            return;
+        };
+        if let Some(last) = self.last_quick_ms {
+            if now.saturating_sub(last) < hint.hold_ms as u64 {
+                return;
+            }
+        }
+        decision.action = ActionKind::Confirm;
+        // 复用自己的节奏：告诉动作分发处「这一拍不受 `retap_after_ms` 约束」。
+        self.quick_due = true;
+        self.last_quick_ms = Some(now);
+        self.io
+            .log("Debug", &format!("{} —— {}", hint.reason, hint.note));
+    }
+
+    /// 跑一次完整的输入活性探测序列：依次按 下 / A / B，每次之后强制重读一次
+    /// 页面文字；任何一次变了就判活。
+    ///
+    /// ## 为什么在 IO 层而不是引擎
+    ///
+    /// 每一步之后都要「强制重跑一次 OCR」——OCR 在 `RealIo` 手里
+    /// （异步 sidecar + 节流），引擎只该看到结论。
+    ///
+    /// ## 判死之后怎么办
+    ///
+    /// 只返回结论，**不在这里停会话**：停会话要打日志、要落 `halted`、
+    /// 要让 GUI 看到状态，那是 `tick()` 的事。
+    pub fn probe_liveness(&mut self, before: Option<&str>) -> bool {
+        let Some(alive) = self.io.liveness_probe() else {
+            // IO 不支持探测（演练 / 测试）：保守判活。
+            // 宁可让页面超时去兜底，也不能因为「探测不了」把用户的会话停掉。
+            return true;
+        };
+        let _ = before;
+        alive
+    }
+
+    /// 跑到结束（实机用它；测试用 step 单步）。
+    pub fn run(&mut self) -> LoopOutcome {
+        loop {
+            match self.step() {
+                LoopOutcome::Continue => {
+                    std::thread::sleep(Duration::from_millis(self.config.poll_ms));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// 取引擎 IO 的预览帧（右栏实时画面用）。
+    pub fn preview_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        self.io.preview_frame()
+    }
+
+    /// 上一帧是不是全黑。主循环用它判「GDI 兜底 + 停靠 = 黑帧」。
+    pub fn last_frame_blind(&self) -> bool {
+        self.io.last_frame_blind()
+    }
+
+    /// 当前抓帧后端是不是 GDI PrintWindow 兜底。
+    pub fn capture_backend_is_gdi(&self) -> bool {
+        self.io.capture_backend_is_gdi()
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        let mut stats = self.session.stats(self.started);
+        // 分段耗时由引擎持有（`session` 看不到抓帧与发键），所以在这里贴上去。
+        // 60 秒内的每一次 `report_stats` 都会带上当前滚动平均值，GUI 侧栏直显。
+        stats.perf = Some(self.perf.describe());
+        stats
+    }
+
+    /// 分段耗时统计（GUI 侧栏 / 日志 / 测试）。
+    pub fn perf(&self) -> &PerfTrace {
+        &self.perf
+    }
+
+    /// 最近一帧的观察结果（GUI 的「感知」行 / 「当前画面」）。
+    ///
+    /// 为什么不让 IO 自己发事件：`EngineIo` 是「抓帧 + 发键」的抽象，
+    /// 它不该知道界面长什么样；而 GUI 线程本来就在每拍读 `stats()`，
+    /// 顺手读一下这里的最后一帧最省事，也不会把事件节奏和观察节奏绑死。
+    pub fn last_observation(&self) -> Option<&Observation> {
+        self.last_observation.as_ref()
+    }
+}
+
+impl<I: EngineIo> EngineIo for Box<I> {
+    fn observe(&mut self) -> anyhow::Result<Observation> {
+        (**self).observe()
+    }
+    fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
+        (**self).tap(action, hold_ms)
+    }
+    fn log(&mut self, level: &str, text: &str) {
+        (**self).log(level, text)
+    }
+    fn report_stats(&mut self, stats: &EngineStats) {
+        (**self).report_stats(stats)
+    }
+    fn now_ms(&mut self) -> u64 {
+        (**self).now_ms()
+    }
+    fn preview_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        (**self).preview_frame()
+    }
+    /// OCR 快照转发
+    fn ocr_result(&mut self) -> Option<OcrSnapshot> {
+        (**self).ocr_result()
+    }
+    fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
+        (**self).frame_bgra()
+    }
+    fn last_frame_blind(&self) -> bool {
+        (**self).last_frame_blind()
+    }
+    fn capture_backend_is_gdi(&self) -> bool {
+        (**self).capture_backend_is_gdi()
+    }
+    fn reconnect_probe(&mut self) -> Option<ReconnectProbe> {
+        (**self).reconnect_probe()
+    }
+    fn popup_probe(&mut self) -> Option<PopupProbe> {
+        (**self).popup_probe()
+    }
+    fn quick_hint(&mut self) -> Option<QuickHint> {
+        (**self).quick_hint()
+    }
+    fn liveness_signature(&mut self) -> Option<String> {
+        (**self).liveness_signature()
+    }
+    fn liveness_probe(&mut self) -> Option<bool> {
+        (**self).liveness_probe()
+    }
+    fn local_now(&self) -> Option<(i64, u32)> {
+        (**self).local_now()
+    }
+    fn last_timing(&self) -> Option<crate::perf::IoTiming> {
+        (**self).last_timing()
+    }
+    fn reset_pad(&mut self) -> anyhow::Result<()> {
+        (**self).reset_pad()
+    }
+    fn capture_frame(&mut self, tag: &str, reason: &str) {
+        (**self).capture_frame(tag, reason)
+    }
+    fn click_norm(&mut self, x: f64, y: f64, hold_ms: u32) -> anyhow::Result<()> {
+        (**self).click_norm(x, y, hold_ms)
+    }
+    fn click_norm_mode(
+        &mut self,
+        x: f64,
+        y: f64,
+        hold_ms: u32,
+        foreground: bool,
+    ) -> anyhow::Result<()> {
+        (**self).click_norm_mode(x, y, hold_ms, foreground)
+    }
+}
+
+/// 让 `Box<dyn EngineIo>` 也能直接当 `Engine<Box<dyn EngineIo>>` 用。
+impl EngineIo for Box<dyn EngineIo> {
+    fn observe(&mut self) -> anyhow::Result<Observation> {
+        (**self).observe()
+    }
+    fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
+        (**self).tap(action, hold_ms)
+    }
+    fn log(&mut self, level: &str, text: &str) {
+        (**self).log(level, text)
+    }
+    fn report_stats(&mut self, stats: &EngineStats) {
+        (**self).report_stats(stats)
+    }
+    fn now_ms(&mut self) -> u64 {
+        (**self).now_ms()
+    }
+    fn preview_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        (**self).preview_frame()
+    }
+    /// OCR 快照转发
+    fn ocr_result(&mut self) -> Option<OcrSnapshot> {
+        (**self).ocr_result()
+    }
+    fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
+        (**self).frame_bgra()
+    }
+    fn last_frame_blind(&self) -> bool {
+        (**self).last_frame_blind()
+    }
+    fn capture_backend_is_gdi(&self) -> bool {
+        (**self).capture_backend_is_gdi()
+    }
+    fn reconnect_probe(&mut self) -> Option<ReconnectProbe> {
+        (**self).reconnect_probe()
+    }
+    fn popup_probe(&mut self) -> Option<PopupProbe> {
+        (**self).popup_probe()
+    }
+    fn quick_hint(&mut self) -> Option<QuickHint> {
+        (**self).quick_hint()
+    }
+    fn liveness_signature(&mut self) -> Option<String> {
+        (**self).liveness_signature()
+    }
+    fn liveness_probe(&mut self) -> Option<bool> {
+        (**self).liveness_probe()
+    }
+    fn local_now(&self) -> Option<(i64, u32)> {
+        (**self).local_now()
+    }
+    fn last_timing(&self) -> Option<crate::perf::IoTiming> {
+        (**self).last_timing()
+    }
+    fn reset_pad(&mut self) -> anyhow::Result<()> {
+        (**self).reset_pad()
+    }
+    fn capture_frame(&mut self, tag: &str, reason: &str) {
+        (**self).capture_frame(tag, reason)
+    }
+    fn click_norm(&mut self, x: f64, y: f64, hold_ms: u32) -> anyhow::Result<()> {
+        (**self).click_norm(x, y, hold_ms)
+    }
+    fn click_norm_mode(
+        &mut self,
+        x: f64,
+        y: f64,
+        hold_ms: u32,
+        foreground: bool,
+    ) -> anyhow::Result<()> {
+        (**self).click_norm_mode(x, y, hold_ms, foreground)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decide::Screen;
+    use std::collections::VecDeque;
+
+    /// 脚本化 IO：按队列吐出观察结果，记录收到的动作。
+    struct FakeIo {
+        frames: VecDeque<Observation>,
+        actions: Vec<ActionKind>,
+        logs: Vec<(String, String)>,
+        stats_reports: Vec<EngineStats>,
+        clock: u64,
+        fail_observe: bool,
+        /// 收到的存帧请求（tag, reason）。
+        captures: Vec<(String, String)>,
+        /// 每帧返回的掉线重连识别结论（队列空了就一直返回 `None`）。
+        probes: VecDeque<Option<ReconnectProbe>>,
+        /// 每帧返回的弹窗焦点识别结论（队列空了就一直返回 `None`）。
+        popups: VecDeque<Option<PopupProbe>>,
+        /// 每帧返回的「右下角下一步」快通道结论（队列空了就一直返回 `None`）。
+        quicks: VecDeque<Option<QuickHint>>,
+        /// 每帧返回的页面文字指纹（队列空了就一直返回 `None`，即不参与活性判定）。
+        signatures: VecDeque<Option<String>>,
+        /// `liveness_probe()` 的返回值（`None` = 这个假 IO 不会探测）。
+        probe_alive: Option<bool>,
+        /// 每拍返回的本地时间（`None` = 不知道时间，作息调度不参与判定）。
+        local: Option<(i64, u32)>,
+        /// 收到过几次 `reset_pad()`（作息休息那一刻必须调一次）。
+        pad_resets: u32,
+    }
+
+    impl FakeIo {
+        fn new(frames: Vec<Observation>) -> Self {
+            Self {
+                frames: frames.into(),
+                actions: Vec::new(),
+                logs: Vec::new(),
+                stats_reports: Vec::new(),
+                clock: 0,
+                fail_observe: false,
+                captures: Vec::new(),
+                probes: VecDeque::new(),
+                popups: VecDeque::new(),
+                quicks: VecDeque::new(),
+                signatures: VecDeque::new(),
+                probe_alive: None,
+                local: None,
+                pad_resets: 0,
+            }
+        }
+    }
+
+    impl EngineIo for FakeIo {
+        fn observe(&mut self) -> anyhow::Result<Observation> {
+            if self.fail_observe {
+                anyhow::bail!("模拟抓帧失败");
+            }
+            // 队列空了就一直返回最后一帧
+            if self.frames.len() > 1 {
+                Ok(self.frames.pop_front().unwrap())
+            } else {
+                Ok(self.frames.front().cloned().unwrap_or_default())
+            }
+        }
+        fn tap(&mut self, action: ActionKind, _hold_ms: u32) -> anyhow::Result<()> {
+            self.actions.push(action);
+            Ok(())
+        }
+        fn log(&mut self, level: &str, text: &str) {
+            self.logs.push((level.into(), text.into()));
+        }
+        fn report_stats(&mut self, stats: &EngineStats) {
+            self.stats_reports.push(stats.clone());
+        }
+        fn now_ms(&mut self) -> u64 {
+            // 每次询问推进 1000ms，方便跨过节流
+            self.clock += 1000;
+            self.clock
+        }
+        fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
+            None
+        }
+        fn capture_frame(&mut self, tag: &str, reason: &str) {
+            self.captures.push((tag.into(), reason.into()));
+        }
+        fn reconnect_probe(&mut self) -> Option<ReconnectProbe> {
+            if self.probes.len() > 1 {
+                self.probes.pop_front().unwrap()
+            } else {
+                self.probes.front().cloned().unwrap_or(None)
+            }
+        }
+        fn popup_probe(&mut self) -> Option<PopupProbe> {
+            if self.popups.len() > 1 {
+                self.popups.pop_front().unwrap()
+            } else {
+                self.popups.front().cloned().unwrap_or(None)
+            }
+        }
+        fn quick_hint(&mut self) -> Option<QuickHint> {
+            if self.quicks.len() > 1 {
+                self.quicks.pop_front().unwrap()
+            } else {
+                self.quicks.front().cloned().unwrap_or(None)
+            }
+        }
+        fn liveness_signature(&mut self) -> Option<String> {
+            if self.signatures.len() > 1 {
+                self.signatures.pop_front().unwrap()
+            } else {
+                self.signatures.front().cloned().unwrap_or(None)
+            }
+        }
+        fn liveness_probe(&mut self) -> Option<bool> {
+            self.probe_alive
+        }
+        fn local_now(&self) -> Option<(i64, u32)> {
+            self.local
+        }
+        fn reset_pad(&mut self) -> anyhow::Result<()> {
+            self.pad_resets = self.pad_resets.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    fn obs(screen: Screen) -> Observation {
+        Observation {
+            screen,
+            score: 0.9,
+            evidence: String::new(),
+            words: 0,
+            dets: 0,
+            blind: false,
+        }
+    }
+
+    fn cfg() -> EngineConfig {
+        EngineConfig {
+            ocr_interval_ms: 0,
+            ocr_interval_in_match_ms: 0,
+            ..Default::default()
+        }
+    }
+
+    /// 全黑帧（感知全盲）。
+    fn blind_obs(screen: Screen) -> Observation {
+        Observation {
+            blind: true,
+            evidence: "全黑帧".into(),
+            ..obs(screen)
+        }
+    }
+
+    #[test]
+    fn start_rejects_unknown_module() {
+        let mut e = Engine::new(FakeIo::new(vec![]), cfg());
+        assert!(e.start("nope", None).is_err());
+    }
+
+    // ---- 回归：`last_screen` 必须每帧更新 ----
+    //
+    // 这个 bug 是 `--selftest` 端到端跑出来的：比赛内状态机不按键（ActionKind::None），
+    // 而 `last_screen` 原先只在「发了动作」时更新，于是「上一帧在比赛内」这个
+    // 事实永远记不下来 → 「比赛 → 结算」的场次判定永不成立 → 场次永远 0。
+    //
+    // 下面这条测试用**无动作路径**走一遍 比赛→结算，断言场次 +1。
+
+    /// 一个永远返回 Wait（不按键）的状态机。
+    struct SilentBrain;
+
+    impl ModuleBrain for SilentBrain {
+        fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
+            ModuleStep::Wait
+        }
+        fn in_match(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn match_counted_even_when_brain_never_taps() {
+        // 脚本：比赛 2 帧 → 结算 1 帧
+        let mut e = Engine::new(
+            FakeIo::new(vec![
+                obs(Screen::InMatch),
+                obs(Screen::InMatch),
+                obs(Screen::FullTime),
+                obs(Screen::FullTime),
+            ]),
+            cfg(),
+        );
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(SilentBrain));
+
+        // 跑够帧数让「比赛 → 结算」的转换发生
+        for _ in 0..4 {
+            e.step();
+        }
+
+        assert_eq!(
+            e.stats().matches_done,
+            1,
+            "比赛→结算必须记一场，即使状态机全程没按键"
+        );
+    }
+
+    // ---- 回归：全黑帧下绝不盲按 ----
+    //
+    // 正式版踩过的坑（`BotEngine.cs:512-521`，2026-10-11 用户实机）：
+    // 捕获链路在停靠/驱动异常时产出全黑帧，角区探针把黑帧连续判成 InMatch，
+    // 于是机器人随机按 A —— 把联赛主页当比赛挂机、误开新比赛、不选难度不买道具。
+    // 修法是引擎层硬守卫：`blind` 为真就整拍挂起，不识别、不按键、不记账。
+    #[test]
+    fn blind_frames_suspend_every_action_and_do_not_touch_the_tracker() {
+        let mut e = Engine::new(
+            FakeIo::new(vec![
+                blind_obs(Screen::InMatch),
+                blind_obs(Screen::MatchHub),
+                blind_obs(Screen::FullTime),
+            ]),
+            cfg(),
+        );
+        e.start("intl", None).unwrap();
+
+        for _ in 0..12 {
+            e.step();
+        }
+
+        let io = e.io_mut();
+        assert!(
+            io.actions.is_empty(),
+            "黑帧下不得发任何键，实际发了 {:?}",
+            io.actions
+        );
+        assert_eq!(
+            e.stats().matches_done,
+            0,
+            "黑帧被当成 InMatch→结算会虚增场次"
+        );
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(lvl, t)| lvl == "Warn" && t.contains("画面全黑")),
+            "必须留下一条「已暂停挂机操作」的告警，否则用户只看到机器不动"
+        );
+    }
+
+    #[test]
+    fn blind_warning_is_throttled_to_one_per_thirty_seconds() {
+        // FakeIo 的 now_ms 每次 +1000，12 拍 ≈ 12 秒，只该打一条。
+        let mut e = Engine::new(
+            FakeIo::new(vec![blind_obs(Screen::Unknown)]),
+            cfg(),
+        );
+        e.start("intl", None).unwrap();
+        for _ in 0..12 {
+            e.step();
+        }
+        let hits = e
+            .io_mut()
+            .logs
+            .iter()
+            .filter(|(lvl, t)| lvl == "Warn" && t.contains("画面全黑"))
+            .count();
+        assert_eq!(hits, 1, "30 秒内重复告警会把日志刷满，实际 {hits} 条");
+    }
+
+    // ---- 回归：掉线重连弹窗必须由引擎统一拦截 ----
+    //
+    // 正式版踩过的坑（`PopupBrain` 注释，实机 2026-11-20 11:10）：掉线重连弹窗盖在天梯
+    // 活动页上，场景层判 Unknown 后盲按 A，正好落在默认焦点「取消」上 = 放弃重连，
+    // 游戏退回标题/黑屏，挂机整夜空转。
+    fn reconnect_probe(text: bool) -> ReconnectProbe {
+        ReconnectProbe {
+            text_evidence: text,
+            action: ReconnectAction::DownThenConfirm,
+            note: "焦点在「取消」".into(),
+        }
+    }
+
+    #[test]
+    fn text_evidence_reconnect_presses_down_then_a_and_nothing_else() {
+        let mut io = FakeIo::new(vec![obs(Screen::Unknown)]);
+        io.probes.push_back(Some(reconnect_probe(true)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step();
+
+        let actions = &e.io_mut().actions;
+        assert_eq!(
+            actions.as_slice(),
+            &[ActionKind::Down, ActionKind::Confirm],
+            "必须「下×1 → A」，绝不能直接按 A（那一格是取消）"
+        );
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(lvl, t)| lvl == "Warn" && t.contains("掉线重连")),
+            "必须留一条处置日志，否则用户不知道刚才按了什么"
+        );
+    }
+
+    #[test]
+    fn structural_only_evidence_waits_one_round_before_acting() {
+        let mut io = FakeIo::new(vec![obs(Screen::Unknown)]);
+        // 连续两帧都只有版式证据，第三帧开始冷却
+        io.probes.push_back(Some(reconnect_probe(false)));
+        io.probes.push_back(Some(reconnect_probe(false)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step();
+        assert!(
+            e.io_mut().actions.is_empty(),
+            "第一帧只有版式证据：不得按键（2026-11-20 15:23 的乱点事故）"
+        );
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(lvl, t)| lvl == "Warn" && t.contains("先观察一轮")),
+            "要留一条「先观察一轮」的说明"
+        );
+
+        e.step();
+        assert_eq!(
+            e.io_mut().actions.as_slice(),
+            &[ActionKind::Down, ActionKind::Confirm],
+            "第二轮仍成立才动手"
+        );
+    }
+
+    #[test]
+    fn a_single_structural_frame_never_presses_anything() {
+        let mut io = FakeIo::new(vec![obs(Screen::Unknown)]);
+        io.probes.push_back(Some(reconnect_probe(false)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        // 第二帧识别不到（`probes` 只剩一条时会一直复用它，这里换成显式空结论）
+        e.step();
+        e.io_mut().probes.clear();
+        e.step();
+
+        assert!(
+            e.io_mut().actions.is_empty(),
+            "单帧版式证据一律不按键，实际 {:?}",
+            e.io_mut().actions
+        );
+    }
+
+    #[test]
+    fn reconnect_actions_are_cooled_down_for_two_and_a_half_seconds() {
+        let mut io = FakeIo::new(vec![obs(Screen::Unknown)]);
+        io.probes.push_back(Some(reconnect_probe(true)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step(); // 第一次：下 + A
+        let first = e.io_mut().actions.len();
+        assert_eq!(first, 2);
+        e.step(); // 冷却中：什么都不该发
+        assert_eq!(
+            e.io_mut().actions.len(),
+            2,
+            "2.5 秒冷却内不得重复按（游戏会把连点「重试」判失败）"
+        );
+    }
+
+    #[test]
+    fn menu_to_result_does_not_count() {
+        // 反例：没进过比赛就到结算页（比如详情页退出），不该记场次
+        let mut e = Engine::new(
+            FakeIo::new(vec![obs(Screen::MatchHub), obs(Screen::FullTime)]),
+            cfg(),
+        );
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(SilentBrain));
+        for _ in 0..2 {
+            e.step();
+        }
+        assert_eq!(e.stats().matches_done, 0, "没进过比赛不该记场次");
+    }
+
+    // ---- 方向键：不受重发窗口抑制 ----
+
+    /// 永远返回 Up 的假状态机（模拟「在选项列表里往上移动」）。
+    struct UpBrain;
+
+    impl ModuleBrain for UpBrain {
+        fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
+            ModuleStep::Act(ActionKind::Up)
+        }
+        fn in_match(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn direction_keys_are_not_suppressed() {
+        // 关键行为：方向键每帧都要发。
+        // 如果被「同界面同动作只发一次」的规则抑制，光标只会动一格，
+        // 永远选不到列表里的第 3 项。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+
+        for _ in 0..5 {
+            e.step();
+        }
+
+        let ups = e
+            .io_mut()
+            .actions
+            .iter()
+            .filter(|a| **a == ActionKind::Up)
+            .count();
+        assert!(
+            ups >= 4,
+            "方向键应每帧都发（5 帧至少 4 次 Up），实际 {ups} 次"
+        );
+    }
+
+    /// 只吐一次副作用（一个存帧 + 一条日志）的 brain，用来验证副作用落地。
+    struct ChattyBrain {
+        queued: bool,
+        emitted: bool,
+    }
+
+    impl ModuleBrain for ChattyBrain {
+        fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
+            if !self.emitted {
+                self.queued = true;
+                self.emitted = true;
+            }
+            ModuleStep::Wait
+        }
+        fn in_match(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {
+            self.queued = false;
+            self.emitted = false;
+        }
+        fn take_effects(&mut self) -> Vec<SideEffect> {
+            if !self.queued {
+                return Vec::new();
+            }
+            self.queued = false;
+            vec![
+                SideEffect::Log {
+                    level: "Success",
+                    text: "已采集：主菜单".into(),
+                },
+                SideEffect::Capture {
+                    tag: "train_main_menu".into(),
+                    reason: "主动采集：主菜单".into(),
+                },
+            ]
+        }
+    }
+
+    fn chatty() -> ChattyBrain {
+        ChattyBrain {
+            queued: false,
+            emitted: false,
+        }
+    }
+
+    /// 永远报同一个错的状态机 —— 复现 206 条刷屏现场。
+    struct DoomBrain;
+
+    impl ModuleBrain for DoomBrain {
+        fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
+            ModuleStep::Error("启动页「开始游戏」点了 10 次仍未进入".into())
+        }
+        fn in_match(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn error_is_reported_once_then_halted() {
+        // 2026-12-01 实机事故：22:26:47 到 22:27:29 每 ~0.26s 一条
+        // 「模块报错：… / 引擎已停止会话」，共 206 条。
+        //
+        // 要求：报错一次之后 `halted` 置位，后续 `step()` 全部静默，
+        // 且不再返回 Failed（否则外层还会 `ev_stopped` 一次，界面闪）。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(DoomBrain));
+
+        let first = e.step();
+        assert!(
+            matches!(first, LoopOutcome::Failed(_)),
+            "第一拍必须把错误报出来，实际：{first:?}"
+        );
+        assert!(e.is_halted(), "报错后必须置 halted");
+
+        for i in 0..20 {
+            let next = e.step();
+            assert!(
+                matches!(next, LoopOutcome::Continue),
+                "第 {} 次重入应静默，实际：{next:?}",
+                i + 1
+            );
+        }
+
+        let errors: Vec<_> = e
+            .io
+            .logs
+            .iter()
+            .filter(|(lv, _)| lv == "Error")
+            .collect();
+        assert_eq!(errors.len(), 1, "错误只该写一条，实际 {} 条：{:?}", errors.len(), errors);
+    }
+
+    #[test]
+    fn stop_clears_halted_so_restart_works() {
+        // 用户手动按「停止」之后必须能重新开始 —— halted 卡住的话
+        // 「开始」按钮点了什么都不发生，这一条守住那个出口。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(DoomBrain));
+        let _ = e.step();
+        assert!(e.is_halted());
+
+        e.stop().unwrap();
+        assert!(!e.is_halted(), "手动停止必须清 halted");
+
+        e.start("intl", None).unwrap();
+        assert!(!e.is_halted(), "重新开始必须能决策");
+        assert!(
+            matches!(e.step(), LoopOutcome::Failed(_)),
+            "重启后应能重新报出模块错误（证明决策链活着）"
+        );
+    }
+
+    #[test]
+    fn brain_effects_reach_the_io() {
+        // 模块不能自己写盘/写日志（它得能在无设备的单测里跑），
+        // 所以副作用必须由引擎在 step 之后代执行。这条测试守住那个契约。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(chatty()));
+
+        e.step();
+
+        let io = e.io_mut();
+        assert_eq!(
+            io.captures.len(),
+            1,
+            "存帧请求应被执行一次，实际 {:?}",
+            io.captures
+        );
+        assert_eq!(io.captures[0].0, "train_main_menu");
+        assert_eq!(io.captures[0].1, "主动采集：主菜单");
+        assert!(
+            io.logs
+                .iter()
+                .any(|(lv, t)| lv == "Success" && t.contains("已采集：主菜单")),
+            "模块日志应通过引擎的 io.log 落下去，实际 {:?}",
+            io.logs
+        );
+    }
+
+    #[test]
+    fn effects_are_not_replayed_when_brain_has_none() {
+        // 取走即清空：后面的拍不该再存一张同样的图。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(chatty()));
+
+        e.step();
+        e.step();
+        e.step();
+
+        assert_eq!(e.io_mut().captures.len(), 1, "同一张图不该重复落盘");
+    }
+
+    #[test]
+    fn direction_predicate_is_correct() {        assert!(ActionKind::Up.is_direction());
+        assert!(ActionKind::Down.is_direction());
+        assert!(ActionKind::Left.is_direction());
+        assert!(ActionKind::Right.is_direction());
+        assert!(!ActionKind::Confirm.is_direction());
+        assert!(!ActionKind::None.is_direction());
+    }
+
+    #[test]
+    fn start_rejects_cross_server_handoff() {
+        let mut e = Engine::new(FakeIo::new(vec![]), cfg());
+        assert!(e.start("intl", Some("cndaily")).is_err());
+    }
+
+    /// 第一拍就报「已完成」的状态机 —— 用来触发接力分支。
+    struct DoneBrain(&'static str);
+
+    impl ModuleBrain for DoneBrain {
+        fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
+            ModuleStep::Done(self.0.to_string())
+        }
+        fn in_match(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn done_without_a_handoff_target_stops_the_session() {
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(DoneBrain("全部活动刷完")));
+        match e.step() {
+            LoopOutcome::Completed(reason) => assert_eq!(reason, "全部活动刷完"),
+            other => panic!("期望 Completed，得到 {other:?}"),
+        }
+        assert!(!e.session().is_running(), "没有接力目标时必须停下");
+    }
+
+    #[test]
+    fn done_with_a_target_hands_off_without_stopping() {
+        // `intl` → 候选表里同服且可接力的只有 `intlladder`。
+        let mut e = Engine::new(
+            FakeIo::new(vec![obs(Screen::MatchHub), obs(Screen::MatchHub)]),
+            cfg(),
+        );
+        e.start(bot_core::catalog::ids::INTL_LEAGUE, Some("intlladder"))
+            .unwrap();
+        e.set_brain(Box::new(DoneBrain("本轮联赛刷完")));
+        e.set_brain_factory(Box::new(|id| {
+            (id == "intlladder").then(|| Box::new(SilentBrain) as Box<dyn ModuleBrain>)
+        }));
+
+        let outcome = e.step();
+        assert_eq!(
+            outcome,
+            LoopOutcome::Continue,
+            "接力成功时不能返回 Completed —— 那会让 GUI 把会话停掉"
+        );
+        assert!(
+            e.session().is_running(),
+            "接力之后会话必须继续运行（停靠 / 采集 / 手柄都不能被拆掉）"
+        );
+        assert_eq!(
+            e.session().module_id(),
+            Some("intlladder"),
+            "接力后模块 id 必须换成目标模块"
+        );
+        // 下一拍走的是新状态机，不该再报完成。
+        assert_eq!(e.step(), LoopOutcome::Continue);
+    }
+
+    #[test]
+    fn handoff_target_without_a_brain_stops_instead_of_spinning() {
+        // 配了接力但工厂造不出状态机（理论上不会发生，防御性）：
+        // 必须停下并说清楚，而不是每拍都 Done 一次转圈。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start(bot_core::catalog::ids::INTL_LEAGUE, Some("intlladder"))
+            .unwrap();
+        e.set_brain(Box::new(DoneBrain("本轮联赛刷完")));
+
+        match e.step() {
+            LoopOutcome::Completed(_) => {}
+            other => panic!("期望 Completed，得到 {other:?}"),
+        }
+        let warned = e
+            .io_mut()
+            .logs
+            .iter()
+            .any(|(level, text)| *level == "Warn" && text.contains("没有状态机"));
+        assert!(warned, "必须明说「接力目标没有状态机」");
+    }
+
+    #[test]
+    fn handed_off_module_counts_its_own_matches_from_zero() {
+        // 接力后模块自己的场次从 0 数：总场次继续累加（用户要看这一晚打了多少），
+        // 而新模块的停止条件用差值 —— 否则「我的联赛刷完接 AI 天梯 3 场」
+        // 会在刚接力的第一拍就因为总场次已达标而立刻停。
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start(bot_core::catalog::ids::INTL_LEAGUE, Some("intlladder"))
+            .unwrap();
+        e.set_brain(Box::new(DoneBrain("本轮联赛刷完")));
+        e.set_brain_factory(Box::new(|_| Some(Box::new(SilentBrain) as Box<dyn ModuleBrain>)));
+
+        // 手工把总场次推到 3，再接力。
+        for _ in 0..3 {
+            e.session_mut().record_match(false);
+        }
+        e.step();
+        assert_eq!(e.stats().matches_done, 3, "总场次不清零");
+        assert_eq!(
+            e.session().module_matches_done(),
+            0,
+            "新模块的场次必须从 0 数起"
+        );
+    }
+
+    #[test]
+    fn paused_engine_does_not_tap() {
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
+        e.start("intl", None).unwrap();
+        e.pause().unwrap();
+        let outcome = e.step();
+        assert_eq!(outcome, LoopOutcome::Continue);
+        assert!(e.io_mut().actions.is_empty());
+    }
+
+    #[test]
+    fn observe_failure_reports_failed() {
+        let mut io = FakeIo::new(vec![obs(Screen::MatchHub)]);
+        io.fail_observe = true;
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+        match e.step() {
+            LoopOutcome::Failed(reason) => assert!(reason.contains("抓帧失败")),
+            other => panic!("期望 Failed，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stop_condition_ends_session() {
+        let mut c = cfg();
+        c.stop_after_matches = 1;
+        // 先看到比赛、再看到终场页 = 一场可信结束
+        // （只看终场页不算：那是 `MatchTracker` 的 Timeout/误判防线，正式版同款）
+        let mut e = Engine::new(
+            FakeIo::new(vec![
+                obs(Screen::InMatch),
+                obs(Screen::FullTime),
+                obs(Screen::FullTime),
+            ]),
+            c,
+        );
+        e.start("intl", None).unwrap();
+        let mut completed = None;
+        for _ in 0..8 {
+            if let LoopOutcome::Completed(reason) = e.step() {
+                completed = Some(reason);
+                break;
+            }
+        }
+        assert!(completed.is_some(), "应在完成 1 场后自动结束");
+        assert!(!(e.session().is_running()));
+    }
+
+    #[test]
+    fn stats_reported_after_match() {
+        let mut c = cfg();
+        c.stop_after_matches = 0;
+        let mut e = Engine::new(
+            FakeIo::new(vec![
+                obs(Screen::InMatch),
+                obs(Screen::FullTime),
+                obs(Screen::FullTime),
+            ]),
+            c,
+        );
+        e.start("intl", None).unwrap();
+        for _ in 0..8 {
+            let _ = e.step();
+        }
+        assert!(
+            !e.io_mut().stats_reports.is_empty(),
+            "完成场次后必须上报 stats"
+        );
+    }
+
+    #[test]
+    fn result_page_without_a_match_is_not_counted() {
+        // 只看到终场页、从没看到比赛：不计场次。
+        //
+        // 这不是假想场景：结算链（回放、统计、奖励弹窗）里角区探针经常单独
+        // 把某一帧判成 ResultConfirm，正式版为此专门加了「须先见 InMatch」
+        // 与 90 秒重开冷却（实测「完成场次 76、游戏战绩 29 场」）。
+        let mut c = cfg();
+        c.stop_after_matches = 0;
+        let mut e = Engine::new(
+            FakeIo::new(vec![obs(Screen::FullTime), obs(Screen::FullTime)]),
+            c,
+        );
+        e.start("intl", None).unwrap();
+        for _ in 0..6 {
+            let _ = e.step();
+        }
+        assert_eq!(e.session().matches_done(), 0, "没有比赛就不该记场次");
+    }
+
+    #[test]
+    fn in_match_idle_tap_fires_on_rhythm() {
+        let mut c = cfg();
+        c.idle_tap_min_ms = 200;
+        c.idle_tap_max_ms = 200;
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::InMatch)]), c);
+        e.start("intl", None).unwrap();
+        for _ in 0..6 {
+            let _ = e.step();
+        }
+        assert!(
+            e.io_mut().actions.contains(&ActionKind::Confirm),
+            "比赛内必须按节奏补 A，否则会被零输入判定踢出去"
+        );
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(_, t)| t.contains("比赛挂机中")),
+            "比赛内挂机必须有日志，否则用户看不出它在动"
+        );
+    }
+
+    #[test]
+    fn in_match_idle_tap_uses_rt_when_configured() {
+        let mut c = cfg();
+        c.idle_tap_min_ms = 200;
+        c.idle_tap_max_ms = 200;
+        c.idle_use_trigger = true;
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::InMatch)]), c);
+        e.start("intl", None).unwrap();
+        for _ in 0..6 {
+            let _ = e.step();
+        }
+        assert!(
+            e.io_mut().actions.contains(&ActionKind::Next),
+            "国服必须按 RT"
+        );
+        assert!(
+            !e.io_mut().actions.contains(&ActionKind::Confirm),
+            "国服不该按 A"
+        );
+    }
+
+    #[test]
+    fn match_timeout_voids_the_match_instead_of_stopping() {
+        // 用户 2026-12-02 报的 bug：比赛超时曾直接把会话停掉（halted），
+        // 于是「中断过的比赛」再也开不起来、加时/点球也会被整场砍掉。
+        // 正确行为：作废本场 + 按一次 B + 会话继续跑。
+        let mut c = cfg();
+        c.match_timeout_min = 1;
+        let io = FakeIo::new(vec![obs(Screen::InMatch)]);
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        let mut saw_void = false;
+        for _ in 0..90 {
+            let outcome = e.step();
+            assert!(
+                !matches!(outcome, LoopOutcome::Completed(_) | LoopOutcome::Failed(_)),
+                "比赛超时不该终止会话：{outcome:?}"
+            );
+            if e
+                .io
+                .logs
+                .iter()
+                .any(|(_, t)| t.contains("本场按超时作废"))
+            {
+                saw_void = true;
+            }
+        }
+        assert!(saw_void, "必须打出「本场按超时作废」");
+        assert!(!e.is_halted(), "会话必须还活着");
+        assert!(e.session().is_running(), "会话必须还在运行");
+        assert_eq!(e.session().matches_done(), 0, "作废的比赛不计场次");
+        assert!(
+            e.io.actions.contains(&ActionKind::Back),
+            "作废后必须按一次 B 回菜单"
+        );
+    }
+
+    #[test]
+    fn a_swallowed_escape_b_is_repeated_instead_of_freezing() {
+        // 作废后第一下 B 被过场/回放吞掉（帧一直是 InMatch）。若不补按，
+        // `match_voided` 会把比赛计时永久压住 —— 静默卡死，比原来更糟。
+        let mut c = cfg();
+        c.match_timeout_min = 1;
+        let io = FakeIo::new(vec![obs(Screen::InMatch)]);
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        let mut backs = 0;
+        for _ in 0..120 {
+            let before = e.io.actions.len();
+            let outcome = e.step();
+            assert!(!matches!(outcome, LoopOutcome::Completed(_) | LoopOutcome::Failed(_)));
+            if e.io.actions.len() > before
+                && e.io.actions.last() == Some(&ActionKind::Back)
+            {
+                backs += 1;
+            }
+        }
+        assert!(
+            backs >= 3,
+            "一直出不去时必须每 8 秒补按一次 B，实际只按了 {backs} 次"
+        );
+        assert!(!e.is_halted(), "补按期间会话必须还活着");
+    }
+
+    #[test]
+    fn page_timeout_still_stops_the_engine() {
+        // 页面超时是另一种性质：同一页按什么都没反应，继续跑只是空转。
+        let mut c = cfg();
+        c.page_timeout_s = 1;
+        c.loading_timeout_s = 1;
+        let io = FakeIo::new(vec![obs(Screen::Unknown)]);
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        for _ in 0..40 {
+            if let LoopOutcome::Completed(reason) = e.step() {
+                assert!(reason.contains("页面超时"), "应是页面超时：{reason}");
+                assert!(e.is_halted(), "页面超时必须置 halt");
+                return;
+            }
+        }
+        panic!("页面超时后应结束会话");
+    }
+
+    fn popup_probe(action: PopupAction, note: &str) -> PopupProbe {
+        PopupProbe {
+            action,
+            note: note.into(),
+        }
+    }
+
+    #[test]
+    fn popup_with_focus_on_cancel_moves_down_then_presses_a() {
+        // 国服关键比赛提示：OK 在上、取消 在下且默认焦点在取消。
+        // 盲按 A 会把弹窗关掉但比赛没进 —— 必须先下移一格。
+        let mut io = FakeIo::new(vec![obs(Screen::HasConfirm)]);
+        io.popups
+            .push_back(Some(popup_probe(PopupAction::DownThenConfirm, "焦点在「取消」")));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step();
+
+        assert_eq!(
+            e.io_mut().actions.as_slice(),
+            &[ActionKind::Down, ActionKind::Confirm],
+            "必须「下×1 → A」"
+        );
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(_, t)| t.contains("弹窗") && t.contains("下×1")),
+            "必须留一条含落点判据的日志"
+        );
+    }
+
+    #[test]
+    fn popup_focus_already_on_confirm_presses_a_only() {
+        let mut io = FakeIo::new(vec![obs(Screen::HasConfirm)]);
+        io.popups
+            .push_back(Some(popup_probe(PopupAction::PressConfirm, "高光在推进键上")));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step();
+
+        assert_eq!(e.io_mut().actions.as_slice(), &[ActionKind::Confirm]);
+    }
+
+    #[test]
+    fn popup_reposition_falls_back_to_plain_a_after_two_rounds() {
+        // 高光框可能是入场动画：挪格两轮画面还不变就退回「直接 A」。
+        let frames: Vec<Observation> = (0..5).map(|_| obs(Screen::HasConfirm)).collect();
+        let mut io = FakeIo::new(frames);
+        for _ in 0..5 {
+            io.popups
+                .push_back(Some(popup_probe(PopupAction::UpThenConfirm, "焦点在下方取消")));
+        }
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+        // 关掉重发窗口，让每一拍都能发键
+        e.config.retap_after_ms = 0;
+
+        for _ in 0..3 {
+            e.step();
+        }
+        let actions = e.io_mut().actions.clone();
+        // 前两拍：上 + A；第三拍：只按 A（不再上移）
+        assert_eq!(
+            actions,
+            vec![
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Confirm,
+            ],
+            "第三拍该退回直接 A，实际 {actions:?}"
+        );
+    }
+
+    #[test]
+    fn popup_escape_presses_b_when_streak_is_long_enough() {
+        // A 永不生效的 RT 型页面：30 轮后每 5 轮按一次 B。
+        let mut c = cfg();
+        c.page_timeout_s = 600; // 别让页面超时抢先结束会话
+        let frames: Vec<Observation> = (0..40).map(|_| obs(Screen::HasConfirm)).collect();
+        let io = FakeIo::new(frames);
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        e.config.retap_after_ms = 0;
+
+        let mut backs = 0;
+        for _ in 0..40 {
+            e.step();
+            if e.io_mut().actions.last() == Some(&ActionKind::Back) {
+                backs += 1;
+            }
+        }
+        assert!(backs >= 1, "40 轮里至少该有一次 B 逃生，实际 {backs} 次");
+    }
+
+    fn quick_hint(reason: &'static str, hold_ms: u32) -> QuickHint {
+        QuickHint {
+            reason,
+            note: "命中「下一步/继续」".into(),
+            hold_ms,
+        }
+    }
+
+    #[test]
+    fn liveness_probe_death_stops_the_session_with_a_useful_message() {
+        // 同一段文字卡 45 秒、期间按过 3 次键 → 探测；探测判死 → 停会话。
+        let mut c = cfg();
+        c.page_timeout_s = 600; // 别让页面超时抢先
+        let frames: Vec<Observation> = (0..4).map(|_| obs(Screen::MatchHub)).collect();
+        let mut io = FakeIo::new(frames);
+        for _ in 0..4 {
+            io.signatures
+                .push_back(Some("我的联赛 开始比赛 赛季".into()));
+        }
+        io.probe_alive = Some(false);
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        // FakeIo 每次 now_ms +1000ms，45 拍跨过窗口；前 3 拍先攒够「按过 3 次键」。
+        let mut ended = false;
+        for _ in 0..60 {
+            match e.step() {
+                LoopOutcome::Completed(reason) => {
+                    assert!(reason.contains("Steam Input"), "提示要给可操作信息：{reason}");
+                    ended = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(ended, "卡死 45 秒后必须判死并结束会话");
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(lvl, t)| lvl == "Error" && t.contains("Steam Input")),
+            "必须留一条 Error 级提示"
+        );
+    }
+
+    #[test]
+    fn liveness_probe_staying_alive_keeps_the_session_running() {
+        let mut c = cfg();
+        c.page_timeout_s = 600;
+        let frames: Vec<Observation> = (0..80).map(|_| obs(Screen::MatchHub)).collect();
+        let mut io = FakeIo::new(frames);
+        for _ in 0..80 {
+            io.signatures
+                .push_back(Some("我的联赛 开始比赛 赛季".into()));
+        }
+        io.probe_alive = Some(true);
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        for _ in 0..60 {
+            assert!(
+                matches!(e.step(), LoopOutcome::Continue),
+                "判活之后会话不能停"
+            );
+        }
+    }
+
+    #[test]
+    fn an_io_without_liveness_support_is_never_declared_dead() {
+        // 演练/测试 IO 不会探测：宁可让页面超时兜底，也不能因为「探测不了」停会话。
+        let mut c = cfg();
+        c.page_timeout_s = 600;
+        let frames: Vec<Observation> = (0..60).map(|_| obs(Screen::MatchHub)).collect();
+        let mut io = FakeIo::new(frames);
+        for _ in 0..60 {
+            io.signatures
+                .push_back(Some("我的联赛 开始比赛 赛季".into()));
+        }
+        // probe_alive 保持 None
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        for _ in 0..50 {
+            assert!(matches!(e.step(), LoopOutcome::Continue));
+        }
+        assert!(
+            !e.io_mut()
+                .logs
+                .iter()
+                .any(|(_, t)| t.contains("Steam Input")),
+            "不支持探测时不该判死"
+        );
+    }
+
+    #[test]
+    fn quick_channel_presses_a_on_an_unknown_page() {
+        // 右下角「下一步」那类过渡页在 Rust 里落到 `Unknown`（C# 是 `HasConfirm`）。
+        let mut io = FakeIo::new(vec![obs(Screen::Unknown)]);
+        io.quicks
+            .push_back(Some(quick_hint("右下角下一步：立刻点", 200)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step();
+
+        assert_eq!(e.io_mut().actions.as_slice(), &[ActionKind::Confirm]);
+        assert!(
+            e.io_mut()
+                .logs
+                .iter()
+                .any(|(_, t)| t.contains("右下角下一步")),
+            "必须留一条含判据的日志"
+        );
+    }
+
+    #[test]
+    fn quick_channel_never_fires_on_a_popup() {
+        // 弹窗 > 设置/难度面板 > 右下角下一步：屏是 Popup 时快通道一律让位。
+        let mut io = FakeIo::new(vec![obs(Screen::HasConfirm)]);
+        io.quicks
+            .push_back(Some(quick_hint("右下角下一步：立刻点", 200)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        e.step();
+
+        // 弹窗屏本身就会「直接 A」（那是 `decide` 的 Popup 分支给的），
+        // 这里要验的是快通道**没接管**：不能有它的日志，也不能多发一枚键。
+        assert!(
+            !e.io_mut()
+                .logs
+                .iter()
+                .any(|(_, t)| t.contains("右下角下一步")),
+            "弹窗屏上快通道不该接管，日志：{:?}",
+            e.io_mut().logs
+        );
+        assert_eq!(
+            e.io_mut().actions.as_slice(),
+            &[ActionKind::Confirm],
+            "只该有弹窗分支那一枚 A，不能额外补"
+        );
+    }
+
+    #[test]
+    fn quick_channel_backs_off_when_the_page_is_stuck() {
+        // 同屏 30 轮以上：这枚键根本推不动，快通道再快也是空转。
+        let mut c = cfg();
+        c.page_timeout_s = 600;
+        let frames: Vec<Observation> = (0..40).map(|_| obs(Screen::Unknown)).collect();
+        let mut io = FakeIo::new(frames);
+        for _ in 0..40 {
+            io.quicks
+                .push_back(Some(quick_hint("右下角下一步：立刻点", 200)));
+        }
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        e.config.retap_after_ms = 0;
+
+        let mut presses = 0;
+        for _ in 0..40 {
+            let before = e.io_mut().actions.len();
+            e.step();
+            if e.io_mut().actions.len() > before {
+                presses += 1;
+            }
+        }
+        // 前 29 拍会被快通道接管，第 30 拍起 `streak >= CONFIRM_ESCAPE_STREAK` 让位。
+        assert!(
+            presses < 40,
+            "卡住 30 轮后必须停手，实际连发了 {presses} 拍"
+        );
+        assert!(presses >= 1, "前 30 拍应当有按键，实际 {presses}");
+    }
+
+    /// 作息休息期：既不抓帧也不按键，还要把可能残留的按键松掉。
+    #[test]
+    fn schedule_rest_skips_every_action_and_resets_the_pad_once() {
+        let mut c = cfg();
+        c.page_timeout_s = 600;
+        // 时段设成 09:00–09:10，喂进去的时间是 12:00：必然在休息期。
+        c.schedule = crate::ScheduleOptions {
+            enabled: true,
+            start_minute: 9 * 60,
+            end_minute: 9 * 60 + 10,
+            daily_cap_secs: 0,
+            drift_minutes: 0,
+            rest_day_chance: 0,
+        };
+        let frames: Vec<Observation> = (0..6).map(|_| obs(Screen::InMatch)).collect();
+        let mut io = FakeIo::new(frames);
+        io.local = Some((20_000, 12 * 60));
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        e.config.retap_after_ms = 0;
+
+        for _ in 0..6 {
+            e.step();
+        }
+        assert!(
+            e.io_mut().actions.is_empty(),
+            "作息休息期绝不能发键（会推进页面、破坏作息节律）"
+        );
+        assert_eq!(
+            e.io_mut().pad_resets,
+            1,
+            "进入休息那一刻要复位一次手柄（松掉残留按键）"
+        );
+        let logs = &e.io_mut().logs;
+        assert!(
+            logs.iter().any(|(lvl, t)| lvl == "Info" && t.contains("作息调度")),
+            "休息必须留下一条可解释的日志"
+        );
+    }
+
+    /// 作息恢复期：正常继续跑，不会一直卡在休息里。
+    #[test]
+    fn schedule_run_window_lets_the_session_continue() {
+        let mut c = cfg();
+        c.page_timeout_s = 600;
+        c.schedule = crate::ScheduleOptions {
+            enabled: true,
+            start_minute: 9 * 60,
+            end_minute: 23 * 60,
+            daily_cap_secs: 0,
+            drift_minutes: 0,
+            rest_day_chance: 0,
+        };
+        let frames: Vec<Observation> = (0..5).map(|_| obs(Screen::HasConfirm)).collect();
+        let mut io = FakeIo::new(frames);
+        io.local = Some((20_000, 12 * 60));
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        e.config.retap_after_ms = 0;
+
+        for _ in 0..5 {
+            e.step();
+        }
+        assert!(
+            !e.io_mut().actions.is_empty(),
+            "活跃时段内必须照常推进（不能因为作息开着就什么都不做）"
+        );
+        assert_eq!(e.io_mut().pad_resets, 0, "活跃时段不该复位手柄");
+    }
+
+    /// IO 不知道本地时间（演练/测试）时，作息调度必须整段放行。
+    #[test]
+    fn an_io_without_a_clock_never_blocks_the_session() {
+        let mut c = cfg();
+        c.page_timeout_s = 600;
+        c.schedule = crate::ScheduleOptions {
+            enabled: true,
+            start_minute: 9 * 60,
+            end_minute: 9 * 60 + 10,
+            daily_cap_secs: 0,
+            drift_minutes: 0,
+            rest_day_chance: 0,
+        };
+        let frames: Vec<Observation> = (0..5).map(|_| obs(Screen::HasConfirm)).collect();
+        let mut io = FakeIo::new(frames);
+        io.local = None;
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+        e.config.retap_after_ms = 0;
+
+        for _ in 0..5 {
+            e.step();
+        }
+        assert!(
+            !e.io_mut().actions.is_empty(),
+            "读不到本地时间时不能把会话卡死"
+        );
+    }
+}

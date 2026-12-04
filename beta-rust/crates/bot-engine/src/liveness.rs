@@ -1,0 +1,225 @@
+//! 手柄输入活性判据（对应 C# `InputLivenessProbe` 的判定部分）。
+//!
+//! ## 判什么
+//!
+//! 同一段**可读文字**连续 45 秒一字不差、期间还按过 3 次键 —— 这不是「正在玩游戏」，
+//! 是「卡住了」。此时依次按下 / A / B 并各重读一次页面文字：任何一次变了说明游戏
+//! 确实收到输入，判活；三次都没变才判死。
+//!
+//! ## 为什么在引擎层
+//!
+//! 这是**全局**问题：所有模块共用同一条输入链路，某一个模块自己判死没有意义
+//! （换模块照样按不进去）。正式版也放在 `BotEngine` 主循环里，判死后直接停会话。
+//!
+//! ## 为什么不用像素
+//!
+//! 菜单背景有动画，像素永远在变 —— 用它判「画面有没有反应」恒为真，等于不判。
+//! 比赛中比分 / 计时每秒都在变，所以比赛里天然不会触发（不会误判）。
+//!
+//! 识别与指纹计算在 `bot_vision::liveness`（要读 OCR 结果），这里只留纯判定。
+
+/// 同屏文字保持不变多久才值得探测（毫秒）。
+pub const STUCK_MS: u64 = 45_000;
+
+/// 这期间至少要按下这么多次键，才说明「我们确实在操作但它没反应」。
+pub const MIN_ACTIONS_DURING_STUCK: u32 = 3;
+
+/// 每次探测按键之后等多久再重读页面（毫秒）。
+///
+/// 700ms 是正式版 `InputLivenessProbe.ProbeAsync` 里的 `Task.Delay(700, ct)`：
+/// 太短会读到按键前的缓存帧，太长会让一次判死多花好几秒。
+pub const PROBE_STEP_DELAY_MS: u64 = 700;
+
+/// 判死时给用户的提示（与正式版同一口径：说清楚「下一步做什么」，不打堆栈）。
+pub const DEAD_MESSAGE: &str =
+    "游戏没有收到任何手柄输入：同一页面文字卡住超过 45 秒，期间按了方向键 / A / B 都没有任何反应。\
+     挂机已停止，避免继续盲按。\n\
+     常见原因：掌机 / 笔记本睡眠唤醒后 Steam Input 转发层卡死。\n\
+     处理办法：完全退出 Steam（托盘右键→退出）后重新打开游戏再试，必要时重启电脑；\
+     也可在 Steam 库右键 eFootball → 属性 → 控制器，停用 Steam Input。";
+
+/// 这一拍该做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivenessVerdict {
+    /// 页面不参与判定（空页 / 太短 / 水印页）或刚换过页：什么都不做。
+    Idle,
+    /// 同屏时间还不够长，或按键次数不够：继续观察。
+    Watching,
+    /// 条件齐了：该跑探测序列（下 / A / B，每次之后重读页面）。
+    Probe,
+}
+
+/// 输入活性的状态机。
+#[derive(Debug, Default)]
+pub struct LivenessWatch {
+    /// 上一拍的页面指纹（`None` = 这一拍不参与判定）。
+    signature: Option<String>,
+    /// 这段指纹是从什么时刻开始的。
+    since_ms: u64,
+    /// 这段指纹期间按过几次键。
+    actions: u32,
+    /// 已经探测过一次而没结论时，避免每拍都重跑探测（一次探测要 2.1 秒）。
+    probed: bool,
+}
+
+impl LivenessWatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 复位（会话启停、判活之后都要调）。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 这段时间里按过几次键（供引擎在发键后自增）。
+    pub fn actions(&self) -> u32 {
+        self.actions
+    }
+
+    /// 记一次按键（引擎每 `tap` 成功一次就调）。
+    pub fn note_action(&mut self) {
+        self.actions = self.actions.saturating_add(1);
+    }
+
+    /// 喂这一拍的指纹，拿该做什么。
+    ///
+    /// `signature` 为 `None` 表示这一拍不参与判定（识别层已排掉水印页/短页）。
+    pub fn observe(&mut self, signature: Option<&str>, now_ms: u64) -> LivenessVerdict {
+        let Some(sig) = signature else {
+            // 不参与判定的页面（加载页、水印页、黑屏）：整段清零。
+            // 为什么不保留计时：加载页停留 45 秒是常态，保留就会在加载结束时立刻误探。
+            self.signature = None;
+            self.actions = 0;
+            self.probed = false;
+            return LivenessVerdict::Idle;
+        };
+        match self.signature.as_deref() {
+            Some(prev) if prev == sig => {}
+            _ => {
+                self.signature = Some(sig.to_string());
+                self.since_ms = now_ms;
+                self.probed = false;
+                return LivenessVerdict::Watching;
+            }
+        }
+        if self.probed {
+            // 本轮已经探过：等页面变化或指纹换掉再说，别每拍重跑 2.1 秒的序列。
+            return LivenessVerdict::Watching;
+        }
+        let stuck = now_ms.saturating_sub(self.since_ms) >= STUCK_MS;
+        if stuck && self.actions >= MIN_ACTIONS_DURING_STUCK {
+            self.probed = true;
+            return LivenessVerdict::Probe;
+        }
+        LivenessVerdict::Watching
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changing_page_never_triggers() {
+        let mut w = LivenessWatch::new();
+        for i in 0..40u64 {
+            w.note_action();
+            let sig = format!("比赛 {i} 分钟 比分 1:0");
+            assert_eq!(
+                w.observe(Some(&sig), i * 5_000),
+                LivenessVerdict::Watching
+            );
+        }
+    }
+
+    #[test]
+    fn an_inactive_page_triggers_after_the_stuck_window() {
+        let mut w = LivenessWatch::new();
+        w.observe(Some("我的联赛 开始比赛 赛季"), 0);
+        for _ in 0..MIN_ACTIONS_DURING_STUCK {
+            w.note_action();
+        }
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛 赛季"), STUCK_MS - 1),
+            LivenessVerdict::Watching,
+            "不到 45 秒不能探"
+        );
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛 赛季"), STUCK_MS),
+            LivenessVerdict::Probe
+        );
+    }
+
+    #[test]
+    fn a_single_action_is_not_enough() {
+        let mut w = LivenessWatch::new();
+        w.observe(Some("我的联赛 开始比赛 赛季"), 0);
+        w.note_action();
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛 赛季"), STUCK_MS * 2),
+            LivenessVerdict::Watching,
+            "只按过一次说明不了「一直在操作」"
+        );
+    }
+
+    #[test]
+    fn a_non_participating_page_resets_everything() {
+        let mut w = LivenessWatch::new();
+        w.observe(Some("我的联赛 开始比赛 赛季"), 0);
+        for _ in 0..MIN_ACTIONS_DURING_STUCK {
+            w.note_action();
+        }
+        // 加载页：不参与判定
+        assert_eq!(w.observe(None, STUCK_MS), LivenessVerdict::Idle);
+        assert_eq!(w.actions(), 0, "换到不参与判定的页面必须清零");
+        // 回到同一张可读页：计时重新开始，不能立刻探
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛 赛季"), STUCK_MS + 1),
+            LivenessVerdict::Watching
+        );
+    }
+
+    #[test]
+    fn probing_happens_once_per_signature() {
+        let mut w = LivenessWatch::new();
+        w.observe(Some("我的联赛 开始比赛 赛季"), 0);
+        for _ in 0..MIN_ACTIONS_DURING_STUCK {
+            w.note_action();
+        }
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛 赛季"), STUCK_MS),
+            LivenessVerdict::Probe
+        );
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛 赛季"), STUCK_MS + 10_000),
+            LivenessVerdict::Watching,
+            "第一轮已经探过，等页面变化再探"
+        );
+    }
+
+    #[test]
+    fn a_page_change_rearms_the_probe() {
+        let mut w = LivenessWatch::new();
+        w.observe(Some("我的联赛 开始比赛"), 0);
+        for _ in 0..MIN_ACTIONS_DURING_STUCK {
+            w.note_action();
+        }
+        assert_eq!(
+            w.observe(Some("我的联赛 开始比赛"), STUCK_MS),
+            LivenessVerdict::Probe
+        );
+        // 页面变了（探测判活之后上层会 reset；这里也验证指纹换了能重新计）
+        assert_eq!(
+            w.observe(Some("我的联赛 比赛记录"), STUCK_MS + 1_000),
+            LivenessVerdict::Watching
+        );
+        for _ in 0..MIN_ACTIONS_DURING_STUCK {
+            w.note_action();
+        }
+        assert_eq!(
+            w.observe(Some("我的联赛 比赛记录"), STUCK_MS + 1_000 + STUCK_MS),
+            LivenessVerdict::Probe
+        );
+    }
+}

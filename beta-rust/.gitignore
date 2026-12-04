@@ -1,0 +1,36 @@
+# beta-rust 只入库源码：构建产物、运行数据、本机日志一律不入库
+#
+# 入库的东西（缺一不可，`include_bytes!` 直接嵌进 exe）：
+#   apps/ crates/ Cargo.toml Cargo.lock build.bat README.md docs/*.md
+#   assets/models/**            OCR 模型（v5 / v6 / v6-tiny）
+#   assets/onnxruntime.dll      ORT 运行时
+#   assets/vision-svc.exe       内嵌视觉 sidecar
+#   assets/proxy/*.dll          xinput 代理 DLL
+#
+# 不入库：dist（exe + 采集图 + 缓存 + 日志）、target（cargo 中间产物）、
+#         本机实验脚本。任何一条被误提交都会让仓库膨胀几百 MB。
+
+/dist/
+/target/
+/tmpdiag/
+/_vision-fix/
+/**/__pycache__/
+
+# 运行期数据目录（在 dist 里，双保险）
+/captures/
+/data-cache/
+/data-beta/
+/logs/
+
+# docs 只留 4 份 markdown 结论，别把 100MB 的调试图/官方截图拖进仓库
+/docs/*
+!/docs/*.md
+
+# 二进制垃圾：构建产物与本机转储
+*.pdb
+*.dmp
+*.log
+*.bmp
+
+# assets/ 下的内嵌资源必须入库，见上面清单
+!/assets/**

@@ -15,7 +15,8 @@ debug_frames/
 
 # Reference materials & docs (keep .github/)
 _reference/
-docs/
+# 只忽略仓库根的 docs/（本机文档/临时图），不要连带忽略子项目的 docs 源码
+/docs/
 .trae/
 
 # Test scripts & junk
@@ -63,6 +64,7 @@ tests/EfootballBot.Tests/TestData/swap/diag/
 
 # 本地实验/临时目录（不入库、随构建产物清掉）
 _scratch/
+_archive/
 _research/
 etk_work/
 feedback_analysis/
