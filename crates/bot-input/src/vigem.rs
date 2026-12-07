@@ -293,7 +293,8 @@ mod xi {
         pub gamepad: Gamepad,
     }
 
-    #[link(name = "xinput1_4")]
+    #[cfg_attr(target_env = "msvc", link(name = "xinput"))]
+    #[cfg_attr(not(target_env = "msvc"), link(name = "xinput1_4"))]
     extern "system" {
         fn XInputGetState(index: u32, state: *mut State) -> u32;
     }
