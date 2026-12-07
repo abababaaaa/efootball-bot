@@ -30,15 +30,26 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=app.ico");
     println!("cargo:rerun-if-changed=app.rc");
+    println!("cargo:rerun-if-changed=app_msvc.rc");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         return;
     }
 
-    // `manifest_optional`：windres 缺失时不该打掉整个构建，运行期自提权兜底。
-    match embed_resource::compile("app.rc", embed_resource::NONE).manifest_optional() {
+    // MSVC 下 gpui-ce 已通过 rc.exe 嵌入了标准整型清单 (type:MANIFEST, name:1)，
+    // 再嵌 app.manifest 会触发 CVTRES CVT1100 重复资源错误；因此 MSVC 仅嵌入图标，
+    // 提权由 main.rs 开头的 ensure_elevated_or_relaunch 自动接管。
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let rc_file = if target_env == "msvc" {
+        "app_msvc.rc"
+    } else {
+        "app.rc"
+    };
+
+    // `manifest_optional`：windres/rc 缺失时不该打掉整个构建，运行期自提权兜底。
+    match embed_resource::compile(rc_file, embed_resource::NONE).manifest_optional() {
         Ok(()) => {}
-        Err(e) => println!("cargo:warning=嵌入 app.manifest 失败（{e}），改由运行时自提权兜底"),
+        Err(e) => println!("cargo:warning=嵌入 {rc_file} 失败（{e}），改由运行时自提权兜底"),
     }
 }
