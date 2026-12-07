@@ -15,8 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (GNU self-contained)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Prepend Rust self-contained GNU bin to PATH
+        shell: pwsh
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $selfContained = "$sysroot\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
+          Write-Host "Prepending $selfContained to GITHUB_PATH"
+          $selfContained | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
