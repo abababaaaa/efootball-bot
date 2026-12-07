@@ -1,0 +1,1064 @@
+//! 我的联赛「道具购买」子流程。对应正式版 `MyLeagueScenario.HandlePurchaseAsync`
+//! （`src/EfootballBot/Core/Bot/Scenarios/MyLeague/MyLeagueScenario.cs:890-1160`）。
+//!
+//! # 为什么要有这一份，而不是继续用 `items.rs` 的固定行号
+//!
+//! `items.rs` 上半部分是本仓库早期的自创实现：它假设「我的联赛物品」页行序永远
+//! 固定（第 1~3 行状态、第 4~6 行经验、第 13 行教练），靠 `Up×16` 归位再按固定
+//! 次数下移。正式版不是这么做的，原因写在 2026-11-23 的实机记录里：
+//!
+//! > 物品页是**滚动列表**，4x 在中间需下滑才显示，写死行号 + Up 归位首次会买错。
+//! > 每下移一格读一次焦点行（白底高亮）文字，认出目标再按 A；读不准 / 扫描超限
+//! > 则回退，**绝不空按**。
+//!
+//! 也就是说：写死行号一旦游戏调整顺序，失效表现是「一直原地按 A」——既买不到，
+//! 又会把「积分不足」的弹窗按成一串空确认。所以这里照抄正式版的六阶段状态机。
+//!
+//! # 六阶段（与正式版逐字对应）
+//!
+//! ```text
+//!   Idle ──主页右拨──▶ PanelChecking ──核验缺项──▶ GoingPoints
+//!     ▲                    │                          │
+//!     │                    └──左拨收回──┐             ▼
+//!     ├──── EvaluatePanel ◀─────────────┴─────── GoingItems
+//!     │         │ 缺项                              │
+//!     │         ▼                                   ▼
+//!     └──── Returning ◀────────────────────────── Buying
+//! ```
+//!
+//! # 三条硬规则（不许简化）
+//!
+//! 1. **绝不空按 A**：只有「扫描命中」才按 A 购买；到底 / 超限 / 读不准一律
+//!    `Back` 回主页重新核验，且**不记入已购**（记了就等于骗自己已经买到）。
+//! 2. **到底判据是「画面不变」而不是「行号走满」**：连续 3 轮列表文字完全一样
+//!    说明光标已经走不动了，列表到底。
+//! 3. **重验有次数上限**：`verify_retries > 2` 就本场放弃（`satisfied = true`），
+//!    下一场比赛结束后自动重试 —— 否则一个持续失效的前置条件会让整夜挂在
+//!    主页反复右拨。
+
+use std::collections::VecDeque;
+
+use bot_engine::decide::{ActionKind, Screen};
+use bot_engine::SideEffect;
+use bot_vision::OcrResult;
+
+use crate::items::{
+    self, detect_focused_item_text, find_item_row, is_owned, shows_challenge_panel,
+    shows_items_panel, ItemScanAction, ItemTarget, MAX_ITEM_SCAN, STALL_TO_BOTTOM, ITEM_LIST_BOTTOM_Y,
+    ITEM_LIST_TOP_Y,
+};
+use crate::{ModuleConfig, StepOutcome};
+
+/// 轮询间隔（与 `EngineConfig::poll_ms` 的默认值一致）。
+///
+/// 为什么这里要自己算「几拍」而不是直接用毫秒：模块每拍只返回一个 `StepOutcome`，
+/// 「按完这一串等 2.5 秒」必须换算成「接下来这几拍都别动」，否则下一拍就把序列
+/// 的下一枚键补上了，间隔全乱。
+const POLL_MS: u32 = 900;
+const fn frames(ms: u32) -> u32 {
+    ms.div_ceil(POLL_MS)
+}
+
+/// 重验几次仍缺项就放弃本场（正式版 `_verifyRetries > 2`）。
+const MAX_VERIFY_RETRIES: u32 = 3;
+/// 面板切换最多试几次（正式版 `++_navAttempts > 3`）。
+const MAX_PANEL_ATTEMPTS: u32 = 3;
+/// 兑换积分导航最多试几次。
+const MAX_POINTS_NAV_ATTEMPTS: u32 = 4;
+/// 进物品页最多试几次。
+const MAX_ITEMS_NAV_ATTEMPTS: u32 = 3;
+/// 回主页最多试几次。
+const MAX_RETURN_ATTEMPTS: u32 = 5;
+
+/// 购买子流程的阶段（对应正式版 `enum PurchasePhase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurchasePhase {
+    /// 未介入（正常开赛）。
+    Idle,
+    /// 已右拨，等面板切到「使用的物品」。
+    PanelChecking,
+    /// 正在前往兑換积分页。
+    GoingPoints,
+    /// 已在积分页，正在进「我的联赛物品」。
+    GoingItems,
+    /// 已在物品页，逐行扫描购买。
+    Buying,
+    /// 正在退回联赛主页。
+    Returning,
+}
+
+impl PurchasePhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "未介入",
+            Self::PanelChecking => "等面板切换",
+            Self::GoingPoints => "前往兑换积分",
+            Self::GoingItems => "进入物品页",
+            Self::Buying => "逐行扫描购买",
+            Self::Returning => "退回主页",
+        }
+    }
+}
+
+/// 道具购买子流程。
+pub struct ItemPurchase {
+    phase: PurchasePhase,
+    /// 待发按键序列。
+    queue: VecDeque<ActionKind>,
+    /// 冷却（拍）。队列非空时不计。
+    cooldown: u32,
+    effects: Vec<SideEffect>,
+
+    targets: Vec<ItemTarget>,
+    /// 已处理完的目标下标（买到的 + 本来就在使用中的）。
+    bought: Vec<usize>,
+    verify_retries: u32,
+    satisfied: bool,
+    insufficient_points: bool,
+    nav_attempts: u32,
+    /// 光标当前在第几行（0 = 未知，需要先归位到顶部）。
+    item_row: u32,
+    item_scan_steps: u32,
+    item_stall_rounds: u32,
+    item_last_rows: Option<String>,
+}
+
+impl ItemPurchase {
+    pub fn new(targets: Vec<ItemTarget>) -> Self {
+        // 按物品页行序升序：增量下移购买，不会来回跳。
+        let mut targets = targets;
+        targets.sort_by_key(|t| t.expected_row().unwrap_or(u32::MAX));
+        Self {
+            phase: PurchasePhase::Idle,
+            queue: VecDeque::new(),
+            cooldown: 0,
+            effects: Vec::new(),
+            targets,
+            bought: Vec::new(),
+            verify_retries: 0,
+            satisfied: false,
+            insufficient_points: false,
+            nav_attempts: 0,
+            item_row: 0,
+            item_scan_steps: 0,
+            item_stall_rounds: 0,
+            item_last_rows: None,
+        }
+    }
+
+    /// 按配置构造。全部开关都关时返回一个「不介入」的实例。
+    pub fn from_config(cfg: &ModuleConfig) -> Self {
+        let mut targets = Vec::new();
+        if cfg.buy_condition_boost {
+            targets.push(ItemTarget::new(
+                crate::items::ItemKind::ConditionBoost,
+                cfg.condition_level.clone(),
+            ));
+        }
+        if cfg.buy_exp_boost {
+            targets.push(ItemTarget::new(
+                crate::items::ItemKind::ExpBoost,
+                cfg.exp_boost_level.clone(),
+            ));
+        }
+        if cfg.buy_coach_boost {
+            targets.push(ItemTarget::new(crate::items::ItemKind::CoachBoost, ""));
+        }
+        Self::new(targets)
+    }
+
+    pub fn phase(&self) -> PurchasePhase {
+        self.phase
+    }
+
+    /// 本场是否已经「不用再管」（核验通过 / 放弃 / 积分不足跳过）。
+    pub fn satisfied(&self) -> bool {
+        self.satisfied
+    }
+
+    pub fn targets(&self) -> &[ItemTarget] {
+        &self.targets
+    }
+
+    pub fn take_effects(&mut self) -> Vec<SideEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// 一场比赛结束后的复位（正式版 `tick.Ended && EndedTrusted` 分支）。
+    ///
+    /// 用户要求：下一轮回主页**必定**重新右拨核验，加成道具一般只够 3 场，
+    /// 耗尽要当场补购。`verify_retries` 也一起清零 —— 那是「同一场内最多试 3 次」
+    /// 的守卫，跨场不该累计。
+    pub fn reset_after_match(&mut self) {
+        self.bought.clear();
+        self.verify_retries = 0;
+        self.satisfied = false;
+        self.insufficient_points = false;
+        self.phase = PurchasePhase::Idle;
+        self.nav_attempts = 0;
+        self.queue.clear();
+        self.cooldown = 0;
+        self.item_row = 0;
+        self.item_scan_steps = 0;
+        self.item_stall_rounds = 0;
+        self.item_last_rows = None;
+    }
+
+    pub fn reset(&mut self) {
+        let targets = std::mem::take(&mut self.targets);
+        *self = Self::new(targets);
+    }
+
+    // ---------------- 内部工具 ----------------
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.effects.push(SideEffect::Log {
+            level: "Info",
+            text: format!("[我的联赛] {}", text.into()),
+        });
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.effects.push(SideEffect::Log {
+            level: "Warn",
+            text: format!("[我的联赛] {}", text.into()),
+        });
+    }
+
+    fn success(&mut self, text: impl Into<String>) {
+        self.effects.push(SideEffect::Log {
+            level: "Success",
+            text: format!("[我的联赛] {}", text.into()),
+        });
+    }
+
+    /// 压入一串键、等 `wait_ms`，返回第一枚。
+    ///
+    /// 冷却里加上序列长度：剩下几枚要在后续拍里逐拍吐出去，那段占用的时间
+    /// 不该算进「等页面变化」的窗口。
+    fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
+        self.queue.extend(seq.iter().copied());
+        self.cooldown = frames(wait_ms);
+        match self.queue.pop_front() {
+            Some(a) => StepOutcome::Act(a),
+            None => StepOutcome::Wait,
+        }
+    }
+
+    fn begin_one(&mut self, action: ActionKind, wait_ms: u32) -> StepOutcome {
+        self.begin(&[action], wait_ms)
+    }
+
+    fn rep(action: ActionKind, n: u32) -> Vec<ActionKind> {
+        std::iter::repeat_n(action, n as usize).collect()
+    }
+
+    /// 占一拍不按键。
+    ///
+    /// 参数只作语义标注（「这里本该等 ms 毫秒」）—— 真正的节流由引擎的
+    /// `poll_ms` 与各阶段的 `begin(..., wait_ms)` 负责，单拍里不睡。
+    fn wait(_ms: u32) -> StepOutcome {
+        StepOutcome::Wait
+    }
+
+    /// 放弃本阶段（正式版 `ResetPhase`）。
+    fn reset_phase(&mut self, reason: &str) {
+        self.verify_retries = self.verify_retries.saturating_add(1);
+        self.warn(format!("购买流程退出：{reason}"));
+        self.phase = PurchasePhase::Idle;
+        self.insufficient_points = false;
+        self.nav_attempts = 0;
+        self.item_scan_steps = 0;
+        self.item_stall_rounds = 0;
+        self.item_last_rows = None;
+        if self.verify_retries >= MAX_VERIFY_RETRIES {
+            self.satisfied = true;
+            self.warn(format!(
+                "购买流程连续 {MAX_VERIFY_RETRIES} 次失败，本场放弃道具核验，直接开赛（下场比赛结束后自动重试）"
+            ));
+        }
+    }
+
+    fn describe(&self, t: &ItemTarget) -> String {
+        match t.kind {
+            crate::items::ItemKind::ExpBoost => format!("经验值加成 {}", t.level),
+            crate::items::ItemKind::CoachBoost => "教练强化".to_string(),
+            crate::items::ItemKind::ConditionBoost => format!("状态加成 {}", t.level),
+        }
+    }
+
+    fn next_target(&self) -> Option<(usize, &ItemTarget)> {
+        self.targets
+            .iter()
+            .enumerate()
+            .find(|(i, _)| !self.bought.contains(i))
+    }
+
+    /// 本轮该不该动（队列 + 冷却）。
+    fn gate(&mut self) -> Option<StepOutcome> {
+        if let Some(a) = self.queue.pop_front() {
+            return Some(StepOutcome::Act(a));
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return Some(StepOutcome::Wait);
+        }
+        None
+    }
+
+    // ---------------- 主入口 ----------------
+
+    /// 跑一拍。返回 `None` 表示「不介入」——交回上层正常开赛流程。
+    pub fn step(
+        &mut self,
+        screen: Screen,
+        ocr: &OcrResult,
+        frame: Option<(&[u8], u32, u32)>,
+    ) -> Option<StepOutcome> {
+        if self.targets.is_empty() || self.satisfied {
+            return None;
+        }
+        // 比赛中 / 结算页 / 加载页：一律不介入（比赛里按键会操控球员）。
+        if matches!(
+            screen,
+            Screen::InMatch | Screen::FullTime | Screen::Loading
+        ) {
+            return None;
+        }
+        if let Some(out) = self.gate() {
+            return Some(out);
+        }
+
+        let points_page = is_points_page(ocr);
+        let item_list = is_item_list(ocr);
+        let league_home = is_league_home(ocr);
+
+        match self.phase {
+            PurchasePhase::Idle => self.step_idle(screen, ocr, points_page, item_list, league_home),
+            PurchasePhase::PanelChecking => {
+                self.step_panel_checking(ocr, points_page, item_list, league_home)
+            }
+            PurchasePhase::GoingPoints => {
+                self.step_going_points(screen, ocr, points_page, item_list, league_home)
+            }
+            PurchasePhase::GoingItems => self.step_going_items(screen, points_page, item_list),
+            PurchasePhase::Buying => self.step_buying(screen, ocr, frame, item_list),
+            PurchasePhase::Returning => {
+                self.step_returning(screen, points_page, item_list, league_home)
+            }
+        }
+    }
+
+    fn step_idle(
+        &mut self,
+        screen: Screen,
+        ocr: &OcrResult,
+        points_page: bool,
+        item_list: bool,
+        league_home: bool,
+    ) -> Option<StepOutcome> {
+        // 智能接管：上次运行中断在积分页 / 物品页，直接续接。
+        if points_page {
+            self.phase = PurchasePhase::GoingItems;
+            self.nav_attempts = 0;
+            self.info("智能接管：已在积分页，进入我的联赛物品");
+            return Some(Self::wait(800));
+        }
+        if item_list && ocr.joined_contains("我的联赛物品") {
+            self.phase = PurchasePhase::Buying;
+            self.nav_attempts = 0;
+            self.item_row = 0;
+            self.item_scan_steps = 0;
+            self.info("智能接管：已在物品页，继续购买");
+            return Some(Self::wait(800));
+        }
+        if !league_home {
+            return None;
+        }
+        if shows_items_panel(ocr) {
+            return Some(self.evaluate_panel(ocr));
+        }
+        if shows_challenge_panel(ocr) {
+            self.info("主页右拨：查看「使用的物品」面板");
+            self.phase = PurchasePhase::PanelChecking;
+            return Some(self.begin_one(ActionKind::RsRight, 1800));
+        }
+        // 面板状态读不出（OCR 缺词）：不介入，避免误操作。
+        let _ = screen;
+        None
+    }
+
+    fn step_panel_checking(
+        &mut self,
+        ocr: &OcrResult,
+        _points_page: bool,
+        _item_list: bool,
+        league_home: bool,
+    ) -> Option<StepOutcome> {
+        if league_home && shows_items_panel(ocr) {
+            return Some(self.evaluate_panel(ocr));
+        }
+        self.nav_attempts = self.nav_attempts.saturating_add(1);
+        if league_home && shows_challenge_panel(ocr) && self.nav_attempts <= 2 {
+            return Some(self.begin_one(ActionKind::RsRight, 1800));
+        }
+        if self.nav_attempts > MAX_PANEL_ATTEMPTS {
+            let verdict = if shows_items_panel(ocr) {
+                "物品面板（判定词已见，疑似假阴性）"
+            } else if shows_challenge_panel(ocr) {
+                "仍在挑战面板（右拨未生效）"
+            } else {
+                "面板词均未读出"
+            };
+            self.warn(format!("面板切换失败（{verdict}）"));
+            // 防御性左拨收回：面板若停在物品档，D-pad 全部无效，后续归位/开赛全废。
+            let reset = self.begin_one(ActionKind::RsLeft, 0);
+            self.reset_phase("面板切换失败");
+            return Some(reset);
+        }
+        Some(Self::wait(1500))
+    }
+
+    /// 面板核验（正式版 `EvaluatePanelAsync`）。
+    fn evaluate_panel(&mut self, ocr: &OcrResult) -> StepOutcome {
+        let missing: Vec<String> = self
+            .targets
+            .iter()
+            .filter(|t| !is_owned(ocr, t))
+            .map(|t| self.describe(t))
+            .collect();
+        if missing.is_empty() {
+            self.satisfied = true;
+            self.phase = PurchasePhase::Idle;
+            self.nav_attempts = 0;
+            self.success("已有物品满足设置，正常前往比赛");
+            // 先把面板拨回去再开赛。
+            return self.begin_one(ActionKind::RsLeft, 300);
+        }
+        self.verify_retries = self.verify_retries.saturating_add(1);
+        if self.verify_retries >= MAX_VERIFY_RETRIES {
+            self.satisfied = true;
+            self.phase = PurchasePhase::Idle;
+            let n = missing.len();
+            self.warn(format!(
+                "购买后重验仍缺 {n} 项，本场放弃（下一场比赛结束后自动重试）"
+            ));
+            return self.begin_one(ActionKind::RsLeft, 300);
+        }
+        let n = missing.len();
+        let list = missing.join("、");
+        self.info(format!("缺 {n} 项道具（{list}），智能导航至兑换积分"));
+        self.phase = PurchasePhase::GoingPoints;
+        self.nav_attempts = 0;
+        // 右拨展开的逆操作，再开始 D-pad 导航。
+        self.begin_one(ActionKind::RsLeft, 1200)
+    }
+
+    fn step_going_points(
+        &mut self,
+        screen: Screen,
+        ocr: &OcrResult,
+        points_page: bool,
+        item_list: bool,
+        league_home: bool,
+    ) -> Option<StepOutcome> {
+        let _ = (screen, item_list);
+        if points_page {
+            self.phase = PurchasePhase::GoingItems;
+            self.nav_attempts = 0;
+            self.info("积分页：进入「我的联赛物品」");
+            // 两个选项：租借球员（左）| 我的联赛物品（右）。
+            return Some(self.begin(&[ActionKind::Right, ActionKind::Confirm], 2500));
+        }
+        if league_home || ocr.contains("下个赛季") {
+            self.nav_attempts = self.nav_attempts.saturating_add(1);
+            if self.nav_attempts > MAX_POINTS_NAV_ATTEMPTS {
+                self.reset_phase("兑换积分导航失败");
+                return None;
+            }
+            // 全程只走用户确认的确定边：
+            // 归位前往比赛（左×4 + 上×6）→ 下(赛程表) → 下(赛事信息) → 右(建议)
+            // → 上(赛季纪录) → 上(兑换积分) → A。
+            //
+            // 不走「赛程表 --右-->」：该边不确定（大概率赛季纪录 / 小概率兑换积分），
+            // 任何固定后续按键都必错一个分支 —— 接 A 误开赛季纪录页（22:40 实机），
+            // 接 Up 在 Right 直接落兑换积分时会回卷第一行（2026-10-11 深夜实测）。
+            let mut seq = Self::rep(ActionKind::Left, 4);
+            seq.extend(Self::rep(ActionKind::Up, 6));
+            seq.extend([
+                ActionKind::Down,
+                ActionKind::Down,
+                ActionKind::Right,
+                ActionKind::Up,
+                ActionKind::Up,
+                ActionKind::Confirm,
+            ]);
+            let n = self.nav_attempts;
+            self.info(format!(
+                "盲归位导航至兑换积分（第 {n} 次，下×2→右→上×2）后按 A"
+            ));
+            return Some(self.begin(&seq, 2500));
+        }
+        // 意外界面（误开赛季纪录 / 赛事信息子页）：B 退回主页再试。
+        self.nav_attempts = self.nav_attempts.saturating_add(1);
+        if self.nav_attempts > MAX_POINTS_NAV_ATTEMPTS {
+            self.reset_phase("兑换积分导航失败（意外界面）");
+            return None;
+        }
+        let n = self.nav_attempts;
+        self.warn(format!("导航途中进入意外界面，B 退回（第 {n} 次）"));
+        Some(self.begin_one(ActionKind::Back, 2200))
+    }
+
+    fn step_going_items(
+        &mut self,
+        screen: Screen,
+        points_page: bool,
+        item_list: bool,
+    ) -> Option<StepOutcome> {
+        let _ = screen;
+        if item_list {
+            self.phase = PurchasePhase::Buying;
+            self.nav_attempts = 0;
+            self.info("进入物品页：锚定列表顶部后逐行扫描");
+            // 锚定列表顶部（到头无害），此后按行序增量下移。
+            return Some(self.begin(&Self::rep(ActionKind::Up, 16), 1200));
+        }
+        if points_page {
+            self.nav_attempts = self.nav_attempts.saturating_add(1);
+            if self.nav_attempts <= MAX_ITEMS_NAV_ATTEMPTS {
+                let n = self.nav_attempts;
+                self.warn(format!("重试进入我的联赛物品（第 {n} 次）"));
+                let seq: Vec<ActionKind> = match n {
+                    1 => vec![ActionKind::Right, ActionKind::Confirm],
+                    2 => vec![ActionKind::Right, ActionKind::Right, ActionKind::Confirm],
+                    _ => vec![ActionKind::Confirm],
+                };
+                return Some(self.begin(&seq, 2500));
+            }
+            self.reset_phase("进入物品页失败");
+            return None;
+        }
+        Some(Self::wait(1500))
+    }
+
+    fn step_buying(
+        &mut self,
+        screen: Screen,
+        ocr: &OcrResult,
+        frame: Option<(&[u8], u32, u32)>,
+        item_list: bool,
+    ) -> Option<StepOutcome> {
+        // 确认弹窗交给上层（Brain 决定 ↑→A 还是直接 A）。
+        if matches!(
+            screen,
+            Screen::HasConfirm
+                | Screen::PurchaseDialog
+                | Screen::PaymentConfirmDialog
+                | Screen::MainMenu
+                | Screen::ItemList
+        ) {
+            if items::is_insufficient_points_dialog(ocr) && !self.insufficient_points {
+                self.insufficient_points = true;
+                self.warn("检测到「积分不足」提示，关弹窗后将跳过本场道具购买直接开赛");
+            }
+            // 只有真有弹窗按钮词时才让路，否则 MatchMenu 是宽泛分类，
+            // 主页也会落到这里 —— 让路就成了「永远不进 Buying」。
+            if ocr.joined_contains("确认")
+                || ocr.joined_contains("取消")
+                || ocr.joined_contains("確定")
+                || ocr.joined_contains("确定")
+                || ocr.joined_contains("下一步")
+            {
+                return None;
+            }
+        }
+        if !item_list {
+            return None;
+        }
+        let Some((idx, target)) = self.next_target() else {
+            if self.insufficient_points {
+                self.warn("积分不足跳过购买，返回主页前往比赛");
+            } else {
+                self.success("购买完毕，返回主页重新核验");
+            }
+            self.phase = PurchasePhase::Returning;
+            self.nav_attempts = 0;
+            return Some(self.begin_one(ActionKind::Back, 2200));
+        };
+        let target = target.clone();
+        let label = self.describe(&target);
+
+        // 「使用中」预检：已购、变灰 → 跳过（不移动，光标行不变）。
+        if let Some(row) = find_item_row(ocr, &target) {
+            if row.in_use {
+                self.info(format!("「{label}」已在使用中，跳过购买"));
+                self.bought.push(idx);
+                return Some(Self::wait(1500));
+            }
+        }
+
+        if self.item_row < 1 {
+            self.item_row = 1;
+            self.item_scan_steps = 0;
+            self.item_stall_rounds = 0;
+            self.item_last_rows = None;
+            return Some(self.begin(&Self::rep(ActionKind::Up, 16), 1200));
+        }
+
+        let focus = detect_focused_item_text(frame, ocr);
+        let step = if target.kind == crate::items::ItemKind::ExpBoost {
+            items::item_scan_step_exp_boost(ocr, &target, focus.as_deref())
+                .unwrap_or(ItemScanAction::Down)
+        } else if focus
+            .as_deref()
+            .map(|f| item_line_matches(f, &target))
+            .unwrap_or(false)
+        {
+            ItemScanAction::Stop
+        } else {
+            ItemScanAction::Down
+        };
+
+        if step == ItemScanAction::Stop {
+            let f = focus.clone().unwrap_or_else(|| "未读".into());
+            self.info(format!(
+                "逐行扫描命中目标「{label}」（画面出现目标档位，焦点行参考：{f}），按 A 购买"
+            ));
+            self.bought.push(idx);
+            self.item_scan_steps = 0;
+            self.item_stall_rounds = 0;
+            self.item_last_rows = None;
+            return Some(self.begin_one(ActionKind::Confirm, 2500));
+        }
+
+        let rows_now = rows_fingerprint(ocr);
+        if self.item_last_rows.as_deref() == Some(rows_now.as_str()) {
+            self.item_stall_rounds = self.item_stall_rounds.saturating_add(1);
+        } else {
+            self.item_stall_rounds = 0;
+        }
+        self.item_last_rows = Some(rows_now);
+        let at_bottom = self.item_stall_rounds >= STALL_TO_BOTTOM;
+        let over_budget = self.item_scan_steps >= MAX_ITEM_SCAN;
+        if at_bottom || over_budget {
+            let why = if at_bottom {
+                format!("列表已到底（连续 {STALL_TO_BOTTOM} 轮画面不变）")
+            } else {
+                format!("扫满 {MAX_ITEM_SCAN} 格")
+            };
+            let f = focus.clone().unwrap_or_else(|| "读不准".into());
+            self.warn(format!(
+                "逐行扫描未命中目标「{label}」：{why}（焦点：{f}），不购买、回主页重新核验"
+            ));
+            self.item_scan_steps = 0;
+            self.item_stall_rounds = 0;
+            self.item_last_rows = None;
+            // 未买到：不碰道具行，B 退回主页让上层重新核验 —— **绝不记入已购**。
+            self.phase = PurchasePhase::Returning;
+            self.nav_attempts = 0;
+            return Some(self.begin_one(ActionKind::Back, 2200));
+        }
+        self.item_scan_steps = self.item_scan_steps.saturating_add(1);
+        if step == ItemScanAction::Up {
+            let f = focus.clone().unwrap_or_else(|| "画面档位".into());
+            self.info(format!(
+                "逐行扫描：焦点档位越过目标「{label}」（焦点行：{f}），上移一格逼近"
+            ));
+            Some(self.begin_one(ActionKind::Up, 900))
+        } else {
+            Some(self.begin_one(ActionKind::Down, 900))
+        }
+    }
+
+    fn step_returning(
+        &mut self,
+        _screen: Screen,
+        points_page: bool,
+        item_list: bool,
+        league_home: bool,
+    ) -> Option<StepOutcome> {
+        if league_home {
+            if self.insufficient_points {
+                self.satisfied = true;
+                self.insufficient_points = false;
+                self.phase = PurchasePhase::Idle;
+                self.nav_attempts = 0;
+                self.info("积分不足，本场跳过道具核验并直接前往比赛");
+                return Some(Self::wait(600));
+            }
+            // 回到主页：重新走面板核验（满足则回 Idle 让上层开赛）。
+            self.phase = PurchasePhase::Idle;
+            self.nav_attempts = 0;
+            return Some(Self::wait(800));
+        }
+        if item_list || points_page {
+            self.nav_attempts = self.nav_attempts.saturating_add(1);
+            if self.nav_attempts > MAX_RETURN_ATTEMPTS {
+                self.reset_phase("返回主页失败");
+                return None;
+            }
+            return Some(self.begin_one(ActionKind::Back, 2200));
+        }
+        None
+    }
+}
+
+/// 焦点行文字是否就是要买的道具（教练 / 状态两类）。
+fn item_line_matches(focus: &str, target: &ItemTarget) -> bool {
+    match target.kind {
+        crate::items::ItemKind::CoachBoost => focus.contains("教练"),
+        crate::items::ItemKind::ConditionBoost => {
+            let want = items::cond_rank(items::cond_word(&target.level));
+            focus.contains("状态") && items::cond_rank(focus) >= want
+        }
+        crate::items::ItemKind::ExpBoost => focus.contains("经验值"),
+    }
+}
+
+/// 列表区文字指纹（判断「画面有没有变」）。
+fn rows_fingerprint(ocr: &OcrResult) -> String {
+    ocr.lines()
+        .into_iter()
+        .filter(|l| l.y > ITEM_LIST_TOP_Y && l.y < ITEM_LIST_BOTTOM_Y)
+        .map(|l| l.text)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// 是不是「我的联赛积分」页：标题在顶部 + 「租借球员」选项。
+///
+/// 为什么必须两者都读：联赛主页里也有「我的联赛积分」字样，但都在 y>0.4；
+/// 用 `y < 0.2` 的标题带 + 独有选项词就够区分。
+pub fn is_points_page(ocr: &OcrResult) -> bool {
+    let title = ocr
+        .lines()
+        .iter()
+        .any(|l| l.y < 0.2 && l.text.contains("我的联赛积分"));
+    title && ocr.joined_contains("租借球员")
+}
+
+/// 是不是「我的联赛物品」列表页。
+///
+/// 判据用固定 UI 词 +「至少有 2 行道具」，不用 YOLO 的 `item_row >= 2`：
+/// 正式版在这里还要 `btn_back`，Rust 侧的探针没有目标检测，靠底栏「返回」词代替。
+pub fn is_item_list(ocr: &OcrResult) -> bool {
+    if !ocr.joined_contains("我的联赛物品") {
+        return false;
+    }
+    let rows = ocr
+        .lines()
+        .iter()
+        .filter(|l| l.y > ITEM_LIST_TOP_Y && l.y < ITEM_LIST_BOTTOM_Y)
+        .filter(|l| {
+            l.text.contains("经验值")
+                || l.text.contains("状态")
+                || l.text.contains("教练")
+                || l.text.contains("使用中")
+        })
+        .count();
+    rows >= 2 && ocr.joined_contains("返回")
+}
+
+/// 是不是联赛主页（有「前往比赛」= 上层没有弹窗盖着）。
+pub fn is_league_home(ocr: &OcrResult) -> bool {
+    ocr.joined_contains("前往比赛")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bot_vision::OcrWord;
+
+    fn word(text: &str, x: f64, y: f64) -> OcrWord {
+        OcrWord::new(text, x, y, 0.20, 0.03)
+    }
+
+    fn ocr(words: Vec<OcrWord>) -> OcrResult {
+        OcrResult {
+            words,
+            ..Default::default()
+        }
+    }
+
+    /// 联赛主页：有「前往比赛」，右侧面板是「挑战」（默认态）。
+    fn home_challenge() -> OcrResult {
+        ocr(vec![
+            word("我的联赛", 0.1, 0.06),
+            word("前往比赛", 0.1, 0.25),
+            word("挑战", 0.8, 0.40),
+        ])
+    }
+
+    /// 联赛主页：右侧面板已切到「使用的物品」，缺 4x 经验加成。
+    fn home_items_missing() -> OcrResult {
+        ocr(vec![
+            word("前往比赛", 0.1, 0.25),
+            word("使用的物品", 0.8, 0.20),
+            word("经验值:2x", 0.8, 0.40),
+        ])
+    }
+
+    /// 联赛主页：面板已有使用中的 4x（满足配置）。
+    fn home_items_satisfied() -> OcrResult {
+        ocr(vec![
+            word("前往比赛", 0.1, 0.25),
+            word("使用的物品", 0.8, 0.20),
+            word("经验值:4x 使用中", 0.8, 0.40),
+        ])
+    }
+
+    fn items_page(rows: &[(&str, f64)]) -> OcrResult {
+        let mut words = vec![
+            word("我的联赛物品", 0.5, 0.10),
+            word("返回", 0.5, 0.95),
+        ];
+        for (t, y) in rows {
+            words.push(word(t, 0.45, *y));
+        }
+        ocr(words)
+    }
+
+    fn buyer_exp4x() -> ItemPurchase {
+        ItemPurchase::new(vec![ItemTarget::new(crate::items::ItemKind::ExpBoost, "4x")])
+    }
+
+    /// 跑到「发出一个真正的按键」。
+    fn run(b: &mut ItemPurchase, screen: Screen, o: &OcrResult) -> StepOutcome {
+        for _ in 0..40 {
+            match b.step(screen, o, None) {
+                Some(StepOutcome::Wait) => continue,
+                Some(other) => return other,
+                None => return StepOutcome::Wait,
+            }
+        }
+        StepOutcome::Wait
+    }
+
+    #[test]
+    fn home_with_challenge_panel_flicks_right_first() {
+        let mut b = buyer_exp4x();
+        let out = run(&mut b, Screen::MainMenu, &home_challenge());
+        assert_eq!(out, StepOutcome::Act(ActionKind::RsRight), "先右拨换面板");
+        assert_eq!(b.phase(), PurchasePhase::PanelChecking);
+    }
+
+    #[test]
+    fn items_panel_with_everything_owned_goes_straight_to_play() {
+        let mut b = buyer_exp4x();
+        let out = run(&mut b, Screen::MainMenu, &home_items_satisfied());
+        // 满足后先把面板拨回去（右拨的逆操作），再交回上层开赛。
+        assert_eq!(out, StepOutcome::Act(ActionKind::RsLeft));
+        assert!(b.satisfied());
+        assert_eq!(b.phase(), PurchasePhase::Idle);
+    }
+
+    #[test]
+    fn missing_item_navigates_to_the_points_page() {
+        let mut b = buyer_exp4x();
+        let out = run(&mut b, Screen::MainMenu, &home_items_missing());
+        assert_eq!(out, StepOutcome::Act(ActionKind::RsLeft), "先收回面板");
+        assert_eq!(b.phase(), PurchasePhase::GoingPoints);
+    }
+
+    #[test]
+    fn going_points_walks_only_the_certain_edges() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingPoints;
+        // 主页：左×4 + 上×6 + 下 下 右 上 上 + A。
+        let mut acts = Vec::new();
+        for _ in 0..40 {
+            match b.step(Screen::MainMenu, &home_items_missing(), None) {
+                Some(StepOutcome::Act(a)) => {
+                    acts.push(a);
+                    if acts.len() >= 16 {
+                        break;
+                    }
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert_eq!(acts.first(), Some(&ActionKind::Left));
+        assert_eq!(acts[4], ActionKind::Up, "左×4 之后开始上移");
+        let tail = &acts[acts.len() - 6..];
+        assert_eq!(
+            tail,
+            &[
+                ActionKind::Down,
+                ActionKind::Down,
+                ActionKind::Right,
+                ActionKind::Up,
+                ActionKind::Up,
+                ActionKind::Confirm
+            ],
+            "从前往比赛出发：下(赛程表) 下(赛事信息) 右(建议) 上(赛季纪录) 上(兑换积分) A"
+        );
+    }
+
+    #[test]
+    fn points_page_takes_the_right_hand_option() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingPoints;
+        let o = ocr(vec![
+            word("我的联赛积分", 0.5, 0.10),
+            word("租借球员", 0.4, 0.50),
+            word("我的联赛物品", 0.6, 0.50),
+        ]);
+        let out = run(&mut b, Screen::MainMenu, &o);
+        assert_eq!(out, StepOutcome::Act(ActionKind::Right), "两个选项里选右边那个");
+        assert_eq!(b.phase(), PurchasePhase::GoingItems);
+    }
+
+    #[test]
+    fn entering_the_item_page_anchors_to_the_top() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingItems;
+        let o = items_page(&[("经验值:2x", 0.40), ("经验值:4x", 0.50)]);
+        let out = run(&mut b, Screen::MainMenu, &o);
+        assert_eq!(out, StepOutcome::Act(ActionKind::Up), "先上移归位到列表顶部");
+        assert_eq!(b.phase(), PurchasePhase::Buying);
+    }
+
+    #[test]
+    fn buying_scrolls_down_until_the_tier_shows_up() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        // 列表页判据要求「至少 2 行道具」，只有一行会被当成「不是物品页」。
+        let o = items_page(&[("状态:普通+", 0.30), ("经验值:2x", 0.40)]);
+        let out = run(&mut b, Screen::MainMenu, &o);
+        assert_eq!(out, StepOutcome::Act(ActionKind::Down), "没看到 4x 就继续往下扫");
+    }
+
+    #[test]
+    fn buying_confirms_only_when_the_tier_is_on_screen() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let o = items_page(&[("经验值:2x", 0.40), ("经验值:4x", 0.55)]);
+        let out = run(&mut b, Screen::MainMenu, &o);
+        assert_eq!(out, StepOutcome::Act(ActionKind::Confirm), "看到目标档位才按 A");
+        assert_eq!(b.bought.len(), 1);
+    }
+
+    #[test]
+    fn an_item_already_in_use_is_skipped_without_pressing_anything() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let o = items_page(&[("状态:普通+", 0.30), ("经验值:4x 使用中", 0.40)]);
+        let out = b.step(Screen::MainMenu, &o, None);
+        assert_eq!(out, Some(StepOutcome::Wait), "已在使用中：不按键");
+        assert_eq!(b.bought.len(), 1, "记入已处理，不再反复查它");
+    }
+
+    #[test]
+    fn hitting_the_bottom_backs_out_without_buying() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        // 真实列表到底：光标动不了，行集合连续两轮不变。
+        // 列表页判据要「至少 2 行道具」，所以这里放两行、且都不是目标档位。
+        let o = items_page(&[("状态:普通+", 0.30), ("经验值:2x", 0.40)]);
+        let mut out = StepOutcome::Wait;
+        for _ in 0..40 {
+            out = run(&mut b, Screen::MainMenu, &o);
+            if out == StepOutcome::Act(ActionKind::Back) {
+                break;
+            }
+        }
+        assert_eq!(out, StepOutcome::Act(ActionKind::Back), "到底就退回主页");
+        assert!(b.bought.is_empty(), "没买到就不能记入已购");
+        assert_eq!(b.phase(), PurchasePhase::Returning);
+    }
+
+    #[test]
+    fn scan_budget_stops_a_list_that_never_settles() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        b.item_scan_steps = MAX_ITEM_SCAN;
+        let o = items_page(&[("状态:普通+", 0.30), ("经验值:2x", 0.40)]);
+        let out = run(&mut b, Screen::MainMenu, &o);
+        assert_eq!(out, StepOutcome::Act(ActionKind::Back));
+        assert!(b.bought.is_empty());
+    }
+
+    #[test]
+    fn an_insufficient_points_dialog_is_remembered_and_let_through() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let o = ocr(vec![word("积分不足", 0.5, 0.45), word("确认", 0.5, 0.60)]);
+        let out = b.step(Screen::HasConfirm, &o, None);
+        assert_eq!(out, None, "弹窗交给上层决定按什么");
+        assert!(b.insufficient_points);
+    }
+
+    #[test]
+    fn after_returning_to_the_home_page_the_flow_starts_over() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Returning;
+        b.insufficient_points = true;
+        let out = b.step(Screen::MainMenu, &home_items_missing(), None);
+        assert_eq!(out, Some(StepOutcome::Wait));
+        assert!(b.satisfied(), "积分不足：本场放弃核验，直接开赛");
+        assert_eq!(b.phase(), PurchasePhase::Idle);
+    }
+
+    #[test]
+    fn reloading_the_panel_three_times_gives_up_for_this_match() {
+        let mut b = buyer_exp4x();
+        b.verify_retries = MAX_VERIFY_RETRIES - 1;
+        let out = run(&mut b, Screen::MainMenu, &home_items_missing());
+        // 最后这次核验不通过 → 放弃本场（面板先拨回）。
+        assert_eq!(out, StepOutcome::Act(ActionKind::RsLeft));
+        assert!(b.satisfied());
+    }
+
+    #[test]
+    fn a_match_end_resets_everything_for_the_next_round() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.bought.push(0);
+        b.satisfied = true;
+        b.verify_retries = 2;
+        b.item_row = 5;
+        b.reset_after_match();
+        assert_eq!(b.phase(), PurchasePhase::Idle);
+        assert!(b.bought.is_empty());
+        assert!(!b.satisfied(), "下一轮必须重新核验（加成道具只够几场）");
+        assert_eq!(b.verify_retries, 0);
+        assert_eq!(b.item_row, 0);
+    }
+
+    #[test]
+    fn nothing_to_buy_never_intervenes() {
+        let mut b = ItemPurchase::new(vec![]);
+        assert_eq!(b.step(Screen::MainMenu, &home_challenge(), None), None);
+    }
+
+    #[test]
+    fn an_in_match_screen_is_never_touched() {
+        let mut b = buyer_exp4x();
+        assert_eq!(b.step(Screen::InMatch, &home_challenge(), None), None);
+        assert_eq!(b.phase(), PurchasePhase::Idle);
+    }
+
+    #[test]
+    fn the_item_list_guard_needs_rows_and_a_back_button() {
+        let mut words = vec![word("我的联赛物品", 0.5, 0.10)];
+        words.push(word("经验值:2x", 0.45, 0.40));
+        words.push(word("经验值:4x", 0.45, 0.50));
+        assert!(!is_item_list(&ocr(words.clone())), "缺「返回」就不认");
+        words.push(word("返回", 0.5, 0.95));
+        assert!(is_item_list(&ocr(words)));
+    }
+
+    #[test]
+    fn league_home_needs_the_go_match_button() {
+        assert!(is_league_home(&home_challenge()));
+        assert!(!is_league_home(&ocr(vec![word("挑战", 0.8, 0.4)])));
+    }
+}

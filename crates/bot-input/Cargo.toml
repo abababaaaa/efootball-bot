@@ -1,0 +1,9 @@
+[package]
+name = "bot-input"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bot-core = { path = "../bot-core" }
+vigem-client = "0.1.4"

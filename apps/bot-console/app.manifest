@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="8.0.0.0" processorArchitecture="*" name="Ebot-r" type="win32"/>
+  <description>Ebot-r · eFootball 挂机助手（Rust 正式版）</description>
+
+  <!--
+    comctl32 v6 必须显式声明。原因：which crate 经 winsafe 静态链接了
+    TaskDialogIndirect（winsafe/src/comctl/ffi.rs 的 extern_sys! "comctl32"），
+    而 v5 的 comctl32.dll 根本不导出这个函数（实测 v5 导出表 119 个符号，
+    没有 TaskDialogIndirect；只有 WinSxS 里的 v6 才有）。
+    缺这段依赖时进程一启动就弹系统错误框：
+    「无法定位程序输入点 TaskDialogIndirect 于动态链接库 ...PitchConsole.exe 上」。
+    加了 side-by-side 依赖后，加载器把 comctl32.dll 重定向到 v6，导入即成立。
+  -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+
+  <!--
+    必须 requireAdministrator。原因不是「洁癖」，是三条硬约束：
+
+    1. WGC 抓帧：`CreateForWindow` 对**比本进程完整性级别高**的窗口直接返回
+       0x80070005（实测：游戏 `eFootballOnline.exe` 以管理员跑，本进程 asInvoker 时
+       OpenProcessToken 就 err=5）。抓不到帧 → OCR 全空 → 依赖 OCR 的模块永远 Wait
+       → 用户看到「挂机在跑但游戏一动不动」。
+    2. 投放手柄代理：游戏目录 `…\Binaries\Win64` 里的 `xinput1_3.dll` 属主是
+       Administrators，普通权限写不动（os error 5）。
+    3. 与正式版一致：`src/EfootballBot/app.manifest` 本来就是
+       `<requestedExecutionLevel level="requireAdministrator"/>`。
+  -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>

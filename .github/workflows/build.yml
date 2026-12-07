@@ -12,53 +12,33 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    outputs:
-      version: ${{ steps.get_version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      # 测试门禁：Brain 判定回归（历史上反复出问题的误判都有测试锁定）不得在编译通过的
-      # 情况下发版。此前测试只在本地跑，tag 推送直接 publish 发 Release 并被自动更新拉走。
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Test
-        run: dotnet test tests/EfootballBot.Tests/EfootballBot.Tests.csproj -c Release --nologo
+        run: cargo test -p bot-sys -p bot-vision -p bot-engine -p bot-modules
 
-      - name: Get version from csproj
-        id: get_version
+      - name: Build Release
+        run: cargo build -p bot-console --profile release
+
+      - name: Stage artifact
         shell: pwsh
         run: |
-          [xml]$xml = Get-Content 'src/EfootballBot/EfootballBot.csproj'
-          $v = $xml.Project.PropertyGroup.Version
-          Write-Output "version=$v"
-
-      - name: Publish
-        run: >
-          dotnet publish src/EfootballBot
-          -c Release
-          -r win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:EnableCompressionInSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:DebugType=embedded
-          -o publish
-
-      - name: Create zip
-        shell: pwsh
-        # zip 仅为 ≤2.0.2 旧版更新器兼容保留（它们只认 .zip 资产）；新更新器直接下裸 exe
-        run: Compress-Archive -Path publish\EfootballBot.exe -DestinationPath publish\efootball-bot-win-x64.zip -Force
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Force target\release\bot-console.exe dist\Ebot-r.exe
+          Get-Item dist\Ebot-r.exe | Select-Object FullName, Length
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: efootball-bot
-          path: |
-            publish/EfootballBot.exe
-            publish/efootball-bot-win-x64.zip
+          name: ebot-r
+          path: dist/Ebot-r.exe
 
   release:
     needs: build
@@ -68,11 +48,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: efootball-bot
+          name: ebot-r
           path: release-artifact
 
-      # 测试版=4 段数字 tag（v2.0.5.1，迭代递增第 4 段）；带横杠 tag 不可用（更新器 Version.TryParse 解析失败）。
-      # with: 表达式不支持 =~ 正则（v2.0.5.1 首发实测：Unexpected symbol '=~'），先在 step 里算好再引用
       - name: Resolve prerelease flag
         id: meta
         shell: pwsh
@@ -81,9 +59,6 @@ jobs:
           $pre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
           "prerelease=$(if ($pre) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
 
-      # Release 正文 = CHANGELOG.md 里对应 tag 的段落（见文件头部格式约定）。
-      # 此前只靠 generate_release_notes，正文只有 Full Changelog 链接，用户看不到更新内容。
-      # generate_release_notes 保留：自动生成的 notes 追加在自定义正文之后。
       - name: Extract changelog for this tag
         id: changelog
         shell: pwsh
@@ -93,7 +68,7 @@ jobs:
           $pattern = '(?ms)^## ' + [regex]::Escape($tag) + '\s*?(.*?)(?=^## v|\z)'
           $m = [regex]::Match($text, $pattern)
           $body = if ($m.Success) { $m.Groups[1].Value.Trim() } else { '' }
-          if (-not $body) { Write-Host "WARNING: CHANGELOG.md 里没有 $tag 段落，Release 正文将缺少更新说明" }
+          if (-not $body) { Write-Host "WARNING: CHANGELOG.md 里没有 $tag 段落" }
           "body<<CHANGELOG_EOF`n$body`nCHANGELOG_EOF" >> $env:GITHUB_OUTPUT
 
       - name: Create Release
@@ -102,17 +77,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: |
-            release-artifact/EfootballBot.exe
-            release-artifact/efootball-bot-win-x64.zip
+            release-artifact/Ebot-r.exe
           body: ${{ steps.changelog.outputs.body }}
           generate_release_notes: true
           draft: false
           prerelease: ${{ steps.meta.outputs.prerelease }}
 
-      # ---- 差量更新：对「上一个 Release 的 exe」生成一跳补丁，作为独立资产上传 ----
-      # 客户端（UpdateApplier.TryDeltaAsync）优先下 patch-<旧>-to-<新>.bin，产物 SHA256 必须与
-      # 整包一致才使用，任何失败自动回退整包下载。实测 119MB→119MB 的版本跳变补丁约 4MB（3.3%）。
-      - name: Build delta patch from previous release
+      - name: Build delta patch from previous Rust release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
@@ -126,51 +97,37 @@ jobs:
           } catch { Write-Host "list releases failed: $_" }
           if (-not $prevTag) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
           $prev = $prevTag.TrimStart('v')
-          Write-Host "prev=$prev cur=$cur"
           New-Item -ItemType Directory -Force prev | Out-Null
-          gh release download $prevTag --pattern EfootballBot.exe --dir prev --clobber
-          if (-not (Test-Path 'prev/EfootballBot.exe')) {
-            Write-Host '上一版没有裸 exe 资产（旧包为 zip），跳过差量补丁'
+          gh release download $prevTag --pattern "Ebot-r.exe" --dir prev --clobber 2>$null
+          if (-not (Test-Path 'prev/Ebot-r.exe')) {
+            Write-Host "上一版 $prevTag 没有 Ebot-r.exe 资产，跳过差量补丁"
             exit 0
           }
-          $name = "patch-$prev-to-$cur.bin"
-          dotnet run --project tools/PatchGen -c Release -- prev/EfootballBot.exe release-artifact/EfootballBot.exe "release-artifact/$name"
+          $name = "Ebot-r-$prev-to-$cur.ebdp"
+          & .\release-artifact\Ebot-r.exe --make-delta prev\Ebot-r.exe release-artifact\Ebot-r.exe "release-artifact\$name"
+          if ($LASTEXITCODE -ne 0) { throw "make-delta failed: $LASTEXITCODE" }
           gh release upload '${{ github.ref_name }}' "release-artifact/$name" --clobber
-          Write-Host "patch asset uploaded: $name"
+          Write-Host "delta patch uploaded: $name"
 
-      # SHA256 写入 Release 正文：更新器下载完成后按它校验完整性——加速镜像被篡改/反代吐
-      # 错误页/发错版本都因哈希不匹配被弃用并切换下一通道。正文经 api.github.com 直读，与
-      # 镜像分属不同信任域，不被中间人污染。
       - name: Append SHA256 to release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $lines = foreach ($f in 'release-artifact/EfootballBot.exe', 'release-artifact/efootball-bot-win-x64.zip') {
+          $files = @('release-artifact/Ebot-r.exe') + @(Get-ChildItem 'release-artifact/*.ebdp' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          $lines = foreach ($f in $files) {
             "SHA256 $(Split-Path -Leaf $f): $((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower())"
           }
           $hdr = @{ Authorization = "Bearer $env:GH_TOKEN" }
           $api = "$env:GITHUB_API_URL/repos/${{ github.repository }}/releases"
           $rel = Invoke-RestMethod -TimeoutSec 40 -Headers $hdr "$api/tags/${{ github.ref_name }}"
-          # 重跑幂等：先剥掉旧 SHA256 行再追加（重发布的哈希可能变化）
           $kept = (($rel.body -split "`r?`n") | Where-Object { $_ -notmatch '^SHA256 ' }) -join "`n"
           $body = $kept.TrimEnd() + "`n`n" + ($lines -join "`n")
           Invoke-RestMethod -TimeoutSec 40 -Method Patch -Headers $hdr -Uri "$api/$($rel.id)" `
             -Body (@{ body = $body } | ConvertTo-Json) -ContentType 'application/json'
-          Write-Host "SHA256 appended to release $($rel.tag_name)"
 
-      # ---- 国内直连主源（Cloudflare R2：免费 10GB、流量免费、免实名，r2.dev 公开桶）----
-      # 前提（一次性）：Cloudflare → R2 建桶并启用 r2.dev 公开访问 → 创建 API Token
-      # （Object Read & Write），仓库 Secrets：R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
-      # R2_SECRET_ACCESS_KEY / R2_BUCKET；再把桶公开地址填进 Updater.BuiltInPrimaryBaseUrl
-      # （或客户端 config.json 的 Update.PrimaryBaseUrl），客户端即走主源。
-      # 未配置 Secret 时本步自动跳过，客户端走 镜像 → GitHub 直连 候选链。
-      # 顺序=先二进制后清单：清单最后可见，不会出现「新清单配旧 exe」。
-      # 文件名带版本号并写进清单的 file 字段：正式版与测试版互不覆盖，桶内可并存多个版本。
       - name: Publish to Cloudflare R2
-        # 注意：if: 里不能引用 secrets 上下文（Unrecognized named-value，整个 workflow 解析失败，
-        # e9ab974 首发实测 run 59/60 双双 no-jobs failure）——改在脚本内检测，未配置时直接退出
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -180,67 +137,41 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not $env:AWS_ACCESS_KEY_ID) {
-            Write-Host 'R2 secrets not configured, skipping publish (client falls back to mirrors -> GitHub).'
+            Write-Host 'R2 secrets not configured, skipping publish.'
             exit 0
           }
           $tag = '${{ github.ref_name }}'
           $ver = $tag.TrimStart('v')
           $isPre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
-          $exe = 'release-artifact/EfootballBot.exe'
+          $exe = 'release-artifact/Ebot-r.exe'
           $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
           $size = (Get-Item $exe).Length
-          $file = "EfootballBot-$ver.exe"
+          $file = "Ebot-r-$ver.exe"
           $bucket = "s3://$env:R2_BUCKET"
-          # 逐条检查 aws 的退出码：aws s3 cp 失败时只往 stderr 打一行 "upload failed"，
-          # 进程仍返回 0 之后的 Write-Host 照跑——v6.1.3 首跑就是这样「日志说成功、桶里什么都没有」。
           function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache) {
             & aws s3 cp $src "$bucket/$key" --endpoint-url $env:R2_ENDPOINT --region auto --content-type $ctype --cache-control $cache
-            if ($LASTEXITCODE -ne 0) { throw "R2 上传失败：$key（见上面 aws 的报错，常见是密钥无权或被吊销）" }
-            Write-Host "R2 uploaded: $key"
+            if ($LASTEXITCODE -ne 0) { throw "R2 upload failed: $key" }
           }
           Push-Object $exe $file 'application/octet-stream' 'public, max-age=31536000, immutable'
-          Write-Host "R2 binary uploaded: $file ($size bytes)"
-          $manifest = @{ version = $ver; file = $file; sha256 = $sha; size = $size } | ConvertTo-Json -Compress
-          Set-Content -Path latest-pre.json -Value $manifest -Encoding ascii
-          Push-Object 'latest-pre.json' 'latest-pre.json' 'application/json' 'no-cache'
-          # 正式版才更新 latest.json（测试版用户读 latest-pre.json，两清单独立）
-          if (-not $isPre) {
-            Set-Content -Path latest.json -Value $manifest -Encoding ascii
-            Push-Object 'latest.json' 'latest.json' 'application/json' 'no-cache'
+          $deltas = @()
+          foreach ($p in (Get-ChildItem 'release-artifact/Ebot-r-*.ebdp' -ErrorAction SilentlyContinue)) {
+            Push-Object $p.FullName $p.Name 'application/octet-stream' 'public, max-age=31536000, immutable'
+            if ($p.Name -match '^Ebot-r-(.+)-to-.+\.ebdp$') {
+              $deltas += [ordered]@{
+                fromVersion = $Matches[1]
+                file        = $p.Name
+                sha256      = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
+                size        = $p.Length
+              }
+            }
           }
-          # 差量补丁（上面若生成成功）：patches/patch-<旧>-to-<新>.bin。客户端 TryDeltaAsync
-          # 会按 exe 所在目录找 patches/，主源上也有补丁就不会再为几 MB 的差量去连 GitHub
-          foreach ($p in (Get-ChildItem 'release-artifact/patch-*.bin' -ErrorAction SilentlyContinue)) {
-            Push-Object $p.FullName "patches/$($p.Name)" 'application/octet-stream' 'public, max-age=31536000, immutable'
-            Write-Host "R2 patch uploaded: $($p.Name)"
+          $manifestObj = [ordered]@{ version = $ver; file = $file; sha256 = $sha; size = $size }
+          if ($deltas.Count -gt 0) { $manifestObj.deltas = $deltas }
+          $manifest = $manifestObj | ConvertTo-Json -Depth 4 -Compress
+          Set-Content -Path latest-rust-pre.json -Value $manifest -Encoding ascii
+          Push-Object 'latest-rust-pre.json' 'latest-rust-pre.json' 'application/json' 'no-cache'
+          if (-not $isPre) {
+            Set-Content -Path latest-rust.json -Value $manifest -Encoding ascii
+            Push-Object 'latest-rust.json' 'latest-rust.json' 'application/json' 'no-cache'
           }
           Write-Host "R2 published: $tag ($file)"
-          # 清理：带版本号的包只留最近 3 个（清单/模型包不动），桶不会被旧包撑爆
-          try {
-            $objs = @()
-            foreach ($line in (aws s3 ls "$bucket/" --endpoint-url $env:R2_ENDPOINT)) {
-              if ($line -match '^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\d+\s+(EfootballBot-[^/]+\.exe)$') {
-                $objs += [pscustomobject]@{
-                  When = [datetime]::ParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', $null)
-                  Key = $Matches[3]
-                }
-              }
-            }
-            foreach ($old in ($objs | Sort-Object When -Descending | Select-Object -Skip 3)) {
-              aws s3 rm "$bucket/$($old.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
-              Write-Host "R2 pruned: $($old.Key)"
-            }
-            $patchObjs = @()
-            foreach ($line in (aws s3 ls "$bucket/patches/" --endpoint-url $env:R2_ENDPOINT)) {
-              if ($line -match '^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\d+\s+(patch-[^/]+\.bin)$') {
-                $patchObjs += [pscustomobject]@{
-                  When = [datetime]::ParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', $null)
-                  Key = $Matches[3]
-                }
-              }
-            }
-            foreach ($old in ($patchObjs | Sort-Object When -Descending | Select-Object -Skip 6)) {
-              aws s3 rm "$bucket/patches/$($old.Key)" --endpoint-url $env:R2_ENDPOINT | Out-Null
-              Write-Host "R2 pruned patch: $($old.Key)"
-            }
-          } catch { Write-Host "R2 prune skipped: $_" }

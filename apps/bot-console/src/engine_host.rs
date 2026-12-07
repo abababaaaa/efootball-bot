@@ -1,0 +1,1007 @@
+//! 进程内引擎宿主：把引擎直接跑在 GUI 进程里，**不起子进程、不弹 CMD**。
+//!
+//! ## 为什么改
+//!
+//! 上一版是「GUI 拉 bot-worker.exe 子进程 + 命名管道」。问题：
+//! 1. 双击开始就跳一个黑色 CMD 窗口（子进程是 console 子系统）；
+//! 2. 分发要带两个文件，跟正式版「单 exe」不一致；
+//! 3. 子进程崩溃/被杀后要处理孤儿。
+//!
+//! 现在引擎作为后台线程跑在同一进程里，命令/事件用 `std::sync::mpsc` 传递。
+//! 消息模型仍是 [`bot_ipc::Msg`]——所以将来要切回独立进程（比如调试时）
+//! 只换这个 host，UI 代码一行不用改。
+//!
+//! ## 线程模型
+//!
+//! ```text
+//!   GUI 线程                       引擎线程
+//!     │  tx_cmd.send(Msg::start) ──►  rx_cmd.recv()
+//!     │                                   │
+//!     │                              Engine::step()
+//!     │                                   │
+//!     │  rx_evt.recv() ◄──────────────  tx_evt.send(Msg)
+//! ```
+
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bot_core::config::AppConfig;
+use bot_engine::{Engine, EngineConfig, EngineIo, EngineStats, LoopOutcome};
+use bot_ipc::{ev, Msg};
+
+/// 引擎宿主状态（与旧 `WorkerHost` 保持同名同义，UI 不用改）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostState {
+    Idle,
+    Launching,
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+impl HostState {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Idle => "未启动",
+            Self::Launching => "启动中",
+            Self::Connecting => "连接中",
+            Self::Connected => "已连接",
+            Self::Failed(_) => "失败",
+        }
+    }
+}
+
+/// 引擎线程的控制句柄。
+pub struct LocalEngine {
+    state: HostState,
+    tx_cmd: Option<Sender<Msg>>,
+    rx_evt: Receiver<Msg>,
+    tx_evt: Sender<Msg>,
+    log: Vec<String>,
+    /// 引擎线程是否还活着（用于检测崩溃）。
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 每帧统计（供 UI 显示）。
+    last_stats: EngineStats,
+    /// 最新预览帧槽位：引擎线程写，GUI 线程取。
+    frame_slot: Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>,
+}
+
+impl LocalEngine {
+    pub fn new() -> Self {
+        let (tx_evt, rx_evt) = channel();
+        Self {
+            state: HostState::Idle,
+            tx_cmd: None,
+            rx_evt,
+            tx_evt,
+            log: Vec::new(),
+            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_stats: EngineStats::default(),
+            frame_slot: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn state(&self) -> &HostState {
+        &self.state
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state == HostState::Connected
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn drain_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// 启动引擎线程。
+    ///
+    /// `io` 决定抓帧方式：`true` = 真实抓帧（DXGI/WGC），`false` = DryRun。
+    pub fn start(&mut self, io: StartOptions) -> bool {
+        if self.state == HostState::Connected {
+            self.log.push("引擎已在运行".into());
+            return true;
+        }
+        self.state = HostState::Launching;
+
+        let (tx_cmd, rx_cmd) = channel::<Msg>();
+        let tx_evt = self.tx_evt.clone();
+        let alive = self.alive.clone();
+        // 最新帧槽位：引擎线程写，GUI 线程取（取走即清空）
+        let frame_slot = self.frame_slot.clone();
+        // 数据目录：引擎线程退出时按它恢复物理手柄
+        let data_dir_for_cleanup = io.data_dir.clone();
+        // 模块 id：决定挂哪个状态机。在 io 被 move 进闭包前取出。
+        let module_id = io.module_id.clone();
+        // 接力目标：由 `with_module` 按模块挑好（周活动刷完要交给谁）。
+        let handoff_target = io.handoff_target.clone();
+        // 主循环心跳：引擎线程每轮写一次，看门狗线程读。
+        let heartbeat = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let heartbeat_for_thread = heartbeat.clone();
+
+        // 引擎线程：建 IO → 跑主循环
+        let spawn_result = thread::Builder::new()
+            .name("bot-engine".into())
+            .spawn(move || {
+                alive.store(true, std::sync::atomic::Ordering::SeqCst);
+
+                let engine_cfg = EngineConfig {
+                    ocr_interval_ms: io.ocr_interval_ms,
+                    ocr_interval_in_match_ms: 2500,
+                    page_timeout_s: io.page_timeout_s,
+                    loading_timeout_s: io.loading_timeout_s,
+                    match_timeout_min: io.match_timeout_min,
+                    tap_hold_ms: io.tap_hold_ms,
+                    poll_ms: 100,
+                    stop_after_matches: io.stop_after_matches,
+                    stop_after_key_matches: io.stop_after_key_matches,
+                    capture: io.capture_backend.clone(),
+                    // 手柄后端名要反映**实际**情况：
+                    // attach_pad 为真时下面会换成真实后端，日志不能还写 DryRun。
+                    pad_backend: if io.attach_pad {
+                        match io.pad_kind {
+                            bot_core::config::PadBackendKind::Vigem => "ViGEm（待连接）".to_string(),
+                            bot_core::config::PadBackendKind::XInputProxy => {
+                                "XInputProxy（待连接）".to_string()
+                            }
+                        }
+                    } else {
+                        "DryRun".to_string()
+                    },
+                    retap_after_ms: 1500,
+                    idle_tap_min_ms: io.idle_tap_min_ms,
+                    idle_tap_max_ms: io.idle_tap_max_ms,
+                    idle_use_trigger: io.idle_use_trigger,
+                    result_a_key_count: io.result_a_key_count,
+                };
+
+                let boxed: Box<dyn EngineIo> = if io.real_capture {
+                    match crate::real_io::RealIo::new_with_memory(
+                        &io.capture_backend,
+                        io.hwnd,
+                        bot_input::HumanPacing::from_config(&io.timing),
+                        io.ocr_interval_ms,
+                        crate::real_io::ProbeThresholds::default(),
+                        io.park,
+                        Some(io.data_dir.as_path()),
+                    ) {
+                        Ok(mut rio) => {
+                            let tx = tx_evt.clone();
+                            rio.set_log_sink(Box::new(move |level: &str, text: &str| {
+                                let _ = tx.send(Msg::ev_log(level, text));
+                            }));
+                            // 训练帧要落到数据目录，和正式版同一处（data/trainingframes/）。
+                            rio.set_data_dir(io.data_dir.clone());
+                            rio.set_cn(
+                                bot_core::catalog::find(&module_id)
+                                    .map(|m| m.server == bot_core::ServerRegion::Cn)
+                                    .unwrap_or(false),
+                            );
+                            // 按键抬起后的拟人间隔（正式版 `Timing.TapGapMs`，默认 220）。
+                            rio.set_tap_gap_ms(io.timing.TapGapMs.max(0) as u32);
+                            // 开发者页两个采集开关：启动时定一次，界面文案也是「下次挂机生效」。
+                            rio.set_telemetry(io.frame_dump_interval_ms, io.suspicious_throttle_s);
+
+                            // 挂真实 OCR：有模型目录才挂，失败退回探针分类
+                            if io.attach_vision {
+                                // 先报告模型状态：缺文件时明确说缺什么，
+                                // 而不是等视觉服务启动失败报「加载失败」
+                                let status = crate::vision_client::models_status(
+                                    io.models_dir.as_deref(),
+                                );
+                                let level = if io.models_dir.is_some() { "Info" } else { "Warn" };
+                                let _ = tx_evt.send(Msg::ev_log(level, status));
+
+                                let models = io.models_dir.as_deref();
+                                rio.attach_vision_tier(models, io.hwnd, io.det_limit, &io.tier);
+                            }
+
+                            // 挂真实手柄：按配置选 ViGEm 或进程内代理。
+                            //
+                            // 两者差别（用户视角）：ViGEm 要装驱动、要抢 XInput 槽位、
+                            // 要把真实手柄禁掉；代理只写共享内存，游戏目录里的
+                            // xinput1_3.dll 负责「变成玩家 1」，不动任何系统设备。
+                            // 用户选哪个就走哪个，**不许**静默替换——选 XInputProxy 却
+                            // 悄悄跑 ViGEm 会让「真实手柄还能用」的承诺失效。
+                            if io.attach_pad {
+                                let base = io.data_dir.clone();
+                                let intl = bot_core::catalog::find(&module_id)
+                                    .map(|m| m.server != bot_core::ServerRegion::Cn)
+                                    .unwrap_or(true);
+                                match io.pad_kind {
+                                    bot_core::config::PadBackendKind::Vigem => {
+                                        rio.attach_vigem_with(&base, false);
+                                    }
+                                    bot_core::config::PadBackendKind::XInputProxy => {
+                                        rio.attach_proxy_or_fallback(
+                                            io.pad_target_mask,
+                                            &base,
+                                            false,
+                                            intl,
+                                        );
+                                    }
+                                }
+                            }
+
+                            // 手柄接管受阻（如真实手柄死占 slot0，或代理未生效且 ViGEm 亦不可用）：
+                            // 对齐正式版 `v7.3.5` `PadTakeoverBlockedException`，立即中止会话并恢复真实手柄，
+                            // 绝不带着无输出的手柄空转。
+                            if let Some(blocked) = rio.takeover_blocked().map(|s| s.to_string()) {
+                                let _ = tx_evt.send(Msg::ev_log("Error", blocked.clone()));
+                                rio.release_pads(&io.data_dir);
+                                bot_padctl::remove_session_marker(&io.data_dir);
+                                let _ = tx_evt.send(Msg::ev_exited(blocked));
+                                return;
+                            }
+
+                            // 抓帧/手柄后端并进「会话启动」那一行（引擎 start 会打），
+                            // 这里只报用户真正要操心的停靠意愿。
+                            // 停靠的实际起停跟着会话走（见主循环）。
+                            let _ = tx_evt.send(Msg::ev_log(
+                                "Info",
+                                format!(
+                                    "后台停靠：{}",
+                                    if io.park { "开" } else { "关" }
+                                ),
+                            ));
+                            Box::new(rio)
+                        }
+                        Err(e) => {
+                            let _ = tx_evt.send(Msg::ev_log(
+                                "Error",
+                                format!("真实抓帧初始化失败：{e}，回退 DryRun"),
+                            ));
+                            Box::new(crate::dry_run_io::DryRunIo::new(tx_evt.clone()))
+                        }
+                    }
+                } else {
+                    let _ = tx_evt.send(Msg::ev_log("Info", "IO=dryrun（脚本化帧）"));
+                    Box::new(crate::dry_run_io::DryRunIo::new(tx_evt.clone()))
+                };
+
+                let mut engine = Engine::new(boxed, engine_cfg);
+
+                // 后台停靠：把游戏窗口移出屏幕（挂机时窗口不该占着别人的屏幕）。
+                //
+                // ## 为什么改成「跟着会话走」而不是「跟着引擎线程走」
+                //
+                // 2026-12-02 用户实机反馈：点「停止」后挂机确实停了，但停靠看门狗
+                // 还在跑 —— 用左栏的「窗口防卡死」把游戏窗口搬回屏幕，2.5 秒后又被
+                // 挪出屏幕，用户根本拿不回窗口。
+                //
+                // 根因是停靠器在**建引擎线程时**就 start，之后再也无人 stop：
+                // 会话的启停只改 `Session::phase`，停靠看门狗完全不看它。
+                // 现在改成主循环里比对「会话是否活跃」，活跃→停靠、不活跃→还原，
+                // 所以点停止、跑完场次、出错中止都会把窗口放回原处。
+                //
+                // ## 为什么要跳过硬鼠标模块
+                //
+                // 停靠对所有模块一律生效，不再按 `needs_mouse` 豁免。
+                //
+                // 这里曾经有一段「本模块靠真实鼠标点击推进，窗口移出屏幕后光标
+                // 够不到，本次不停靠」—— 那是把点击做成真鼠标之后被迫加的保护。
+                // 正式版从来没这个豁免：它的 `BackgroundMouse` 默认走
+                // `PostMessage` 投窗口消息，窗口在屏幕外照样能点，所以停靠与点击
+                // 可以共存。Rust 侧现在把默认路径改回后台消息了（见
+                // `bot_input::MouseMode`），这条豁免就应该删掉 ——
+                // 留着会让用户看到「后台停靠开关开着却没反应」。
+                //
+                // 真鼠标只在模块卡住多轮后由 `cn_ladder` 升级使用；那种情况下
+                // 窗口被停靠到屏幕外确实点不到，但升级本身就意味着后台模式已经
+                // 打不动，此时少一次点击不影响结论。
+                let wants_park = io.park;
+                // 先建好但不启动：会话真正跑起来时才把窗口移走（见主循环里的状态比对）。
+                let mut parker = if wants_park && io.hwnd != 0 {
+                    let tx = tx_evt.clone();
+                    Some(bot_sys::BackgroundParker::new(
+                        Some(io.data_dir.clone()),
+                        std::sync::Arc::new(move |level: &str, text: &str| {
+                            let _ = tx.send(Msg::ev_log(level, text));
+                        }),
+                    ))
+                } else {
+                    None
+                };
+                let mut park_active = false;
+                let mut park_attempted = false;
+                // 「GDI + 停靠 = 黑帧」已经触发过，本次运行不再停靠。
+                let mut park_black_disabled = false;
+
+        // 挂模块状态机：按当前选中的模块 id 造对应的场景。
+        //
+        // 这是「引擎不认识具体场景」的落点：这里只出现 `bot_modules::create`
+        // 和适配器，具体的 MyLeague/WeeklyEvent/Ladder/Stud 全在 bot-modules 里，
+        // 引擎侧一个类型都看不到。
+        match bot_modules::create(&module_id) {
+            Some(scenario) => {
+                let brain = crate::brain_adapter::BrainAdapter::new(
+                    scenario,
+                    AppConfig::load(&data_dir_for_cleanup).0,
+                );
+                let _ = tx_evt.send(Msg::ev_log(
+                    "Debug",
+                    format!("模块状态机：{}（{}）", brain.module_id(), module_id),
+                ));
+                engine.set_brain(Box::new(brain));
+            }
+            None => {
+                let _ = tx_evt.send(Msg::ev_log(
+                    "Warn",
+                    format!("模块 {module_id} 没有状态机，退回通用决策"),
+                ));
+            }
+        }
+
+        // 接力工厂：刷完周活动要换模块继续跑，那一刻需要新建下一台状态机。
+        //
+        // 引擎自己不认识任何具体场景（`ARCH-ENGINE-KNOWLEDGE`），所以工厂只能
+        // 在这里注入。配置在这里重读一次：用户在设置页改了接力目标后直接开跑，
+        // 不该还拿着上次启动时的旧配置。
+        {
+            let factory_cfg = AppConfig::load(&data_dir_for_cleanup).0;
+            engine.set_brain_factory(Box::new(move |id: &str| {
+                bot_modules::create(id).map(|scenario| {
+                    Box::new(crate::brain_adapter::BrainAdapter::new(
+                        scenario,
+                        factory_cfg.clone(),
+                    )) as Box<dyn bot_engine::ModuleBrain>
+                })
+            }));
+        }
+
+                // 主循环
+                //
+                // `should_exit` 用于「命令通道断开」时跳出外层循环，
+                // 而不是 `return` —— 那样会跳过线程尾部的 restore_all。
+                // 主循环心跳：每轮写一次毫秒时间戳（引擎线程自己的时钟）。
+                //
+                // 2026-12-01 实机事故：引擎线程在 23:28:37 之后**完全静默**——
+                // 不写日志、不存帧、不报错，11 分钟后进程才崩。用户看到的是
+                // 「界面显示在跑，但什么都不发生」，没有任何线索。
+                // 心跳让下一个看门狗线程能在 20 秒内把「卡住」变成一条日志。
+                let heartbeat = heartbeat_for_thread.clone();
+                let hb_start = std::time::Instant::now();
+
+                let mut should_exit = false;
+                // 上一次推给 GUI 的场次（变化立刻发，没变化 5 秒补一发）。
+                let mut last_pushed_matches = u64::MAX;
+                let mut last_pushed_key = u64::MAX;
+                let mut last_pushed_maxed = u64::MAX;
+                let mut last_pushed_skipped = u64::MAX;
+                let mut last_stats_push: Option<std::time::Instant> = None;
+                let mut last_mute_sync: Option<std::time::Instant> = None;
+                let mut game_muted = false;
+                if io.mute_game {
+                    if let Ok(n) = bot_sys::audio::apply_game_mute(true) {
+                        if n > 0 {
+                            game_muted = true;
+                            let _ = tx_evt.send(Msg::ev_log("Info", "已按配置静音游戏音频会话"));
+                        }
+                    }
+                    last_mute_sync = Some(std::time::Instant::now());
+                }
+                // 上一次推给 GUI 的感知摘要（变化才发，见下面的注释）。
+                let mut last_screen_key: Option<String> = None;
+                loop {
+                    // 优先处理命令
+                    loop {
+                        match rx_cmd.try_recv() {
+                            Ok(msg) => {
+                                if !handle(
+                                    &mut engine,
+                                    &msg,
+                                    &tx_evt,
+                                    handoff_target.as_deref(),
+                                    &data_dir_for_cleanup,
+                                ) {
+                                    engine.stop().ok();
+                                }
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                engine.stop().ok();
+                                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                // **不能 return** —— 会跳过下面的 restore_all，
+                                // 导致用户的物理手柄被永久禁用（要手动去设备管理器启用）。
+                                // 跳出内层循环，让控制流走到线程尾部的清理。
+                                should_exit = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // 推进引擎
+                    match engine.step() {
+                        LoopOutcome::Completed(reason) | LoopOutcome::Failed(reason) => {
+                            let _ = tx_evt.send(Msg::ev_log("Info", reason));
+                            let _ = tx_evt.send(Msg::ev_stopped());
+                        }
+                        LoopOutcome::Continue => {}
+                    }
+
+                    // 游戏静音周期重放（音频流可能在游戏首次发声或重启后新建）
+                    if io.mute_game
+                        && last_mute_sync.map_or(true, |t| t.elapsed().as_secs() >= 5)
+                    {
+                        last_mute_sync = Some(std::time::Instant::now());
+                        if let Ok(n) = bot_sys::audio::apply_game_mute(true) {
+                            if n > 0 {
+                                game_muted = true;
+                            }
+                        }
+                    }
+
+                    // 统计上报。
+                    let stats = engine.stats();
+                    let changed = stats.matches_done != last_pushed_matches
+                        || stats.key_matches != last_pushed_key
+                        || stats.players_maxed != last_pushed_maxed
+                        || stats.skipped != last_pushed_skipped;
+                    if changed || last_stats_push.map_or(true, |t| t.elapsed().as_secs() >= 5) {
+                        last_pushed_matches = stats.matches_done;
+                        last_pushed_key = stats.key_matches;
+                        last_pushed_maxed = stats.players_maxed;
+                        last_pushed_skipped = stats.skipped;
+                        last_stats_push = Some(std::time::Instant::now());
+                        let mut msg = Msg::ev_stats(
+                            stats.matches_done as i32,
+                            stats.key_matches as i32,
+                        );
+                        msg.PlayersMaxed = Some(stats.players_maxed as i32);
+                        msg.Skipped = Some(stats.skipped as i32);
+                        msg.Perf = Some(format!("用时 {}s", stats.elapsed_seconds));
+                        let _ = tx_evt.send(msg);
+                    }
+
+                    // 感知摘要上报（对应 C# `WorkerProgram.cs:172-175`
+                    // `EvScreen(s.Screen, s.Score, ...)`）。
+                    //
+                    // 为什么需要它：`bot-ipc` 里早就定义了 `ev::SCREEN = "screen"`，
+                    // GUI 也在 `main.rs:1032` 消费 `msg.Screen` 并显示成右栏的
+                    // 「当前画面」，但 Rust 全仓**从没有任何地方发过这条事件** ——
+                    // 界面上那一行在真实挂机里永远是「—」。
+                    //
+                    // 节奏：观察结果每变一次发一条（界面切换 + OCR 词数变化），
+                    // 不变就不发 —— `OcrIntervalMs=900` 时每 0.9 秒一条会把管道刷满。
+                    if let Some(obs) = engine.last_observation() {
+                        let summary = if obs.dets > 0 {
+                            format!("OCR {} 词 / 检测 {} 框", obs.words, obs.dets)
+                        } else {
+                            format!("OCR {} 词", obs.words)
+                        };
+                        let key = format!("{summary}|{}", obs.evidence);
+                        if last_screen_key.as_deref() != Some(key.as_str()) {
+                            last_screen_key = Some(key);
+                            let _ = tx_evt.send(Msg::ev_screen(
+                                summary,
+                                obs.score.max(0.0),
+                                obs.evidence.clone(),
+                            ));
+                        }
+                    }
+
+                    // GDI 兜底 + 停靠 = 黑帧：放弃隐藏、优先保挂机。
+                    //
+                    // 正式版原文（`BotEngine.cs:487-497`）：「GDI 兜底捕获在停靠状态下
+                    // 取到黑帧（PrintWindow 取不到屏外 D3D 内容）→ 停靠看门狗与还原会
+                    // 互相打架 —— 整体停掉停靠（还原窗口 + 停看门狗），放弃隐藏，
+                    // 优先保证挂机可用。重启电脑修复显卡驱动后，WGC 捕获 + 后台停靠
+                    // 即可兼得。」
+                    //
+                    // 为什么必须在这里判：PrintWindow 抓的是窗口自己的绘制表面，
+                    // 窗口被挪到屏幕外时 D3D 交换链不再向它合成任何东西 —— 抓到的
+                    // 全是黑。WGC 走 DWM 表面所以不受影响，这也正是后台停靠
+                    // 只对 WGC/DXGI 成立的原因。
+                    if park_active
+                        && !park_black_disabled
+                        && engine.capture_backend_is_gdi()
+                        && engine.last_frame_blind()
+                    {
+                        park_black_disabled = true;
+                        park_active = false;
+                        park_attempted = true;
+                        if let Some(p) = parker.as_mut() {
+                            p.stop();
+                        }
+                        let _ = tx_evt.send(Msg::ev_log(
+                            "Warn",
+                            "GDI 兜底捕获在停靠状态下取到黑帧（PrintWindow 取不到屏外 D3D 内容）"
+                                .to_string(),
+                        ));
+                        let _ = tx_evt.send(Msg::ev_log(
+                            "Warn",
+                            "已自动还原窗口位置并停用本次运行的停靠：放弃隐藏，优先保证挂机可用。重启电脑修复显卡驱动后，WGC 捕获 + 后台停靠即可兼得"
+                                .to_string(),
+                        ));
+                    }
+
+                    // 停靠节拍：会话在跑就把窗口移出屏幕，一停/一暂停立刻还原。
+                    //
+                    // **只有 Running 算活跃**：暂停是用户要「看一眼/插一手」的信号，
+                    // 窗口还在屏幕外的话他连游戏画面都看不到，只能靠左栏的
+                    // 「窗口防卡死」把窗口拽回来 —— 而那是停靠前的旧行为里
+                    // 会被看门狗 2.5 秒后再挪走的死循环（2026-12-02 用户实机反馈）。
+                    //
+                    // 一次会话只尝试停靠一次（`start` 失败会打一条原因日志，
+                    // 每 100ms 重试只会把日志刷满）；离开 Running 就清掉尝试标记，
+                    // 恢复挂机时才有机会重新停靠。
+                    let session_live =
+                        matches!(engine.session().phase(), bot_engine::SessionPhase::Running);
+                    if let Some(p) = parker.as_mut() {
+                        if session_live {
+                            if !park_active && !park_attempted && !park_black_disabled {
+                                park_attempted = true;
+                                if p.start(io.hwnd, io.park_watchdog_ms) {
+                                    park_active = true;
+                                }
+                            }
+                        } else {
+                            if park_active {
+                                // 用户点停止 / 场次跑完 / 出错中止都会走到这里：
+                                // 把窗口放回原位，别让看门狗继续跟用户抢窗口。
+                                p.stop();
+                                park_active = false;
+                            }
+                            park_attempted = false;
+                        }
+                    }
+
+                    // 预览帧：单独走一条无锁的「最新帧」槽位，不挤事件通道。
+                    // 帧是几 MB 的像素，走 Msg（String 字段）要么 base64 膨胀 33%，
+                    // 要么每帧分配——都不合适。这里只保留最新一帧，旧的直接丢弃。
+                    if let Some((bgra, w, h)) = engine.preview_frame() {
+                        if let Ok(mut slot) = frame_slot.lock() {
+                            *slot = Some((bgra, w, h));
+                        }
+                    }
+
+                    thread::sleep(Duration::from_millis(100));
+
+                    heartbeat.store(
+                        hb_start.elapsed().as_millis() as u64,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+
+                    if should_exit {
+                        break;
+                    }
+                }
+
+                // 线程退出前必须恢复物理手柄。
+                //
+                // 这是**安全底线**：不恢复的话，用户的真实手柄会一直处于禁用状态，
+                // 得手动去设备管理器启用——那是最糟的体验。
+                // 正常停、出错停、线程收尾，都会走到这里。
+                //
+                // 为什么不走 `RealIo::release_pads`：`rio` 已被 `Engine` 持有，这里拿不到。
+                // 而 `restore_all` 是**按恢复记录文件**工作的，与具体 RealIo 实例无关——
+                // 这也正是把记录落盘而不仅存内存的原因。
+                //
+                // **`unless_other_session` 那一层不能省**：用户点了「停止」马上又点
+                // 「开始」时，正常路径是「stop 撤标记 → 新会话写标记」；但如果旧线程
+                // 收尾慢了一拍，「停止挂机」与「重新开始」在界面上只隔几百毫秒，
+                // 旧线程这一刀恢复会把**新会话刚做的接管**当场撤销 —— 新会话以为
+                // 手柄在玩家 2、游戏却读到玩家 1 的真实手柄，挂机完全无效，
+                // 而日志里两条都写着「成功」。
+                match bot_padctl::restore_all_unless_other_session(&data_dir_for_cleanup) {
+                    Some((n, msg)) => {
+                        if n > 0 {
+                            let _ = tx_evt.send(Msg::ev_log("Info", format!("退出清理：{msg}")));
+                        }
+                    }
+                    None => {
+                        let _ = tx_evt.send(Msg::ev_log(
+                            "Info",
+                            "退出清理：新挂机会话已接管手柄，跳过恢复",
+                        ));
+                    }
+                }
+
+                // 退出会话时若曾静音游戏，自动恢复游戏音频会话音量
+                if game_muted || io.mute_game {
+                    let _ = bot_sys::audio::apply_game_mute(false);
+                }
+
+                // 后台停靠的还原要放在手柄恢复之后：先把手柄还回去（安全底线），
+                // 再把窗口放回原处。`Drop` 里也会 stop，但那要等 `parker` 出作用域，
+                // 显式停一次能把「已还原（校正 N 次）」这条日志发出去。
+                if let Some(mut p) = parker.take() {
+                    p.stop();
+                }
+            });
+
+        match spawn_result {
+            Ok(_) => {
+                self.tx_cmd = Some(tx_cmd);
+                self.state = HostState::Connected;
+                self.log.push("引擎已就绪（进程内）".into());
+                let _ = self.tx_evt.send(Msg::ev_pid(std::process::id() as i32));
+
+                // 看门狗：引擎主循环 20 秒没有推进就报一条日志。
+                //
+                // 只报不杀——杀掉会丢失「卡在哪一步」的现场，而用户需要的是
+                // 知道该去关掉哪个东西。心跳值每轮都被覆盖，所以「值不再变化」
+                // 就等价于「循环不再转」。
+                let hb = heartbeat.clone();
+                let tx_hb = self.tx_evt.clone();
+                let alive_hb = self.alive.clone();
+                let mut last = (0u64, std::time::Instant::now());
+                thread::Builder::new()
+                    .name("engine-watchdog".into())
+                    .spawn(move || {
+                        use std::sync::atomic::Ordering;
+                        let mut warned = false;
+                        loop {
+                            thread::sleep(Duration::from_secs(5));
+                            if !alive_hb.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let now = hb.load(Ordering::SeqCst);
+                            if now != last.0 {
+                                last = (now, std::time::Instant::now());
+                                if warned {
+                                    let _ = tx_hb.send(Msg::ev_log("Info", "引擎主循环已恢复"));
+                                    warned = false;
+                                }
+                                continue;
+                            }
+                            // 启动瞬间心跳还是 0，给 30 秒宽限（建模 + 加载模型很慢）
+                            let idle = last.1.elapsed().as_secs();
+                            if idle >= 20 && !warned && now > 0 {
+                                warned = true;
+                                let _ = tx_hb.send(Msg::ev_log(
+                                    "Warn",
+                                    format!("引擎主循环已 {idle} 秒没有推进（可能卡在抓帧或视觉服务）"),
+                                ));
+                            }
+                        }
+                    })
+                    .ok();
+
+                true
+            }
+            Err(e) => {
+                let msg = format!("启动引擎线程失败：{e}");
+                self.state = HostState::Failed(msg.clone());
+                self.log.push(msg);
+                false
+            }
+        }
+    }
+
+    pub fn send(&self, msg: Msg) -> bool {
+        match &self.tx_cmd {
+            Some(tx) => tx.send(msg).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Option<Msg> {
+        match self.rx_evt.try_recv() {
+            Ok(msg) => {
+                if msg.is_ev(ev::STATS) {
+                    self.last_stats.matches_done = msg.Matches.unwrap_or(0).max(0) as u64;
+                    self.last_stats.key_matches = msg.KeyMatches.unwrap_or(0).max(0) as u64;
+                }
+                if msg.is_ev(ev::EXITED) {
+                    self.state = HostState::Idle;
+                }
+                Some(msg)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        // 丢 tx_cmd 会让引擎线程的 rx_cmd 断开，主循环随即收尾退出
+        self.tx_cmd = None;
+        self.state = HostState::Idle;
+    }
+
+    /// 取最新一帧预览（取走即清空，下一帧由引擎线程重新填）。
+    pub fn take_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        self.frame_slot.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl Default for LocalEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LocalEngine {
+    fn drop(&mut self) {
+        // 进程退出时线程会随进程结束；这里只把状态收干净
+        self.tx_cmd = None;
+    }
+}
+
+/// 启动选项。
+pub struct StartOptions {
+    pub real_capture: bool,
+    pub capture_backend: String,
+    pub hwnd: isize,
+    pub ocr_interval_ms: u64,
+    pub page_timeout_s: u64,
+    /// 「加载中」页的超时（秒）。国服点「下一步」后纯黑 + spinner 要等 45 秒，
+    /// 用普通页面阈值会被误杀。来自 `Timing.LoadingTimeoutS`（默认 120）。
+    pub loading_timeout_s: u64,
+    pub match_timeout_min: u64,
+    pub tap_hold_ms: u32,
+    pub stop_after_matches: u64,
+    pub stop_after_key_matches: u64,
+    pub timing: bot_core::config::TimingConfig,
+    /// 是否挂真实 OCR（需要 vision-svc + 模型目录）。
+    pub attach_vision: bool,
+    /// 模型目录（`v5/` 的父目录）。
+    pub models_dir: Option<std::path::PathBuf>,
+    /// OCR 检测阶段长边上限（0 = sidecar 默认 960）。
+    pub det_limit: i32,
+    /// OCR 模型档位（`"tiny"` / `"small"`）。
+    pub tier: String,
+    /// 是否挂真实手柄（ViGEm 或进程内代理）。
+    pub attach_pad: bool,
+    /// 挂哪种真实手柄。`attach_pad == false` 时忽略。
+    pub pad_kind: bot_core::config::PadBackendKind,
+    /// 挂机期间是否静音游戏音频会话（`Audio.MuteGame`）。
+    pub mute_game: bool,
+    /// 进程内代理的目标掩码（`PAD_TARGET_GLOBAL` / `PAD_TARGET_CN`）。
+    ///
+    /// 代理侧 ini 已经按 `TargetProcess` 过滤过一次，这里再对一次是为了
+    /// 「同时开着两个服」时不会把按键灌进另一个服的进程。
+    pub pad_target_mask: u32,
+    /// 数据目录（手柄恢复记录写在这里）。
+    pub data_dir: std::path::PathBuf,
+    /// 训练数据采集间隔（毫秒，0 = 关）。来自 `FrameDumpConfig.IntervalMs`。
+    pub frame_dump_interval_ms: i32,
+    /// 可疑帧收集的同类节流（秒，0 = 关）。来自 `LearningConfig.ThrottleSeconds`。
+    pub suspicious_throttle_s: i32,
+    /// 当前选中的模块 id（决定挂哪个状态机）。
+    pub module_id: String,
+    /// 是否开启「后台停靠」（挂机时把游戏窗口移出屏幕）。
+    pub park: bool,
+    /// 停靠看门狗巡检间隔（毫秒）。
+    pub park_watchdog_ms: u64,
+    /// 比赛内挂机节奏的下限（毫秒）。来自 `Timing.IdleTapMinMs`（默认 1000）。
+    pub idle_tap_min_ms: u64,
+    /// 比赛内挂机节奏的上限（毫秒）。来自 `Timing.IdleTapMaxMs`（默认 4000）。
+    pub idle_tap_max_ms: u64,
+    /// 比赛内挂机点 RT 而不是 A。国服必须为真（见 `EngineConfig::idle_use_trigger`）。
+    pub idle_use_trigger: bool,
+    /// 结算页连按 A 的目标次数。来自 `Timing.ResultAKeyCount`（默认 24）。
+    pub result_a_key_count: u32,
+    /// 「全部完成后接力」的国际服目标（`Weekly.AfterCompleteModule`）。
+    pub after_complete_intl: String,
+    /// 「全部完成后接力」的国服目标（`CnWeekly.AfterCompleteModule`）。
+    pub after_complete_cn: String,
+    /// 本次要传给引擎的接力目标 —— 由 `with_module` 按模块挑。
+    ///
+    /// 为什么不在 `from_config` 里直接定：接力是「当前模块刷完之后交给谁」，
+    /// 只有知道跑哪个模块才有意义。`from_config` 那一刻还不知道用户点了哪个页签。
+    pub handoff_target: Option<String>,
+}
+
+impl StartOptions {
+    pub fn from_config(cfg: &AppConfig, real_capture: bool, hwnd: isize) -> Self {
+        Self {
+            real_capture,
+            capture_backend: "wgc".into(),
+            hwnd,
+            ocr_interval_ms: cfg.Timing.OcrIntervalMs.max(0) as u64,
+            page_timeout_s: cfg.Timing.PageTimeoutS.max(0) as u64,
+            loading_timeout_s: cfg.Timing.LoadingTimeoutS.max(0) as u64,
+            match_timeout_min: cfg.Timing.MatchTimeoutMin.max(0) as u64,
+            tap_hold_ms: cfg.Timing.TapHoldMs.max(0) as u32,
+            stop_after_matches: cfg.MyLeague.StopAfterMatches.max(0) as u64,
+            stop_after_key_matches: cfg.MyLeague.StopAfterKeyMatches.max(0) as u64,
+            timing: cfg.Timing.clone(),
+            // 真实抓帧时挂 OCR；影子模式（`cfg.DryRun`）照常抓帧+识别，但拦截真实手柄输出。
+            attach_vision: real_capture,
+            models_dir: crate::vision_client::find_models_dir(),
+            det_limit: if cfg.VisionSidecar.DetLimit > 0 {
+                cfg.VisionSidecar.DetLimit
+            } else {
+                0
+            },
+            tier: if cfg.VisionSidecar.Tier.trim().is_empty() {
+                "tiny".into()
+            } else {
+                cfg.VisionSidecar.Tier.clone()
+            },
+            attach_pad: real_capture && !cfg.DryRun,
+            pad_kind: cfg.Pad.Backend,
+            mute_game: cfg.Audio.MuteGame,
+            // 默认两服都认：ini 的 `TargetProcess` 已经按 exe 名过滤过一次，
+            // 这里不按当前页签再收窄，免得用户切了服却没重启导致发不出键。
+            pad_target_mask: bot_input::proxy::TARGET_GLOBAL | bot_input::proxy::TARGET_CN,
+            data_dir: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| std::path::PathBuf::from(".")),
+            // 采集开关关掉时传 0，`RealIo::set_telemetry` 会把它当「不启用」。
+            frame_dump_interval_ms: if cfg.FrameDump.Enabled {
+                cfg.FrameDump.IntervalMs.max(2000)
+            } else {
+                0
+            },
+            suspicious_throttle_s: if cfg.Learning.CollectSuspicious {
+                cfg.Learning.ThrottleSeconds.max(1)
+            } else {
+                0
+            },
+            module_id: bot_core::catalog::ids::INTL_LEAGUE.to_string(),
+            // 停靠要游戏窗口真的存在（hwnd=0 时移无可移），并且只在真实抓帧时才有意义。
+            park: real_capture && hwnd != 0 && cfg.BackgroundParking.Enabled,
+            park_watchdog_ms: if cfg.BackgroundParking.WatchdogIntervalMs > 0 {
+                cfg.BackgroundParking.WatchdogIntervalMs as u64
+            } else {
+                2500
+            },
+            // 国服必须按 RT：A 在国服客户端里不推进任何东西（用户 2026-11-25 明确
+            // 要求国服不用 A）。国际服保持 A —— RT 是冲刺键，按住会乱跑。
+            // 具体取值在 `with_module` 里按模块所属服务器定（`from_config` 此刻
+            // 还不知道要跑哪个模块）。
+            idle_tap_min_ms: cfg.Timing.IdleTapMinMs.max(0) as u64,
+            idle_tap_max_ms: cfg.Timing.IdleTapMaxMs.max(0) as u64,
+            idle_use_trigger: false,
+            result_a_key_count: cfg.Timing.ResultAKeyCount.max(0) as u32,
+            after_complete_intl: cfg.Weekly.AfterCompleteModule.clone(),
+            after_complete_cn: cfg.CnWeekly.AfterCompleteModule.clone(),
+            handoff_target: None,
+        }
+    }
+
+    /// 指定要跑的模块（决定挂哪个状态机、比赛内按键与对应的完成场次上限）。
+    pub fn with_module_cfg(mut self, module_id: impl Into<String>, cfg: &AppConfig) -> Self {
+        use bot_core::catalog::ids;
+        self.module_id = module_id.into();
+        let (matches_cap, key_cap) = match self.module_id.as_str() {
+            ids::INTL_LEAGUE => (cfg.MyLeague.StopAfterMatches, cfg.MyLeague.StopAfterKeyMatches),
+            ids::INTL_WEEKLY => (cfg.Weekly.StopAfterMatches, 0),
+            ids::INTL_LADDER => (cfg.AiLadder.StopAfterMatches, 0),
+            ids::CN_WEEKLY => (cfg.CnWeekly.StopAfterMatches, 0),
+            ids::CN_MY_LEAGUE => (cfg.CnMyLeague.StopAfterMatches, 0),
+            _ => (0, 0),
+        };
+        self.stop_after_matches = matches_cap.max(0) as u64;
+        self.stop_after_key_matches = key_cap.max(0) as u64;
+        // 比赛中统一按 A（国际服与国服一致；国服赛中 RT 为误判项）。
+        self.idle_use_trigger = false;
+        self.handoff_target = self.handoff_target_for(&self.module_id.clone());
+        self
+    }
+
+    pub fn with_module(mut self, module_id: impl Into<String>) -> Self {
+        self.module_id = module_id.into();
+        // 比赛中统一按 A（国际服与国服一致；国服赛中 RT 为误判项）。
+        self.idle_use_trigger = false;
+        self.handoff_target = self.handoff_target_for(&self.module_id.clone());
+        self
+    }
+
+    /// 按模块挑接力目标（只对周活动有意义，其它模块返回 `None`）。
+    ///
+    /// 正式版的「完成后接力」只配在周活动里（`Weekly.AfterCompleteModule` /
+    /// `CnWeekly.AfterCompleteModule`）—— 活动刷完接着挂联赛是用户的固定用法。
+    /// 目标必须通过 `catalog::handoff_candidates` 校验（同服 + 可接力 + 非自身），
+    /// 配了跨服或错 id 时**不要**带着它启动：`Session::start` 会直接报错，
+    /// 用户看到的是「启动失败」，而真正的原因只是设置页里填错了。
+    fn handoff_target_for(&self, module_id: &str) -> Option<String> {
+        use bot_core::catalog::ids;
+        let raw = match module_id {
+            ids::INTL_WEEKLY => self.after_complete_intl.trim(),
+            ids::CN_WEEKLY => self.after_complete_cn.trim(),
+            _ => "",
+        };
+        if raw.is_empty() {
+            return None;
+        }
+        let ok = bot_core::catalog::handoff_candidates(module_id)
+            .iter()
+            .any(|m| m.id == raw);
+        if ok {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+/// 命令分发。返回 false 表示要停会话。
+fn handle(
+    engine: &mut Engine<Box<dyn EngineIo>>,
+    msg: &Msg,
+    tx: &Sender<Msg>,
+    handoff_target: Option<&str>,
+    data_dir: &std::path::Path,
+) -> bool {
+    let Some(cmd) = msg.Cmd.as_deref() else {
+        return true;
+    };
+    match cmd {
+        "ping" => {
+            let _ = tx.send(Msg::ev_pong());
+        }
+        "start" => {
+            let mode = msg.Mode.clone().unwrap_or_else(|| "intl".into());
+            match engine.start(&mode, handoff_target) {
+                Ok(()) => {
+                    // 会话标记：告诉「退出兜底的恢复手柄」这里已经有会话在跑。
+                    //
+                    // 正式版是 `PhysicalPadControl.WriteSessionMarker()`（写 Worker PID），
+                    // sync 任务凭它跳过 pad-restore。Rust 版没有独立 sync 进程，
+                    // 但**新实例 B 启动、旧实例 A 还在收尾**这条时序是一样的：
+                    // A 的退出兜底看到标记里是 B 的 pid，就不该把 B 刚禁用的手柄恢复回来。
+                    bot_padctl::write_session_marker(data_dir);
+                    // 不再重复打「会话启动：{mode}」：引擎 `start` 里那条
+                    // （`会话启动：{模块} · {抓帧} · {手柄}`）信息更全，两条挨着
+                    // 输出只会让右栏一行变两行、一行塞不下被截断。
+                    if let Some(target) = handoff_target {
+                        let name = bot_core::catalog::find(target)
+                            .map(|m| m.name)
+                            .unwrap_or(target);
+                        let _ = tx.send(Msg::ev_log(
+                            "Info",
+                            format!("本次会话已配置接力：本模块刷完后交给「{name}」继续挂机"),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // 启动失败：把刚写的标记撤掉，否则这一进程退出时
+                    // `restore_all_unless_other_session` 会看到自己的标记、
+                    // 判成「有会话在跑」而不敢恢复。
+                    bot_padctl::remove_session_marker(data_dir);
+                    let _ = tx.send(Msg::ev_log("Error", format!("启动失败：{e}")));
+                    let _ = tx.send(Msg::ev_stopped());
+                }
+            }
+        }
+        "stop" => {
+            engine.stop().ok();
+            let _ = tx.send(Msg::ev_stopped());
+            // 停止后立刻撤标记：用户点了停止就说明这个会话结束了，
+            // 不该再让任何后续的恢复动作以为「还有会话在跑」。
+            bot_padctl::remove_session_marker(data_dir);
+        }
+        "pause" => {
+            engine.pause().ok();
+            let _ = tx.send(Msg::ev_log("Info", "已暂停"));
+        }
+        "resume" => {
+            engine.resume().ok();
+            let _ = tx.send(Msg::ev_log("Info", "已继续"));
+        }
+        "step" => {
+            // 单步：暂停态强行走一拍（观察 + 决策），随后继续暂停。
+            // 用 step_once 而不是 step —— 后者在暂停态直接早退，等于什么都没做。
+            match engine.step_once() {
+                bot_engine::LoopOutcome::Continue => {
+                    let _ = tx.send(Msg::ev_log("Info", "单步：已执行一拍"));
+                }
+                other => {
+                    let _ = tx.send(Msg::ev_log("Info", format!("单步：{other:?}")));
+                }
+            }
+        }
+        _ => {
+            let _ = tx.send(Msg::ev_log("Warn", format!("未知命令：{cmd}")));
+        }
+    }
+    true
+}
+
+/// 让 UI 能拿到最近统计。
+impl LocalEngine {
+    pub fn last_stats(&self) -> &EngineStats {
+        &self.last_stats
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: Instant) {}

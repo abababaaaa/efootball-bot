@@ -1,0 +1,6420 @@
+// 必须以 Windows GUI 子系统链接：默认 console 子系统的 exe 双击会先弹一个 CMD 黑框，
+// 再出现界面窗口。这一行让 PE 头写成 Subsystem=2（GUI），彻底不长控制台。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+// 二进制 crate：工具子命令（--live / --padtest / --smoke / --replay …）与备用组件
+// 不都在主路径上被调用，dead_code 提示对可执行程序没有意义，这里统一放行。
+#![allow(dead_code)]
+
+mod right_panel;
+mod preview;
+mod dwm_preview;
+mod vision_client;
+mod brain_adapter;
+mod selftest;
+mod replay;
+mod sparkline;
+mod nav;
+mod embedded;
+mod live;
+mod padtest;
+mod smoke;
+mod settings;
+mod dry_run_io;
+mod engine_host;
+mod real_io;
+mod ui;
+mod moments;
+mod perf;
+mod shell;
+mod pages;
+mod text_fields;
+mod logview;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use bot_core::catalog::{self, ids};
+use bot_core::config::AppConfig;
+use bot_core::{RunState, RuntimeController, ServerRegion};
+use bot_ipc::{ev, Msg};
+use settings::SettingsPage;
+use engine_host::{LocalEngine, StartOptions};
+use gpui_ce_kit as gpui;
+use gpui::component::{Theme, ThemeMode};
+use gpui::component::TitleBar;
+use gpui::component::scroll::ScrollableElement as _;
+use gpui::base::{h_flex, v_flex};
+use gpui::InteractiveElement as _;
+use gpui::StatefulInteractiveElement as _;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+};
+
+use crate::nav::{NavMode, RailTarget, TopSection};
+
+gpui::actions!(bot_console, [Quit]);
+
+const APP_TITLE: &str = "Ebot-r";
+const APP_SUBTITLE: &str = "自动化控制台";
+const APP_VERSION: &str = "v8.0";
+
+// ── 下拉候选 ────────────────────────────────────────────────────────────────
+//
+// 这些是「跟配置字段一一对应」的候选值，所以值数组与标签数组必须等长，
+// 下标就是回写时用的键。写成 const 而不是运行时现拼，是为了让
+// `ui::select` 能拿到 `&'static [&'static str]`（它要把标签直接塞进浮层）。
+
+/// 完成场次停止：0 表示无限。
+pub(crate) const STOP_MATCH_LABELS: &[&str] = &["0（无限）", "50 场", "100 场", "150 场", "300 场", "500 场"];
+const STOP_MATCH_VALUES: [i32; 6] = [0, 50, 100, 150, 300, 500];
+
+/// 关键比赛停止：同上。
+const STOP_KEY_LABELS: &[&str] = &["0（无限）", "5 场", "10 场", "20 场", "30 场"];
+const STOP_KEY_VALUES: [i32; 5] = [0, 5, 10, 20, 30];
+
+/// AI 天梯「达到组别停止」：0 表示不停止。
+const DIVISION_LABELS: &[&str] = &["不停止", "组别 1", "组别 2", "组别 3", "组别 4", "组别 5", "组别 6", "组别 7", "组别 8"];
+const DIVISION_VALUES: [i32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// 种马购买数量。
+const STUD_LABELS: &[&str] = &["0 名", "1 名", "2 名", "3 名", "5 名"];
+const STUD_VALUES: [i32; 5] = [0, 1, 2, 3, 5];
+
+/// 技能卡数量（最后一项是「全部用掉」）。
+const SKILL_LABELS: &[&str] = &["0 张", "1 张", "2 张", "3 张", "全部用掉"];
+const SKILL_VALUES: [i32; 5] = [0, 1, 2, 3, 0];
+
+/// 手柄后端（`PadBackendKind::ALL` 的标签，顺序一致）。
+pub(crate) const PAD_LABELS: &[&str] = &["进程内代理", "ViGEmBus 接管"];
+
+/// 「满级换人」每 N 场换一次。
+pub(crate) const SWAP_EVERY_LABELS: &[&str] = &["每 1 场", "每 2 场", "每 3 场", "每 5 场", "每 10 场"];
+pub(crate) const SWAP_EVERY_VALUES: [i32; 5] = [1, 2, 3, 5, 10];
+
+/// 把值映射回候选下标（找不到就给 0，即「无限 / 不停止」那一项）。
+fn ix_of<V: PartialEq + Copy>(values: &[V], v: V) -> usize {
+    values.iter().position(|x| *x == v).unwrap_or(0)
+}
+
+/// 左栏环境检测的四个状态。
+///
+/// 为什么不每帧现算：`enumerate_hid_nodes` 走 SetupAPI，单次几毫秒，
+/// 每帧跑会白白吃掉 UI 线程预算。改成启动算一次 + 点「重新检测」重算。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvStatus {
+    pub pad_ready: bool,
+    pub pad_note: Option<&'static str>,
+    pub ocr_ready: bool,
+    pub game_found: bool,
+}
+
+impl Default for EnvStatus {
+    fn default() -> Self {
+        Self {
+            pad_ready: false,
+            pad_note: None,
+            ocr_ready: false,
+            game_found: false,
+        }
+    }
+}
+
+/// 诊断包生成进度：后台线程回主线程的两类消息。
+enum DiagMsg {
+    Progress(String),
+    Done(Result<bot_sys::diag::Report, String>),
+}
+
+/// 多行输出的最后一条非空行（子进程结论用来放进输入页那一行提示里）。
+fn last_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .next_back()
+        .unwrap_or("（无输出）")
+        .to_string()
+}
+
+struct ConsoleApp {
+    /// 当前页面（正式版的 NavMode，10 个值）。
+    mode: NavMode,
+    /// 每个页面各自的三级页签索引，下标 = `NavMode::index()`。
+    sub_tabs: [usize; 10],
+    /// 各开关的运行时覆盖值（配置键 → 当前值）。
+    ///
+    /// 为什么不直接改 AppConfig：这些开关里有一半（虚拟显示器、作息调度、
+    /// 通知推送、局域网监控）在 Rust 配置里还没有字段，是纯前端状态；
+    /// 有字段的那一半会同时写回配置，所以覆盖表只负责「当前显示值」。
+    toggles: Vec<(&'static str, bool)>,
+    region: ServerRegion,
+    selected_module: SharedString,
+    runtime: RuntimeController,
+    /// 右栏「运行日志」的行（带级别，见 [`logview`]）。
+    ///
+    /// 改之前这里是 `Vec<SharedString>`，级别只能手写进正文，于是
+    /// ① 落盘一律 `level: "INFO"`（文件里一条 WARN 都 grep 不到）；
+    /// ② 右栏靠 `contains("[Warn]")` 猜颜色；
+    /// ③ Debug 流水把 200 行缓冲挤满。现在是 `(时间, 级别, 正文)`。
+    logs: Vec<logview::Line>,
+    /// 右栏日志列表的滚动位置（`uniform_list` 只渲染可见行，滚动是自己做的）。
+    ///
+    /// 放在 view 上而不是每次 render 新建：新 handle 每帧归零，
+    /// 表现为「一滚就弹回顶部」。
+    log_scroll: gpui::UniformListScrollHandle,
+    exe_dir: PathBuf,
+    settings: Entity<SettingsPage>,
+    engine: LocalEngine,
+    /// 右栏实时画面（引擎每帧更新）。
+    preview: Option<right_panel::PreviewFrame>,
+    /// `preview` 已转换好的可渲染图。
+    ///
+    /// **必须缓存**：`RenderImage::new` 每次都给新 `ImageId`，GPUI 的 sprite atlas
+    /// 按 ID 存纹理、只在显式 `Window::drop_image` 时释放。在 `render()` 里现转
+    /// 一帧 = 每次重绘多一份整帧纹理且永不回收 —— 这是长跑变卡的根因。
+    ///
+    /// 新帧到达时才重建；换掉旧图时**必须有 `&mut Window` 才能 `drop_image`**
+    /// （见 `set_preview_image`），否则旧纹理仍留在 atlas 里。
+    preview_image: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// 还没能从 atlas 里摘掉的旧预览图（`set_preview_image` 拿不到 `Window` 时
+    /// 先记在这儿，下一次 `render` 里补摘）。不补摘就是显存泄漏。
+    preview_image_stale: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// 上一次换预览图的时刻（`self_hwnd_ms` 的单调毫秒）。
+    ///
+    /// 帧流预览要按 `PreviewIntervalMs` 节流：ticker 是 250ms，配置默认 300ms，
+    /// 不自己计时就会错相成「每拍都换」，白白多一轮整帧转换 + 一次纹理上传。
+    preview_last_ms: u64,
+    /// 本次「DWM 预览不可用」是否已经打过日志。
+    ///
+    /// 打日志这件事必须去重：`Lost` 是**每拍都会重新判一次**的状态，
+    /// 3 秒退避到期后重试失败又是同一条 `Lost`。不去重就是「卡住不动，
+    /// 日志一秒四条」，用户关掉游戏后尤其明显（源句柄失效，永远 Lost）。
+    /// 一旦回到 `Ok`（画面真的出来了）就复位，下次真坏了才再报。
+    dwm_lost_logged: bool,
+    /// 最近一次 `tick_dwm_preview` 探到的游戏窗口句柄（0 = 没找到）。
+    ///
+    /// 帧流预览要靠它判活：没游戏窗口的时候不能起抓帧线程，否则线程建不起来
+    /// 又每拍重建，`[Warn] 未找到游戏窗口` 会照样刷屏。
+    game_hwnd: isize,
+    /// 帧流抓帧线程「起不来」这件事是否已经报过。
+    ///
+    /// 和 `dwm_lost_logged` 分开记：DWM 那条路只要 `place()` 回 `Ok` 就会把
+    /// `dwm_lost_logged` 清掉，而这个失败是独立原因（句柄无效 / WGC 建不起来），
+    /// 共用标记会变成「DWM 好了 → 标记清零 → 抓帧失败又刷屏」。
+    preview_err_logged: bool,
+    /// 场次曲线（Argus 风格的迷你折线图）。
+    spark_matches: sparkline::Sparkline,
+    /// 用时曲线。
+    spark_elapsed: sparkline::Sparkline,
+    /// 引擎侧上报的统计（真值来源，不是 UI 自己数的）。
+    engine_matches: u64,
+    engine_key_matches: u64,
+    engine_elapsed: u64,
+    /// 环境检测结果（启动算一次，点「重新检测」重算）。
+    env: EnvStatus,
+    /// 引擎最近上报的界面名（右栏「当前画面」）。
+    last_screen: Option<String>,
+    /// 深色主题（`--light` 关掉）。
+    dark: bool,
+    /// 右栏是否展开（挂机页「>` 折叠按钮）。
+    right_open: bool,
+    /// 设置类页面的右侧栏是否展开（官方默认折叠成窄条，但必须能点开）。
+    side_open: bool,
+    /// 是否抓取实时预览画面（右栏「开启预览」）。
+    preview_on: bool,
+    /// 预览专用抓帧线程（引擎没跑时也能看画面）。
+    preview_cap: Option<preview::PreviewCapture>,
+    /// DWM 缩略图预览（Windows 原生零拷贝）。
+    ///
+    /// 正式版 `MainWindow.Preview.cs` 先试这条、失败才回退帧流；本版同样。
+    /// 与帧流的取舍见 `dwm_preview` 模块文档（尤其第 5 条限制：停靠到屏外时
+    /// DWM 不维持合成表面，必须回退）。
+    dwm: dwm_preview::PreviewHost,
+    /// DWM 是否**此刻真的在接管**这块画面（决定要不要贴帧流图、要不要抓帧）。
+    ///
+    /// 与 `dwm.is_attached()` 不是一回事：注册成功后源表面仍可能查不到尺寸
+    /// （典型：游戏窗口被停靠到屏外），那时 `Placement::Lost` 就要把控制权
+    /// 交回帧流，否则画面永远是空白。
+    dwm_active: bool,
+    /// 本次预览会话里 DWM 是否已经失败过（失败后不每拍重试，避免日志刷屏）。
+    dwm_failed: bool,
+    /// 上一次尝试重连 DWM 的时刻（`Lost` 之后按秒级重试，不每拍打日志）。
+    dwm_retry_ms: u64,
+    /// 画面框在客户区里的物理像素矩形（`right_panel` 的 canvas 每帧回填）。
+    dwm_rect: std::rc::Rc<std::cell::Cell<Option<dwm_preview::Rect>>>,
+    /// 本程序主窗口 HWND（同一个 canvas 回填，用来注册缩略图）。
+    self_hwnd: std::rc::Rc<std::cell::Cell<isize>>,
+    /// 当前展开着的下拉选择器（`ui::select` 的 key）。同一时刻只允许一个。
+    ///
+    /// `Popover` 的 open 存在 element state 里，菜单项点击那条路径只有 `&mut App`，
+    /// 拿不到 `Entity<PopoverState>`；所以「哪个下拉开着」提升成应用级状态，
+    /// 选中项或点外面都写回这里，下一帧 `Popover::open(...)` 自动同步。
+    select_open: Option<SharedString>,
+
+    /// 可编辑输入框的句柄（`InputState` 需要 window，只能在 `new` 里造）。
+    texts: text_fields::TextFields,
+
+    /// 纯 UI 文本（网络页筛选之类，没有配置字段）。
+    ui_text: Vec<(&'static str, String)>,
+
+    /// 只影响界面、没有对应配置字段的下拉（OCR 性能档 / 日志过滤 / 镜像选择 …）。
+    ///
+    /// 这些项在正式版里也是纯前端状态，所以不写进 `AppConfig`；但仍然要能选中、
+    /// 要能记住 —— 一个点了没反应的下拉比不存在的下拉更糟。
+    picks: Vec<(&'static str, usize)>,
+
+    /// 后台任务（推送 / 更新检查 / 测速）回主线程的日志通道。
+    ///
+    /// 为什么要有：这些动作都是网络 IO，最长 8 秒（`http::TIMEOUT_MS`）。
+    /// 直接在按钮回调里同步发，整个窗口会卡住——用户以为程序死了。
+    /// 现在按钮只负责把活丢进线程，结果从这条通道回到 `pump_events`，
+    /// 由 ticker 每帧取一次，界面永远不阻塞。
+    bg_tx: std::sync::mpsc::Sender<String>,
+    bg_rx: std::sync::mpsc::Receiver<String>,
+
+    /// 事件推送状态机（完赛 / 满级 / 警告 / 摘要 → 合并节流 + 每日配额）。
+    ///
+    /// 它只产出「该发什么」，真发送由 `pump_notify` 丢到后台线程。
+    /// 这样免费渠道（Server酱一天 5 条）不会被打爆，也不会给每条事件都
+    /// 分配一个线程。
+    feed: bot_sys::notify_feed::Feed,
+    /// 上次给 `feed` 的 `flush_due` 心跳（毫秒，进程启动起算）。
+    feed_tick_ms: u64,
+    /// 会话开始时刻，用来算 `feed` 的单调毫秒。`None` = 还没开始过会话。
+    feed_start: Option<std::time::Instant>,
+    /// 上次已经推过「完赛」的场次数。用差值判断新增了几场——
+    /// `stats` 事件是周期上报的，同一场会被多次看到，直接用场次数会重复推。
+    feed_last_matches: u64,
+
+    /// 网络页实测延迟：下标对应 `pages::NET_ROWS`，`None` = 无响应。
+    ///
+    /// 放应用状态而不是页面局部变量：测量是异步的，结果回来时页面函数
+    /// 早就返回了，只有存在 `ConsoleApp` 上下一帧才能画出来。
+    net_latency: Vec<Option<u32>>,
+    /// 这一轮测量是否还在跑（用来禁用按钮 + 显示进度）。
+    net_measuring: bool,
+    /// 是否已经完整测过至少一轮。
+    ///
+    /// 与 `net_measuring` 分开：`net_latency` 里 `None` 既可能是「没测过」也可能是
+    /// 「测了但无响应」，光看表分不出来，所以单独记一个轮次标记。
+    net_done: bool,
+    /// 网络测量专用通道：测完一轮把整份延迟表发回来。
+    ///
+    /// 不复用 `bg_tx`（那是纯文本日志）：延迟表是结构化数据，混进字符串
+    /// 再解析回来纯属自找麻烦。分离后两边都简单。
+    net_tx: std::sync::mpsc::Sender<Vec<Option<u32>>>,
+    net_rx: std::sync::mpsc::Receiver<Vec<Option<u32>>>,
+    /// 用户手动添加的监测目标（名称 / 主机 / 是否游戏服）。
+    /// 追加在内置清单后面，两者共用同一份延迟表。
+    net_extra: Vec<(String, String, bool)>,
+    /// 表格里被点中的行（内置 + 自定义统一索引）。
+    net_selected: Option<usize>,
+    /// 服务器测速表排序列（0=名称 1=IP 2=类型 3=延迟）与方向。
+    net_sort_col: usize,
+    net_sort_asc: bool,
+    /// 可折叠卡片的展开状态表（key → 是否展开；用于单屏紧凑显示）。
+    expanded_sections: std::collections::BTreeMap<String, bool>,
+    /// 游戏内连接监控（优先 Npcap 抓包 + STUN RTT，未装自动回落系统连接表）。
+    ingame_running: bool,
+    ingame_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ingame_snap: bot_sys::npcap::RichInGameUpdate,
+    ingame_recent: Vec<bot_sys::npcap::MatchSummary>,
+    ingame_tx: std::sync::mpsc::Sender<bot_sys::npcap::RichInGameUpdate>,
+    ingame_rx: std::sync::mpsc::Receiver<bot_sys::npcap::RichInGameUpdate>,
+    /// 透明置顶悬浮窗（Pitch Tactical HUD）。
+    hud_overlay: bot_sys::overlay::OverlayHost,
+    /// 超宽屏与 MPO 优化状态。
+    mpo_disabled: bool,
+    ultrawide_status: String,
+    /// 对战线路（强制 P2P + 更新服 hosts 优选）。
+    route_block_tcp: bool,
+    route_p2p: bot_sys::netroute::P2pStatus,
+    route_hosts: bot_sys::netroute::UpdateHostsStatus,
+    route_status: String,
+    route_status_bad: bool,
+    route_busy: bool,
+    route_tx: std::sync::mpsc::Sender<(
+        bool,
+        String,
+        bot_sys::netroute::P2pStatus,
+        bot_sys::netroute::UpdateHostsStatus,
+    )>,
+    route_rx: std::sync::mpsc::Receiver<(
+        bool,
+        String,
+        bot_sys::netroute::P2pStatus,
+        bot_sys::netroute::UpdateHostsStatus,
+    )>,
+
+    /// 文件夹选择对话框的结果通道。
+    ///
+    /// `SHBrowseForFolderW` 是**模态对话框**，它内部同样泵 Windows 消息 ——
+    /// 在 UI 线程里直接调会重入 gpui 的事件分发（与「快速打开游戏」闪退同一个根因，
+    /// 见 `shell_bg` 的注释）。所以放到后台线程弹，结果从这里回主线程。
+    /// 只有 `Option<PathBuf>` 一种载荷，用户取消就是 `None`。
+    pick_tx: std::sync::mpsc::Sender<Option<std::path::PathBuf>>,
+    pick_rx: std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    /// 是否已经有一个选择对话框开着（`SHBrowseForFolderW` 是模态的，连点会叠出好几个）。
+    pick_pending: bool,
+
+    /// 输入页「投放 / 撤回 / 重新检测」最近一次的结论文案。
+    ///
+    /// 为什么必须单独存一份：这四个按钮的结论以前**只进 200 行滚动日志**，用户点了按钮
+    /// 在输入页上什么也看不到（实机反馈：「只能去日志才知道发生什么」）。现在结论同时
+    /// 落到这里，由输入页按钮下方那一行原样显示。
+    pad_status: String,
+    /// 上面那条结论是不是「失败」（决定显示成黄色警示还是绿色成功）。
+    pad_status_bad: bool,
+    /// 代理操作的后台结果通道（自举副本 / 提权复制都在后台线程跑，结果从这里回主线程）。
+    pad_tx: std::sync::mpsc::Sender<(bool, String)>,
+    pad_rx: std::sync::mpsc::Receiver<(bool, String)>,
+
+    /// 上一次「检查更新」拿到的结果，供「立即更新」直接开工。
+    ///
+    /// 用 `Arc<Mutex<..>>` 而不是普通字段：检查跑在后台线程里，写完要能被主线程读到；
+    /// 反过来主线程点了「立即更新」也要能取走，取走即清空（一次检查只允许应用一次，
+    /// 防止用户连点导致同一版本下载两遍）。
+    pending_update: std::sync::Arc<std::sync::Mutex<Option<bot_sys::update::UpdateInfo>>>,
+    /// 更新下载/应用是否进行中（守卫连点）。
+    update_busy: bool,
+    /// 更新进度文案（显示在按钮下方）。
+    update_status: String,
+    /// 更新任务回主线程的通道（进度百分比 + 最终结论文案）。
+    update_tx: std::sync::mpsc::Sender<(u8, String)>,
+    update_rx: std::sync::mpsc::Receiver<(u8, String)>,
+
+    /// FastGithub 内核下载是否进行中（守卫连点）。
+    kernel_busy: bool,
+    /// 内核下载的进度/结论文案。
+    kernel_status: String,
+    /// 内核下载任务回主线程的通道（只走文本，没有百分比进度条）。
+    kernel_tx: std::sync::mpsc::Sender<String>,
+    kernel_rx: std::sync::mpsc::Receiver<String>,
+
+    /// 运行日志写盘器（`logs\bot-YYYYMMDD-HHmmss-PID.yml`，格式与正式版逐字一致）。
+    ///
+    /// 为什么要有：界面那 200 行滚动日志一关程序就没了。用户报「跑了一夜出问题」
+    /// 时只有磁盘上的文件能查。`None` = 配置里关了文件日志，或建文件失败（不致命）。
+    filelog: Option<bot_sys::FileLogger>,
+
+    /// 日志历史页看到的文件列表（缓存，点「刷新」或启动时重算）。
+    log_files: Vec<bot_sys::filelog::LogFileInfo>,
+    /// 当前选中的日志文件下标。
+    log_sel: usize,
+    /// 当前加载的日志尾部（已解析成 time / level / msg 三段）。
+    log_lines: Vec<(String, String, String)>,
+    /// 日志历史页列表的滚动位置（跨帧保持，否则一滚就弹回顶部）。
+    pub(crate) log_page_scroll: gpui::UniformListScrollHandle,
+    /// 文件总行数（超过加载上限时界面要说明「只载入末尾 N 行」）。
+    log_total: u64,
+    /// 日志页底部状态行文案。
+    log_status: String,
+    /// 诊断包：是否正在生成 / 状态行文案 / 后台回传通道
+    diag_busy: bool,
+    diag_status: String,
+    diag_tx: std::sync::mpsc::Sender<DiagMsg>,
+    diag_rx: std::sync::mpsc::Receiver<DiagMsg>,
+    /// 是否已经做过首次扫描（启动后第一帧补一次，之后只在点「刷新」时重算）。
+    log_loaded: bool,
+
+    /// 全局热键（`WH_KEYBOARD_LL` + `WH_MOUSE_LL` 低级钩子）。
+    ///
+    /// 放应用状态而不是页面局部：钩子要在整个进程生命周期里活着，页面函数
+    /// 每帧都在重建，挂在页面上等于每帧重装一次钩子。
+    hotkey: Option<bot_sys::hotkey::HotkeyListener>,
+    /// 正在录制哪个热键：`None` = 没在录，`Some(false)` = 主热键，`Some(true)` = 恢复热键。
+    hotkey_capture: Option<bool>,
+
+    _quit_sub: Subscription,
+}
+
+impl ConsoleApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (cfg, warning) = AppConfig::load(&exe_dir);
+        // 建日志文件之前攒的这些行先按纯文本收着（`boot`），等 `FileLogger`
+        // 起来之后一次性补写进文件、再转成带级别的界面行。级别靠正文里
+        // 手写的 `[Warn]` 前缀反推 —— 这几行历史文案就带前缀，不改文案。
+        let mut boot: Vec<String> = vec![format!("启动 {APP_VERSION} · Ebot-r 正式版")];
+        if let Some(w) = warning {
+            boot.push(String::from(w));
+        }
+        // 只留最后两段（`data-beta/config.json`）：完整路径 60+ 字符会把这一行挤成
+        // 「配置文件：D:\Efootball…」，而排障要看的是「哪个 profile 的配置」，两段就够。
+        let config_path = AppConfig::config_path(&exe_dir);
+        let tail = config_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|d| format!("{}/config.json", d.to_string_lossy()))
+            .unwrap_or_else(|| config_path.display().to_string());
+        boot.push(String::from(format!("配置文件：{tail}")));
+        // 权限级别必须写进日志：抓帧失败（0x80070005）与投放失败（os error 5）
+        // 都由它决定，用户在群里贴日志时这一行就能定位一半问题。
+        // 文案压到一行放得下：右栏一行装不下就会截断，截掉后半句等于没写。
+        boot.push(String::from(if bot_sys::shell::is_elevated() {
+            "权限：管理员"
+        } else {
+            "权限：普通用户（抓帧/投放可能失败，请以管理员运行）"
+        }));
+
+        // 上次异常退出可能把游戏窗口留在屏幕外（停靠中崩溃/被强杀，来不及 stop()）。
+        // 启动时按 parked-window.json 把它拉回来，否则用户会看到「游戏窗口不见了」。
+        if let Some(note) = bot_sys::try_restore_from_record(&exe_dir) {
+            boot.push(String::from(note));
+        }
+
+        // 输入框必须在 cfg 被 `settings` 拿走之前造好（初始文案要读配置）。
+        let texts = text_fields::TextFields::build(&cfg, window, cx);
+
+        // 文件日志：建会话文件 + 清旧日志。必须在 `cfg` 被给 `settings` 之前读配置。
+        // 失败返回 None（不致命），但要在界面上说清楚，否则用户以为日志在写。
+        let filelog = bot_sys::FileLogger::start(
+            &exe_dir,
+            APP_VERSION,
+            cfg.FileLogEnabled,
+            bot_sys::LogLevel::parse(&cfg.FileLogLevel),
+            cfg.MaxLogFiles,
+            cfg.LogRetentionDays,
+        );
+        // 建文件之前攒的那几条（版本、配置路径）现在补进去，否则日志文件里
+        // 只有「会话开始」，看不到这次跑的是哪个配置。
+        let mut filelog = filelog;
+        if let Some(lg) = filelog.as_mut() {
+            for line in boot.iter() {
+                let (lv, rest) = logview::split_level_tag(line);
+                lg.write(lv.unwrap_or(bot_sys::LogLevel::Info), rest.trim());
+            }
+        }
+        match (&filelog, cfg.FileLogEnabled) {
+            (Some(lg), _) => boot.push(String::from(format!(
+                "日志文件：{}",
+                lg.path().display()
+            ))),
+            (None, true) => boot.push(String::from(
+                "[Warn] 日志文件创建失败（目录不可写？），本次只在界面里留日志",
+            )),
+            (None, false) => {}
+        }
+
+        // 热键配置要在 `cfg` 被 `settings` 拿走之前读出来。
+        let hotkey_cfg = cfg.Hotkey.clone();
+
+        // 推送事件层同样要在 `cfg` 被搬走之前造。配置里的合并窗口 / 每日上限 /
+        // 摘要间隔只在会话开始时定一次——和正式版一致（改配置「下次开始挂机生效」）。
+        let feed = Self::build_feed(&cfg.Notify);
+
+        let settings = cx.new(|cx| SettingsPage::new(cfg, window, cx));
+        let (diag_tx, diag_rx) = std::sync::mpsc::channel();
+        let _quit_sub = cx.on_app_quit(|this, cx| {
+            this.persist_config(cx);
+            // 关窗口 / Alt+F4 走这条路。用户要求的「exe 关闭时必须关掉所有操作进程」
+            // 在这里落地：引擎同步收尾（含手柄恢复）→ 清接管状态 → 杀残留视觉服务。
+            // `on_app_quit` 是同步钩子，做重活会卡住退出动画，所以只做这几件快的。
+            this.engine.shutdown();
+            final_cleanup();
+            async {}
+        });
+
+        // 装全局热键。失败不是致命错误：界面上的「暂停 / 继续 / 停止」仍然可用。
+        let hotkey = if hotkey_cfg.Enabled {
+            let spec = |vk: i32, mods: i32, mouse: bool| bot_sys::hotkey::HotkeySpec::new(vk, mods, mouse);
+            match bot_sys::hotkey::HotkeyListener::start(
+                spec(hotkey_cfg.VirtualKey, hotkey_cfg.Modifiers, hotkey_cfg.IsMouse),
+                spec(
+                    hotkey_cfg.ResumeVirtualKey,
+                    hotkey_cfg.ResumeModifiers,
+                    hotkey_cfg.ResumeIsMouse,
+                ),
+            ) {
+                Some(h) => {
+                    boot.push(String::from(format!(
+                        "全局热键：暂停/终止 {} · 恢复 {}",
+                        hotkey_cfg.display_string(),
+                        hotkey_cfg.resume_display_string()
+                    )));
+                    Some(h)
+                }
+                None => {
+                    boot.push(String::from(
+                        "[Warn] 全局热键注册失败（系统拒绝了低级钩子），界面按钮仍可用",
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let env = probe_env();
+        if !env.game_found {
+            boot.push(String::from(
+                "[Warn] 未找到 eFootball 游戏窗口，请先启动游戏（无需置顶）",
+            ));
+        }
+
+        // `--page <alias>[:<sub>]` 直接停在某一页（与正式版 NavKey 深链等价）。
+        // 价值：截图回归、QA 复现、开发调试都能脚本化，
+        // 不用靠模拟点击（坐标会随窗口位置/DPI 漂移，实测很难稳定）。
+        let raw_page = std::env::args()
+            .skip_while(|a| a != "--page")
+            .nth(1)
+            .unwrap_or_default();
+        let (mode, sub) = parse_page_deep(&raw_page).unwrap_or((NavMode::Home, 0));
+        let mut sub_tabs = [0usize; 10];
+        sub_tabs[mode.index()] = sub;
+        // `--page game:cn` 显式切国服；`--page game:2` 是国际服第 3 个页签。
+        // 之前把「sub > 0」当国服，导致 `game:2` 也跑到国服去，页签和模块对不上。
+        let cn_flag = raw_page
+            .splitn(2, [':', '/'])
+            .nth(1)
+            .map(|s| {
+                let t = s.trim().to_ascii_lowercase();
+                t == "cn" || t == "国服"
+            })
+            .unwrap_or(false);
+        let region = if mode == NavMode::Game && cn_flag {
+            ServerRegion::Cn
+        } else {
+            ServerRegion::Intl
+        };
+        // 选中模块由页签下标派生：页签就是模块，二者必须同源，
+        // 否则「点页签只换高亮、内容不变」。
+        let selected_module = nav::game_module_ids(region)
+            .get(sub)
+            .or_else(|| nav::game_module_ids(region).first())
+            .map(|id| SharedString::from(*id))
+            .unwrap_or_else(|| SharedString::from(ids::INTL_LEAGUE));
+
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+        let (net_tx, net_rx) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let (kernel_tx, kernel_rx) = std::sync::mpsc::channel();
+        let (ingame_tx, ingame_rx) = std::sync::mpsc::channel();
+        let (route_tx, route_rx) = std::sync::mpsc::channel();
+        let (pick_tx, pick_rx) = std::sync::mpsc::channel();
+        let (pad_tx, pad_rx) = std::sync::mpsc::channel();
+
+        let custom_targets_path = exe_dir.join("data-beta").join("network-custom.json");
+        let loaded_extra: Vec<(String, String, bool)> =
+            bot_sys::servers::load_custom_targets(&custom_targets_path)
+                .into_iter()
+                .map(|h| (h.clone(), h, false))
+                .collect();
+        let initial_net_len = bot_sys::servers::seed_servers().len() + loaded_extra.len();
+        let mpo_disabled = bot_sys::ultrawide::is_mpo_disabled();
+
+        Self {
+            mode,
+            sub_tabs,
+            toggles: Vec::new(),
+            region,
+            selected_module,
+            runtime: RuntimeController::default(),
+            logs: boot.into_iter().map(logview::Line::from_text).collect(),
+            log_scroll: gpui::UniformListScrollHandle::new(),
+            exe_dir,
+            settings,
+            texts,
+            ui_text: Vec::new(),
+            engine: LocalEngine::new(),
+            preview: None,
+            preview_image: None,
+            preview_image_stale: Vec::new(),
+            preview_last_ms: 0,
+            dwm_lost_logged: false,
+            game_hwnd: 0,
+            preview_err_logged: false,
+            right_open: true,
+            side_open: false,
+            preview_on: false,
+            preview_cap: None,
+            dwm: dwm_preview::PreviewHost::new(),
+            dwm_active: false,
+            dwm_failed: false,
+            dwm_retry_ms: 0,
+            dwm_rect: std::rc::Rc::new(std::cell::Cell::new(None)),
+            self_hwnd: std::rc::Rc::new(std::cell::Cell::new(0isize)),
+            select_open: None,
+            picks: Vec::new(),
+            bg_tx,
+            bg_rx,
+            feed,
+            feed_tick_ms: 0,
+            feed_start: None,
+            feed_last_matches: 0,
+            net_latency: vec![None; initial_net_len],
+            net_measuring: false,
+            net_done: false,
+            net_tx,
+            net_rx,
+            net_extra: loaded_extra,
+            net_selected: None,
+            net_sort_col: 3,
+            net_sort_asc: true,
+            expanded_sections: std::collections::BTreeMap::new(),
+            ingame_running: false,
+            ingame_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ingame_snap: bot_sys::npcap::RichInGameUpdate::default(),
+            ingame_recent: Vec::new(),
+            ingame_tx,
+            ingame_rx,
+            hud_overlay: bot_sys::overlay::OverlayHost::new(),
+            mpo_disabled,
+            ultrawide_status: String::new(),
+            route_block_tcp: false,
+            route_p2p: bot_sys::netroute::P2pStatus::default(),
+            route_hosts: bot_sys::netroute::UpdateHostsStatus::default(),
+            route_status: String::new(),
+            route_status_bad: false,
+            route_busy: false,
+            route_tx,
+            route_rx,
+            pick_tx,
+            pick_rx,
+            pick_pending: false,
+            pad_status: String::new(),
+            pad_status_bad: false,
+            pad_tx,
+            pad_rx,
+            pending_update: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            update_busy: false,
+            update_status: String::new(),
+            update_tx,
+            update_rx,
+            kernel_busy: false,
+            kernel_status: String::new(),
+            kernel_tx,
+            kernel_rx,
+            filelog,
+            log_files: Vec::new(),
+            log_sel: 0,
+            log_lines: Vec::new(),
+            log_page_scroll: gpui::UniformListScrollHandle::new(),
+            log_total: 0,
+            log_status: String::new(),
+            diag_busy: false,
+            diag_status: String::new(),
+            diag_tx,
+            diag_rx,
+            log_loaded: false,
+            // 预填几个 0 点：让曲线一开始就有基线可看，
+            // 否则空图看起来像「功能没生效」。
+            spark_matches: {
+                let mut s = sparkline::Sparkline::new(40);
+                for _ in 0..8 {
+                    s.push(0.0);
+                }
+                s
+            },
+            spark_elapsed: {
+                let mut s = sparkline::Sparkline::new(40);
+                for _ in 0..8 {
+                    s.push(0.0);
+                }
+                s
+            },
+            engine_matches: 0,
+            engine_key_matches: 0,
+            engine_elapsed: 0,
+            env,
+            last_screen: None,
+            dark: {
+                let dark = !std::env::args().any(|a| a == "--light");
+                ui::set_dark(dark);
+                dark
+            },
+            hotkey,
+            hotkey_capture: None,
+            _quit_sub,
+        }
+    }
+
+    fn selected(&self) -> &'static bot_core::BotModule {
+        catalog::find(self.selected_module.as_ref())
+            .or_else(|| catalog::scenarios(self.region).next())
+            .expect("模块注册表不能为空")
+    }
+
+    fn select_first_module(&mut self) {
+        if let Some(module) = catalog::scenarios(self.region).next() {
+            self.select_module(module.id);
+        }
+    }
+
+    pub(crate) fn log(&mut self, text: impl Into<SharedString>) {
+        // 兼容历史调用点：`self.log("[Warn] 反馈包：…")` 这种把级别写进正文的写法，
+        // 级别在这里被认出来并按真实级别落盘/上色，正文里的标签剥掉，不再出现
+        // 「[警告] [Warn] 反馈包…」双重前缀。
+        let raw = text.into();
+        let (tag, rest) = logview::split_level_tag(raw.as_ref());
+        let level = tag.unwrap_or(bot_sys::LogLevel::Info);
+        self.push_line(level, rest);
+    }
+
+    /// 按级别写日志（`Warn`/`Error` 会立即落盘，崩前最后几条不会丢）。
+    pub(crate) fn log_at(&mut self, level: bot_sys::LogLevel, text: impl Into<SharedString>) {
+        let raw = text.into();
+        // 引擎转发的文案里若自带 `[Debug]`/`[Warn]` 前缀，以前缀为准。
+        let (tag, rest) = logview::split_level_tag(raw.as_ref());
+        let level = tag.unwrap_or(level);
+        self.push_line(level, rest);
+    }
+
+    /// 落盘 + 上屏的唯一入口。
+    ///
+    /// 与正式版 `MainWindow.Logs.AppendLog` 逐条对齐：
+    /// 1. **先落盘，且按真实级别写** —— 改之前不论引擎报什么，落盘一律 `INFO`，
+    ///    用户在 `logs\bot-*.yml` 里 grep 不到一条 WARN；
+    /// 2. **Debug 直接 return，不上屏**（文件仍全量）—— 改之前逐键的
+    ///    `[XInputProxy] 按 RT（146ms 保持 + 238ms 间隔，拟人）` 每 1.5 秒一条，
+    ///    把 200 行缓冲全占了，用户连「第 2 轮·A」都看不见；
+    /// 3. 其余进 200 行环形缓冲（关窗口就没了的那 200 行）。
+    fn push_line(&mut self, level: bot_sys::LogLevel, text: &str) {
+        let active_mod = bot_core::catalog::find(self.selected_module.as_ref()).map(|m| m.name);
+        let formatted = logview::ensure_category_prefix(text, active_mod);
+        if let Some(lg) = self.filelog.as_mut() {
+            lg.write(level, &formatted);
+        }
+        if logview::is_ui_noise(level, text) {
+            return;
+        }
+        // 连续完全相同的界面日志自动折叠去重，避免刷屏。
+        if let Some(last) = self.logs.last() {
+            if last.level == level && last.text.as_ref() == formatted.as_str() {
+                return;
+            }
+        }
+        self.logs.push(logview::Line::new(level, formatted));
+        if self.logs.len() > 200 {
+            self.logs.remove(0);
+        }
+    }
+
+    /// 清空运行日志（右栏「清空」）。
+    pub(crate) fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.logs.clear();
+        cx.notify();
+    }
+
+    /// 当前日志全文（右栏「复制」写剪贴板用）。
+    pub(crate) fn logs_joined(&self) -> String {
+        self.logs
+            .iter()
+            .map(logview::Line::plain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 启动挂机：先本地校验（模块合法），再拉起 Rust 引擎并通过管道下发 start。
+    ///
+    /// 本地校验保留是刻意的：连不上引擎时也要给出「这个模块不能跑」这类明确错误，
+    /// 而不是笼统的连接失败。
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let mid = self.selected_module.to_string();
+        self.start_module(&mid, cx);
+    }
+
+    /// 按指定模块 id 启动挂机（供主「开始」按钮与「一键测试换人」共用，不强制改当前页签）。
+    pub(crate) fn start_module(&mut self, target_id: &str, cx: &mut Context<Self>) {
+        let Some(target_meta) = bot_core::catalog::find(target_id) else {
+            self.log(format!("启动失败：未知模块 {target_id}"));
+            cx.notify();
+            return;
+        };
+        if let Err(err) = self.runtime.start(target_id, None) {
+            self.log(format!("启动失败：{err}"));
+            cx.notify();
+            return;
+        }
+
+        let module_id = target_meta.id.to_string();
+        let module_name = target_meta.name;
+        let module_region = target_meta.server;
+
+        // 每次新会话启动前都必须收掉上一次遗留的引擎线程并重建：
+        // 引擎线程内部在启动时固化了模块状态机（`BrainAdapter`）、`AppConfig` 快照、
+        // 游戏窗口句柄 `hwnd` 以及手柄/视觉实例。若复用旧线程，切换模块、修改配置或
+        // 后补启动游戏都会继续沿用第一次启动时的旧状态。
+        if self.engine.is_connected() {
+            self.engine.send(Msg::cmd_stop());
+            self.engine.shutdown();
+            for line in self.engine.drain_log() {
+                self.log(line);
+            }
+        }
+
+        let cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
+        let mut found_hwnd = find_game_window_for(Some(module_region));
+        if found_hwnd.is_none() {
+            let other = if module_region == ServerRegion::Cn {
+                ServerRegion::Intl
+            } else {
+                ServerRegion::Cn
+            };
+            if find_game_window_for(Some(other)).is_some() {
+                self.log(format!(
+                    "[Warn] 当前选的是「{}」模块，但检测到正在运行的是「{}」客户端 —— 请切换顶部服务器页签或启动对应游戏客户端",
+                    if module_region == ServerRegion::Cn { "国服" } else { "国际服" },
+                    if other == ServerRegion::Cn { "国服" } else { "国际服" },
+                ));
+            } else if cfg.AutoLaunchGame {
+                self.log("[Info] 未检测到运行中的游戏窗口，正在按配置自动拉起游戏…");
+                self.prematch_launch_game(cx);
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    found_hwnd = find_game_window_for(Some(module_region));
+                    if found_hwnd.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let plan = plan_io(found_hwnd);
+        let hwnd = plan.hwnd;
+        let real = plan.real;
+
+        // 没找到游戏窗口 → 演练模式，必须明确告知。
+        for w in &plan.warnings {
+            self.log(*w);
+        }
+        if real && cfg.DryRun {
+            self.log("[Info] 影子模式（DryRun）已开启：真实抓帧与识别照常运行，仅拦截手柄输出");
+        }
+
+        let opts = StartOptions::from_config(&cfg, real, hwnd)
+            .with_module_cfg(target_meta.id, &cfg);
+        let ok = self.engine.start(opts);
+        for line in self.engine.drain_log() {
+            self.log(line);
+        }
+        if !ok {
+            let reason = match self.engine.state() {
+                engine_host::HostState::Failed(r) => r.clone(),
+                other => other.label().to_string(),
+            };
+            self.log(format!("引擎未就绪：{reason}"));
+            let _ = self.runtime.stop();
+            cx.notify();
+            return;
+        }
+
+        if self.engine.send(Msg::cmd_start(&module_id)) {
+            self.runtime.mark_running();
+            self.log(format!("已下发启动：{module_name}（{module_id}）"));
+            // 开始挂机就自动开实时画面（对齐正式版 `MainWindow.xaml.cs:445`
+            // 的 `AutoOpenPreview()`）。挂机时用户最需要看的就是"它现在在干嘛"，
+            // 还要手动点一次「开启预览」属于多余一步。
+            if !self.preview_on {
+                self.toggle_preview(cx);
+            }
+            // 推送会话开始：清掉上一次的积压、摘要计时归零。
+            // 配置在这里重读一次——用户在设置页改了 Webhook 后直接开跑，
+            // 不该还要重启程序才生效（正式版是启动时快照，这里更宽松）。
+            self.feed = Self::build_feed(&self.cfg(cx).Notify);
+            self.feed_start = Some(std::time::Instant::now());
+            self.feed_tick_ms = 0;
+            self.feed.session_start(self.feed_moment());
+        } else {
+            self.log("命令下发失败：引擎线程不可用");
+            let _ = self.runtime.stop();
+        }
+        cx.notify();
+    }
+
+    fn pause_or_resume(&mut self, cx: &mut Context<Self>) {
+        let pausing = self.runtime.snapshot().state == RunState::Running;
+        let result = if pausing {
+            self.runtime.pause()
+        } else {
+            self.runtime.resume()
+        };
+        match result {
+            Ok(()) => {
+                // 真发命令；失败要让用户看见，不是改个枚举了事
+                if self.engine.send(Msg::cmd_pause(pausing)) {
+                    self.log(if pausing { "已下发暂停" } else { "已下发继续" });
+                } else {
+                    self.log("命令下发失败：管道已断开");
+                }
+            }
+            Err(err) => self.log(format!("状态切换失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.persist_config(cx);
+        // 先收推送层：积压直接丢弃（停止摘要本身会带总场次，
+        // 明细在用户已经关掉程序后再炸一串推送是反效果）。
+        self.feed.session_stop();
+        match self.runtime.stop() {
+            Ok(()) => {
+                if self.engine.is_connected() {
+                    let _ = self.engine.send(Msg::cmd_stop());
+                    self.engine.shutdown();
+                    for line in self.engine.drain_log() {
+                        self.log(line);
+                    }
+                    self.log("已停止挂机并释放会话资源");
+                } else {
+                    self.log("已停止（引擎未连接）");
+                }
+            }
+            Err(err) => self.log(format!("停止失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    /// 消费引擎事件。每帧调用（ticker 驱动），非阻塞。
+    ///
+    /// 这里是「后端连上了没有」的唯一真相来源：
+    /// worker 发的 log/stats/stopped/exited 都从这里进 UI。
+    fn pump_events(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        for line in self.engine.drain_log() {
+            self.log(line);
+            changed = true;
+        }
+
+        // 后台任务（推送 / 更新检查 / 测速）的结果。
+        while let Ok(line) = self.bg_rx.try_recv() {
+            self.log(line);
+            changed = true;
+        }
+
+        // 后台文件夹选择对话框的结果（`pad_pick_dir` 丢出去的那个）。
+        while let Ok(picked) = self.pick_rx.try_recv() {
+            self.finish_pick_dir(picked, cx);
+            changed = true;
+        }
+
+        // 代理投放/撤回经 %TEMP% 副本或 UAC 的最终结论（输入页按钮下面那行）。
+        while let Ok((bad, text)) = self.pad_rx.try_recv() {
+            self.set_pad_status(bad, text, cx);
+            changed = true;
+        }
+
+        // 内核下载的进度/结论。内核只走文本通道：38 MB 包没有可展示的稳定百分比
+        // （镜像可能不给 Content-Length），硬编进度条反而会卡在 0% 让人以为死了。
+        while let Ok(text) = self.kernel_rx.try_recv() {
+            let done = text.starts_with("[OK]") || text.starts_with("[Error]");
+            self.kernel_status = text;
+            if done {
+                self.kernel_busy = false;
+                self.log(self.kernel_status.clone());
+            }
+            changed = true;
+        }
+
+        // 更新下载/应用的进度与结论。进度走单独通道，避免每 256 KB 都刷一行日志。
+        // 约定：百分比 100 = 结束（成功或失败都已写过日志），255 = 交换完成、本进程该退了。
+        while let Ok((pct, text)) = self.update_rx.try_recv() {
+            self.update_status = text;
+            if pct == 255 {
+                // 新版本已经就位并启动了。这里必须自己走正常退出（存配置 → 停引擎 →
+                // 恢复手柄），不能 taskkill：引擎可能正写着配置，手柄还处在接管态。
+                self.log(self.update_status.clone());
+                self.update_busy = false;
+                self.shutdown_and_exit(cx);
+                return;
+            }
+            if pct >= 100 {
+                self.update_busy = false;
+                self.log(self.update_status.clone());
+            }
+            changed = true;
+        }
+
+        // 全局热键：低级钩子的回调在专用线程里，事件从这里回到界面线程。
+        while let Some(ev) = self.hotkey.as_ref().and_then(|h| h.poll()) {
+            changed = true;
+            match ev {
+                bot_sys::hotkey::HotkeyEvent::Captured(spec) => {
+                    let which = self.hotkey_capture.take();
+                    // Esc 当取消：给用户留一条退出录制的路，否则一进录制就必须绑个键。
+                    if !spec.is_mouse && spec.vk == 0x1B {
+                        self.log("[Info] 已取消热键录制");
+                        continue;
+                    }
+                    let apply = |c: &mut AppConfig| {
+                        let (vk, mods, mouse) = (spec.vk, spec.modifiers, spec.is_mouse);
+                        if which == Some(true) {
+                            c.Hotkey.ResumeVirtualKey = vk;
+                            c.Hotkey.ResumeModifiers = mods;
+                            c.Hotkey.ResumeIsMouse = mouse;
+                        } else {
+                            c.Hotkey.VirtualKey = vk;
+                            c.Hotkey.Modifiers = mods;
+                            c.Hotkey.IsMouse = mouse;
+                        }
+                    };
+                    self.set_cfg(cx, apply);
+                    let cfg = self.cfg(cx);
+                    let shown = if which == Some(true) {
+                        cfg.Hotkey.resume_display_string()
+                    } else {
+                        cfg.Hotkey.display_string()
+                    };
+                    self.log(format!(
+                        "[Info] 已记录热键：{shown}（重新挂机后生效）"
+                    ));
+                    // 规格变了要重新装钩子：全局原子量虽然立刻生效，
+                    // 但用户看不到任何反馈，重装一次顺便把结果写进日志。
+                    self.hotkey_reload(cx);
+                }
+                bot_sys::hotkey::HotkeyEvent::PauseStop => {
+                    let state = self.runtime.snapshot().state;
+                    match state {
+                        RunState::Running => self.pause_or_resume(cx),
+                        RunState::Paused => self.stop(cx),
+                        // 没在挂机时按热键不能「什么都不发生」—— 用户会以为热键坏了。
+                        _ => self.log("[Info] 热键已响应，但当前没有在挂机"),
+                    }
+                }
+                bot_sys::hotkey::HotkeyEvent::Resume => {
+                    let state = self.runtime.snapshot().state;
+                    if state == RunState::Paused {
+                        self.pause_or_resume(cx);
+                    } else {
+                        self.log("[Info] 恢复热键已响应，但当前没有暂停");
+                    }
+                }
+            }
+        }
+        // 网络测量的结构化结果。
+        while let Ok(table) = self.net_rx.try_recv() {
+            self.net_latency = table;
+            self.net_measuring = false;
+            self.net_done = true;
+            changed = true;
+        }
+        // 游戏内连接监控的 1Hz Npcap / 回落快照。
+        while let Ok(mut snap) = self.ingame_rx.try_recv() {
+            if let Some(summary) = snap.new_match_summary.take() {
+                self.log(format!("[Info] [本场网络] {}", summary.line));
+                self.ingame_recent.insert(0, summary);
+                if self.ingame_recent.len() > 10 {
+                    self.ingame_recent.truncate(10);
+                }
+            }
+            self.hud_overlay.update(bot_sys::overlay::HudSnapshot {
+                delay_ms: snap.delay_ms,
+                delay_source: snap.delay_source.clone(),
+                loss_pct: snap.loss_pct,
+                region: snap.region.clone(),
+                up_pps: snap.up_pps,
+                down_pps: snap.down_pps,
+                state: snap.state.clone(),
+            });
+            self.ingame_snap = snap;
+            changed = true;
+        }
+        // 对战线路（强制 P2P / 更新服 hosts）后台执行结果。
+        while let Ok((ok, msg, p2p, hosts)) = self.route_rx.try_recv() {
+            self.route_busy = false;
+            self.route_p2p = p2p;
+            self.route_hosts = hosts;
+            self.route_status_bad = !ok;
+            self.route_status = msg.clone();
+            if !msg.is_empty() {
+                self.log(if ok {
+                    format!("[Success] [对战线路] {msg}")
+                } else {
+                    format!("[Warn] [对战线路] {msg}")
+                });
+            }
+            changed = true;
+        }
+
+        // 诊断包：进度更新状态行，完成写日志并弹提示。
+        while let Ok(msg) = self.diag_rx.try_recv() {
+            match msg {
+                DiagMsg::Progress(step) => {
+                    self.diag_status = step;
+                }
+                DiagMsg::Done(result) => {
+                    self.diag_busy = false;
+                    match result {
+                        Ok(rep) => {
+                            self.diag_status = if rep.zipped {
+                                format!("完成：{}", rep.path.display())
+                            } else {
+                                format!("打包失败，报告目录：{}", rep.path.display())
+                            };
+                            self.log(if rep.zipped {
+                                format!("[Info] 诊断报告已生成：{}", rep.path.display())
+                            } else {
+                                format!("[Warn] 诊断包未能压缩，报告在：{}", rep.path.display())
+                            });
+                            for w in &rep.warnings {
+                                self.log(format!("[Warn] 反馈包：{w}"));
+                            }
+                        }
+                        Err(e) => {
+                            self.diag_status = format!("生成失败：{e}");
+                            self.log(format!("[Error] 生成诊断报告失败：{e}"));
+                        }
+                    }
+                }
+            }
+            changed = true;
+        }
+
+        // 首次进「日志历史」时扫一次目录。
+        //
+        // 为什么放在这里而不是页面函数里：页面函数拿的是 `&ConsoleApp`，
+        // 只读；而扫描要写 `log_files` / `log_lines`。放在 ticker 里能拿到 `&mut self`，
+        // 又正好每帧都跑，切页即生效。
+        if self.mode == NavMode::LogViewer {
+            if !self.log_loaded {
+                self.log_loaded = true;
+                self.refresh_log_files(cx);
+                changed = true;
+            }
+        } else {
+            // 离开时复位：再进来要重新扫，否则新写出来的日志文件看不到。
+            self.log_loaded = false;
+        }
+
+        // 实时画面的两套来源（照正式版 `MainWindow.Preview.cs` 的顺序）：
+        //   1. DWM 缩略图 —— 由合成器直接搬表面，零拷贝、帧率=刷新率；
+        //   2. 帧流 —— WGC 取帧 → BGRA → 贴图，只有几帧/秒，作为兜底。
+        // 先试 DWM，不可用（没合成 / 没窗口 / 被停靠到屏外）才落回帧流。
+        //
+        // 帧流本身也有两个来源，优先级：引擎帧 > 独立预览线程帧。
+        // 引擎帧是真正喂给 OCR 的那一张，最可信；引擎没跑时用预览线程的，
+        // 这样「还没开始挂机」也能看见游戏画面。
+        if self.preview_on {
+            self.tick_dwm_preview();
+            if self.dwm_active {
+                // DWM 接管时不再积压帧流（否则关掉预览时会闪一张旧画面）。
+                let _ = self.engine.take_frame();
+                if let Some(c) = self.preview_cap.as_ref() {
+                    let _ = c.take();
+                }
+                changed = true;
+            }
+        }
+
+        if self.preview_on && !self.dwm_active {
+            // DWM 没接管 → 走帧流；帧流线程没起过就起（DWM 成功时不必浪费一份 WGC）。
+            self.ensure_preview_capture(cx);
+            // UI 侧再节一道拍：ticker 是 250ms，而 `PreviewIntervalMs` 默认 300ms，
+            // 拍频错相时会变成「每拍都换图」= 每拍一次 RenderImage + 一次整帧转换。
+            // 按配置间隔自己计时，错相就自然对齐成配置值。
+            let interval: u64 = 300;
+            let now = self.self_hwnd_ms();
+            let due = self.preview_last_ms == 0 || now.saturating_sub(self.preview_last_ms) >= interval;
+            if due {
+                let from_engine = self.engine.take_frame();
+                let frame = from_engine.or_else(|| self.preview_cap.as_ref().and_then(|c| c.take()));
+                if let Some((bgra, w, h)) = frame {
+                    self.set_preview_frame(bgra, w, h);
+                    self.preview_last_ms = now;
+                    changed = true;
+                }
+            } else {
+                // 没到点就别让槽位攒着旧帧（攒着等于白占一块整帧内存）。
+                let _ = self.engine.take_frame();
+                if let Some(c) = self.preview_cap.as_ref() {
+                    let _ = c.take();
+                }
+            }
+        } else if !self.preview_on {
+            // 关着的时候也要把积压的帧取走，否则一开启就会闪一张很旧的画面
+            let _ = self.engine.take_frame();
+            if let Some(c) = self.preview_cap.as_ref() {
+                let _ = c.take();
+            }
+        }
+
+        while let Some(msg) = self.engine.try_recv() {
+            changed = true;
+            if msg.is_ev(ev::LOG) {
+                let level = msg.Level.as_deref().unwrap_or("Info");
+                let text = msg.Text.as_deref().unwrap_or("");
+                // 级别**不再拼进正文**：以前是 `self.log(format!("[{level}] {text}"))`，
+                // 于是 log() 一律按 Info 落盘，文件里永远没有 WARN/ERROR。
+                // 现在级别原样传给 log_at，正文保持干净，右栏按级别上色。
+                self.log_at(bot_sys::filelog::level_from_tag(level), text);
+                // 警告 / 错误转发到推送层。**必须排除推送自身产生的日志**，
+                // 否则「推送失败 → 记 Warn → 又触发推送」会自己喂自己。
+                if !text.starts_with("推送") {
+                    let is_error = level.eq_ignore_ascii_case("Error");
+                    let is_warn = level.eq_ignore_ascii_case("Warn");
+                    if is_error || is_warn {
+                        let moment = self.feed_moment();
+                        if let Some(out) = self.feed.log_line(moment, text, is_error) {
+                            self.dispatch_notify(out);
+                        }
+                    }
+                }
+            } else if msg.is_ev(ev::STATS) {
+                self.engine_matches = msg.Matches.unwrap_or(0).max(0) as u64;
+                self.engine_key_matches = msg.KeyMatches.unwrap_or(0).max(0) as u64;
+                // 场次涨了就推一条完赛。用差值而不是「等于」：
+                // stats 是周期上报，一次心跳里可能涨了 2 场（合并窗口会收住）。
+                if self.engine_matches > self.feed_last_matches {
+                    self.feed_last_matches = self.engine_matches;
+                    let module = self.selected().name;
+                    let moment = self.feed_moment();
+                    let total = self.engine_matches;
+                    let key_total = self.engine_key_matches;
+                    // 关键场次也会同步上涨，所以「这一场是关键」只能近似判断：
+                    // 关键计数非零且在总场次之内就算。正式版由场景层直接告知，
+                    // 这里从统计差值推断——宁可标错一次，也不要漏推整场。
+                    let key_hit = key_total > 0 && key_total <= total;
+                    if let Some(out) = self.feed.match_done(moment, module, key_hit, total, key_total)
+                    {
+                        self.dispatch_notify(out);
+                    }
+                }
+                if let Some(perf) = &msg.Perf {
+                    self.engine_elapsed = perf
+                        .trim_start_matches("用时 ")
+                        .trim_end_matches('s')
+                        .parse()
+                        .unwrap_or(self.engine_elapsed);
+                }
+                // 喂给迷你折线图：场次与用时各一条曲线
+                self.spark_matches.push(self.engine_matches as f64);
+                self.spark_elapsed.push(self.engine_elapsed as f64);
+            } else if let Some(screen) = &msg.Screen {
+                self.last_screen = Some(screen.clone());
+            } else if msg.is_ev(ev::PID) {
+                if let Some(pid) = msg.Pid {
+                    self.log(format!("引擎 PID {pid}"));
+                }
+            } else if msg.is_ev(ev::PONG) {
+                self.log("引擎心跳正常");
+            } else if msg.is_ev(ev::STOPPED) {
+                let _ = self.runtime.stop();
+                self.log("引擎已停止会话");
+                self.engine.shutdown();
+            } else if msg.is_ev(ev::EXITED) {
+                let reason = msg.Text.clone().unwrap_or_else(|| "未知原因".into());
+                let _ = self.runtime.stop();
+                self.log(format!("引擎退出：{reason}"));
+                self.engine.shutdown();
+                if self.cfg(cx).AutoCloseWhenDone
+                    && !reason.contains("失败")
+                    && !reason.contains("PAD_TAKEOVER_BLOCKED")
+                {
+                    self.log("[Info] 已开启「全部流程完毕后自动关闭程序」，即将退出…");
+                    self.shutdown_and_exit(cx);
+                    return;
+                }
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 把设置页里改动过的配置落盘到 `data-beta\\config.json`。
+    pub(crate) fn persist_config(&mut self, cx: &mut Context<Self>) {
+        let (cfg, dirty) = self
+            .settings
+            .read_with(cx, |s, _| (s.cfg.clone(), s.dirty));
+        if !dirty {
+            return;
+        }
+        let dir = self.exe_dir.clone();
+        match cfg.save(&dir) {
+            Ok(()) => self.log("配置已保存"),
+            Err(e) => self.log(format!("配置保存失败：{e}")),
+        }
+        self.settings.update(cx, |s, cx| {
+            s.dirty = false;
+            cx.notify();
+        });
+    }
+}
+
+/// 解析 `--page` 深链：支持 `page` 与 `page:sub` 两段，返回（页面, 二级页签索引）。
+fn parse_page_deep(raw: &str) -> Option<(NavMode, usize)> {
+    let mut parts = raw.splitn(2, [':', '/']);
+    let first = parts.next()?;
+    let mode = nav::parse_page_alias(first)?;
+    let sub = parts
+        .next()
+        .and_then(|s| nav::parse_sub_index(mode, s))
+        .unwrap_or(0);
+    Some((mode, sub))
+}
+
+/// 探测一次环境（手柄驱动 / OCR 模型 / 游戏窗口）。
+/// 赛前快捷设置（工具页）在当前服务器下对应的模块 id。
+///
+/// 它是 `ModuleKind::Tool`，不是挂机场景：挂机页第一页签就是它，但渲染内容
+/// 与 `module_settings` 完全不同（见 `pages::prematch`）。
+pub(crate) fn prematch_module_id(region: ServerRegion) -> &'static str {
+    if region == ServerRegion::Cn {
+        ids::CN_PRE_MATCH
+    } else {
+        ids::INTL_PRE_MATCH
+    }
+}
+
+fn probe_env() -> EnvStatus {
+    let pad_ready = vigem_driver_present();
+    EnvStatus {
+        pad_ready,
+        pad_note: Some(if pad_ready {
+            "（ViGEmBus 已就绪）"
+        } else {
+            "（未安装 ViGEmBus）"
+        }),
+        ocr_ready: vision_client::find_models_dir().is_some(),
+        game_found: find_game_window().is_some(),
+    }
+}
+
+/// ViGEmBus 驱动是否安装（驱动文件存在即视为就绪）。
+#[cfg(windows)]
+fn vigem_driver_present() -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    std::path::Path::new(&root)
+        .join("System32\\drivers\\ViGEmBus.sys")
+        .is_file()
+}
+
+#[cfg(not(windows))]
+fn vigem_driver_present() -> bool {
+    false
+}
+
+// MARK: 供 shell.rs / pages.rs 调用的取值与跳转
+
+impl ConsoleApp {
+    /// 当前页面。
+    pub fn mode(&self) -> NavMode {
+        self.mode
+    }
+
+    /// 当前服务器（国际服 / 国服）。
+    pub fn region(&self) -> ServerRegion {
+        self.region
+    }
+
+    // MARK: 赛前快捷设置（工具页）
+
+    /// 赛前工具页的当前动作：定位 Settings.exe / 拉起游戏 / 打开目录。
+    ///
+    /// 照抄正式版 `Core/Tools/PreMatchTool.cs`：国际服优先 `steam://rungameid/1665460`，
+    /// 失败或国服才直启 exe；已经在跑就不重复启动。
+    pub(crate) fn prematch_launch_game(&mut self, cx: &mut Context<Self>) {
+        let intl = self.region != ServerRegion::Cn;
+        let p = bot_sys::gamepath::profile(intl);
+        if bot_sys::gamepath::is_running(p) {
+            self.log(format!("{}游戏已在运行，未重复启动", p.label));
+            cx.notify();
+            return;
+        }
+        // 定位是纯同步 IO（注册表 + 进程枚举，实测全程 0.185s），留在这里。
+        // 但**起进程 / 起 URI 必须后台**：`ShellExecuteW` 会泵消息并重入 gpui，
+        // 详见 `shell_bg` 的注释（这就是「快速打开游戏」闪退的根因）。
+        let saved = self.saved_settings_tool(cx, intl);
+        let settings = bot_sys::gamepath::locate_settings(p, &saved);
+        if let Some(s) = settings.as_deref() {
+            self.remember_settings_tool(intl, s, cx);
+        }
+        let exe = bot_sys::gamepath::locate_game_exe(p, None);
+        let label = p.label;
+        let app_id = p.steam_app_id;
+        let exe_name = p.game_exe_name;
+        self.shell_bg("启动游戏", move || {
+            if let Some(id) = app_id {
+                if bot_sys::shell::open_uri(&format!("steam://rungameid/{id}")).is_ok() {
+                    return Ok(format!("{label}游戏：已经交 Steam 拉起（appid {id}）"));
+                }
+            }
+            match exe {
+                Some(path) => bot_sys::shell::run_exe(&path)
+                    .map(|_| format!("{label}游戏已启动：{}", path.display())),
+                None => Err(format!(
+                    "未找到{label}游戏本体（{exe_name}）—— 请先点一次「打开设置工具」形成路径记忆，或手动启动一次游戏"
+                )),
+            }
+        });
+        cx.notify();
+    }
+
+    /// 打开游戏自带的 Settings.exe（与本体同目录）。
+    pub(crate) fn prematch_open_settings(&mut self, cx: &mut Context<Self>) {
+        let intl = self.region != ServerRegion::Cn;
+        let p = bot_sys::gamepath::profile(intl);
+        let saved = self.saved_settings_tool(cx, intl);
+        let found = bot_sys::gamepath::locate_settings(p, &saved);
+        match found {
+            Some(path) => {
+                self.remember_settings_tool(intl, &path, cx);
+                let label = p.label;
+                let shown = path.display().to_string();
+                // 起进程一律后台，理由见 `shell_bg`。
+                self.shell_bg("启动设置工具", move || {
+                    bot_sys::shell::run_exe(&path)
+                        .map(|_| format!("已启动{label}设置工具：{shown}"))
+                });
+            }
+            None => self.log(format!(
+                "未找到{} Settings.exe —— 请先启动{}游戏（保持运行）再点一次；定位成功一次后会记住路径",
+                p.label, p.label
+            )),
+        }
+        cx.notify();
+    }
+
+    /// 在资源管理器里打开游戏安装目录。
+    pub(crate) fn prematch_open_game_dir(&mut self, cx: &mut Context<Self>) {
+        let intl = self.region != ServerRegion::Cn;
+        let p = bot_sys::gamepath::profile(intl);
+        let saved = self.saved_settings_tool(cx, intl);
+        let dir = bot_sys::gamepath::game_directory(p, &saved);
+        match dir {
+            Some(d) => {
+                let what = format!("{}游戏目录", p.label);
+                self.open_folder(&d, &what, cx);
+            }
+            None => {
+                self.log(format!(
+                    "还没定位到{}游戏目录 —— 先点「打开设置工具」或启动一次游戏",
+                    p.label
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    // MARK: 手柄代理投放（照抄正式版 DeployProxyTo / BtnProxyRemove_Click）
+
+    /// 输入页「投放 / 撤回 / 重新检测」最近一次的结论文案（给 `pages::input_page` 读）。
+    pub fn pad_status_text(&self) -> String {
+        self.pad_status.clone()
+    }
+
+    /// 上面那条结论是不是失败（决定显示成黄色警示还是蓝色成功行）。
+    pub fn pad_status_is_bad(&self) -> bool {
+        self.pad_status_bad
+    }
+
+    /// 落一条「按钮结果」到输入页并写日志，顺带刷界面。
+    fn set_pad_status(
+        &mut self,
+        bad: bool,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.into();
+        self.pad_status_bad = bad;
+        self.pad_status = text.to_string();
+        self.log(text);
+        cx.notify();
+    }
+
+    /// 把 `xinput1_3.dll` + `xinput1_4.dll` + `xinput_proxy.ini` 投到游戏 Binaries\Win64。
+    ///
+    /// `dir` 为 None 时自动定位（运行中的进程优先，其次 Settings.exe 目录向上找）。
+    /// 正式版行为：先备份已有 DLL 成 `.bak`，游戏占用时改名让位再写。
+    pub(crate) fn pad_deploy_proxy(
+        &mut self,
+        dir: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match dir.or_else(|| self.pad_target_dir()) {
+            Some(d) => d,
+            None => {
+                self.set_pad_status(
+                    true,
+                    "未找到游戏目录 —— 先启动一次游戏，或点「手动选择目录...」指定 Binaries\\Win64",
+                    cx,
+                );
+                return;
+            }
+        };
+        let intl = self.region != ServerRegion::Cn;
+        let exe_name = bot_sys::gamepath::profile(intl).game_exe_name;
+        match bot_sys::proxy::deploy(&target, exe_name) {
+            Ok(report) => {
+                for line in &report.lines {
+                    self.log(format!("[Info] {line}"));
+                }
+                self.set_pad_status(
+                    false,
+                    format!(
+                        "代理已投放：{} → TargetProcess={} TargetId={}",
+                        report.dir.display(),
+                        report.exe_name,
+                        report.target_id
+                    ),
+                    cx,
+                );
+            }
+            Err(e) if bot_sys::proxy::is_access_denied(&e) => {
+                // 实机踩过（v7.5.4，用户机器）：程序自己所在目录可能被「按镜像路径生效」
+                // 的写隔离限制 —— 镜像在受限目录里的进程只能写回该目录内，写外面一律
+                // `os error 5`，而 PowerShell 在同样目录写普通文件是成功的。
+                //
+                // **提权解决不了这种限制**（提权的还是同一个镜像，实测照样拒绝），
+                // 所以先自举：把自身复制到 %TEMP% 再跑命令行分支，那条路实测能写任何
+                // 目录，包括真实游戏目录。提权退到第二步。
+                self.log(format!("[Warn] {e}"));
+                self.set_pad_status(
+                    false,
+                    format!("直接写入被拒（{e}）—— 正在用临时目录副本重试…"),
+                    cx,
+                );
+                self.pad_proxy_via_temp_copy(target, "--deploy-proxy", cx);
+            }
+            Err(e) => {
+                self.set_pad_status(true, format!("投放失败：{e}（目录 {}）", target.display()), cx);
+            }
+        }
+    }
+
+    /// 起一个「临时目录里的自己」把这次代理操作做完，结果回主线程。
+    ///
+    /// 为什么不是在当前进程里重试：限制认的是**映像路径**，同一个 exe 在受限目录里
+    /// 怎么重试都一样被拒。复制出去换个路径跑，才是那条实测可行的路。
+    ///
+    /// **不再退回 `runas` 提权**：自提权已经挪到 `main` 最顶端，能走到这里的进程
+    /// 一律已经是管理员，再 `ShellExecuteW("runas")` 只会起一个同样权限的子进程，
+    /// 徒增一次「等 UAC」的假象 —— 上一版就是在这里骗了用户：界面写「已弹出 UAC
+    /// 提权…」，而本机 `ConsentPromptBehaviorAdmin=0` 根本不弹窗，等于让用户对着
+    /// 一行没有下文的话干等。现在临时副本失败就如实报失败，并把原因一次说全。
+    fn pad_proxy_via_temp_copy(
+        &mut self,
+        dir: std::path::PathBuf,
+        mode: &'static str,
+        _cx: &mut Context<Self>,
+    ) {
+        let tx = self.pad_tx.clone();
+        let log_tx = self.bg_tx.clone();
+        let exe = std::env::current_exe().unwrap_or_else(|_| self.exe_dir.join("Ebot-r.exe"));
+        let action = if mode == "--deploy-proxy" { "投放" } else { "撤回" };
+        std::thread::spawn(move || {
+            match Self::proxy_via_copy(&exe, &dir, mode) {
+                Ok(text) => {
+                    let tail = last_line(&text);
+                    let _ = log_tx.send(format!("[Info] 临时副本{action}成功：{text}"));
+                    let _ = tx.send((
+                        false,
+                        format!("{action}完成（经临时副本）：{tail}"),
+                    ));
+                }
+                Err(e) => {
+                    let _ = log_tx.send(format!("[Error] 临时副本{action}失败：{e}"));
+                    let _ = tx.send((
+                        true,
+                        format!(
+                            "{action}失败（目录 {}）：{e}\n本进程已是管理员，这条拒绝不是权限问题 —— 多半是安全软件按文件名拦截 xinput*.dll，或游戏正占用文件",
+                            dir.display()
+                        ),
+                    ));
+                }
+            }
+        });
+    }
+
+    /// 代理三件套的指纹（名字 + 长度 + 修改时间）。
+    ///
+    /// 现在只给「点完按钮立刻核对一次落盘结果」用；提权子进程轮询那套已经删掉
+    /// （自提权前移到 `main` 顶端之后，本进程自己就干这件事，不需要隔着一个进程猜）。
+    fn proxy_dir_sig(dir: &std::path::Path) -> Vec<(String, u64, u64)> {
+        let mut out = Vec::new();
+        for name in [
+            bot_sys::proxy::DLL13,
+            bot_sys::proxy::DLL14,
+            bot_sys::proxy::INI_NAME,
+        ] {
+            let p = dir.join(name);
+            match std::fs::metadata(&p) {
+                Ok(m) => {
+                    let secs = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    out.push((name.to_string(), m.len(), secs));
+                }
+                Err(_) => out.push((name.to_string(), u64::MAX, 0)),
+            }
+        }
+        out
+    }
+
+    /// 把自身复制到一个**确定在受限区外**的临时目录里跑一次命令行分支
+    /// （`--deploy-proxy` / `--remove-proxy`），把它的 stdout/stderr 原样取回来。
+    ///
+    /// 子进程不建窗口（`exec::run` 带 `CREATE_NO_WINDOW`），也不会被单实例锁挡住 ——
+    /// 那两个分支在锁之前就 `exit` 了。
+    ///
+    /// **不能直接用 `std::env::temp_dir()`**：实机踩过（v7.5.4）—— 某些 shell /
+    /// 构建脚本会把 `TEMP` 指到项目自己的工作目录里，于是「临时副本」又落回了那个
+    /// 受限目录，照样 `os error 5`。所以这里按候选根逐个试，谁先能跑通就用谁。
+    fn proxy_via_copy(
+        exe: &std::path::Path,
+        dir: &std::path::Path,
+        mode: &str,
+    ) -> Result<String, String> {
+        let dir_arg = dir.to_string_lossy().to_string();
+        let mut tried: Vec<String> = Vec::new();
+        let mut last_err = String::from("没有可用的临时目录");
+        for root in Self::proxy_copy_roots(exe) {
+            let stage = root.join("PitchConsole-padproxy");
+            match std::fs::create_dir_all(&stage) {
+                Ok(()) => {}
+                Err(e) => {
+                    tried.push(format!("{}（建目录失败：{e}）", stage.display()));
+                    last_err = format!("建临时目录 {} 失败：{e}", stage.display());
+                    continue;
+                }
+            }
+            let copy = stage.join("Ebot-r.exe");
+            if let Err(e) = std::fs::copy(exe, &copy) {
+                tried.push(format!("{}（复制失败：{e}）", copy.display()));
+                last_err = format!("把自身复制到 {} 失败：{e}", copy.display());
+                let _ = std::fs::remove_dir_all(&stage);
+                continue;
+            }
+            let program = copy.to_string_lossy().to_string();
+            let out = bot_sys::exec::run(
+                &program,
+                &[mode, &dir_arg],
+                std::time::Duration::from_secs(120),
+            );
+            let text = out.text.trim().to_string();
+            if out.status == 0 && !out.timed_out {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Ok(text);
+            }
+            last_err = if out.timed_out {
+                format!("临时副本超时（已读到的输出：{text}）")
+            } else if text.is_empty() {
+                format!("临时副本退出码 {}", out.status)
+            } else {
+                text
+            };
+            tried.push(format!("{}（{last_err}）", copy.display()));
+            let _ = std::fs::remove_dir_all(&stage);
+        }
+        Err(format!("{last_err}；已试过：{}", tried.join(" / ")))
+    }
+
+    /// 「临时副本」的候选落地根目录，按可信度排序：用户真正的 Local 临时目录在前，
+    /// 环境变量 `TEMP` 放最后（它可能被指到受限目录里）。
+    fn proxy_copy_roots(exe: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        let mut push = |p: std::path::PathBuf| {
+            if p.as_os_str().is_empty() || out.iter().any(|q| q == &p) {
+                return;
+            }
+            out.push(p);
+        };
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                push(std::path::PathBuf::from(local).join("Temp"));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                push(
+                    std::path::PathBuf::from(profile)
+                        .join("AppData")
+                        .join("Local")
+                        .join("Temp"),
+                );
+            }
+        }
+        push(std::path::PathBuf::from("C:\\Windows\\Temp"));
+        push(std::env::temp_dir());
+        if let Some(parent) = exe.parent() {
+            push(parent.to_path_buf());
+        }
+        out
+    }
+
+    /// 撤回投放：删两个 DLL 与 ini，有 `.bak` 就还原。
+    pub(crate) fn pad_remove_proxy(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.pad_target_dir() else {
+            self.set_pad_status(true, "没有可撤回的文件 —— 没找到游戏目录", cx);
+            return;
+        };
+        if !bot_sys::proxy::has_proxy(&target) {
+            self.set_pad_status(false, "没有可撤回的文件（该目录里没有 xinput1_3.dll）。", cx);
+            return;
+        }
+        let lines = bot_sys::proxy::remove(&target);
+        let denied = lines.iter().any(|l| bot_sys::proxy::is_access_denied(l));
+        let failed = lines.iter().any(|l| l.contains("失败"));
+        for line in &lines {
+            self.log(format!("[Info] {line}"));
+        }
+        if denied {
+            // 与投放同一条路：先自举到临时目录副本，不行再提权。
+            self.set_pad_status(
+                false,
+                "有文件删不掉 —— 正在用临时目录副本重试…",
+                cx,
+            );
+            self.pad_proxy_via_temp_copy(target, "--remove-proxy", cx);
+            return;
+        }
+        if failed {
+            // 删除动作本身没报权限错，但有条目失败：不能再说「已撤回」。
+            self.set_pad_status(
+                true,
+                format!("撤回未完成 —— 详见上面逐条结果（目录 {}）", target.display()),
+                cx,
+            );
+            return;
+        }
+        self.set_pad_status(false, format!("代理已撤回：{}", target.display()), cx);
+    }
+
+    /// 手动指定游戏目录（要选 `Binaries\Win64` 本身，不能选上层）。
+    ///
+    /// 对话框在后台线程弹（`SHBrowseForFolderW` 是模态的，会泵消息并重入 gpui），
+    /// 结果从 `pick_rx` 回到 `pump_events` 里处理。
+    pub(crate) fn pad_pick_dir(&mut self, cx: &mut Context<Self>) {
+        if self.pick_pending {
+            self.set_pad_status(true, "已经有一个选择对话框开着，先把它关掉", cx);
+            return;
+        }
+        self.pick_pending = true;
+        self.set_pad_status(false, "已打开目录选择框 —— 请选游戏本体的 Binaries\\Win64 目录", cx);
+        let tx = self.pick_tx.clone();
+        std::thread::spawn(move || {
+            let dir = bot_sys::shell::pick_folder("选择游戏 Binaries\\Win64 目录");
+            let _ = tx.send(dir);
+        });
+    }
+
+    /// 后台对话框回来之后的落地：校验目录里有没有游戏本体，再投放代理。
+    fn finish_pick_dir(&mut self, dir: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.pick_pending = false;
+        let Some(dir) = dir else {
+            self.set_pad_status(true, "已取消选择目录", cx);
+            return;
+        };
+        let has_exe = ["eFootball.exe", "eFootballOnline.exe"]
+            .iter()
+            .any(|n| dir.join(n).is_file());
+        if !has_exe {
+            self.set_pad_status(
+                true,
+                format!(
+                    "该目录里没有 eFootball.exe / eFootballOnline.exe，换个目录（要选 Binaries\\Win64 本身）：{}",
+                    dir.display()
+                ),
+                cx,
+            );
+            return;
+        }
+        self.set_pad_status(
+            false,
+            format!("已选定游戏目录：{} —— 正在投放代理…", dir.display()),
+            cx,
+        );
+        self.pad_deploy_proxy(Some(dir), cx);
+    }
+
+    /// 当前要投放的目标目录：优先游戏在跑时的真实映像目录，其次 Settings.exe 所在目录下找。
+    fn pad_target_dir(&self) -> Option<std::path::PathBuf> {
+        for intl in [self.region != ServerRegion::Cn, self.region == ServerRegion::Cn] {
+            let p = bot_sys::gamepath::profile(intl);
+            if bot_sys::gamepath::is_running(p) {
+                if let Some(b) = bot_sys::gamepath::game_bin_dir(p) {
+                    return Some(b);
+                }
+            }
+        }
+        for intl in [self.region != ServerRegion::Cn, self.region == ServerRegion::Cn] {
+            let p = bot_sys::gamepath::profile(intl);
+            if let Some(exe) = bot_sys::gamepath::locate_game_exe(p, None) {
+                if let Some(parent) = exe.parent() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        None
+    }
+
+    fn saved_settings_tool(&self, cx: &App, intl: bool) -> String {
+        let cfg = self.cfg(cx);
+        if intl {
+            cfg.GamePaths.IntlSettingsTool
+        } else {
+            cfg.GamePaths.CnSettingsTool
+        }
+    }
+
+    /// 定位成功后写回配置并落盘（正式版同样是「记住一次，之后不用游戏在运行」）。
+    fn remember_settings_tool(&mut self, intl: bool, path: &std::path::Path, cx: &mut Context<Self>) {
+        let text = path.to_string_lossy().into_owned();
+        let cfg = self.cfg(cx);
+        let same = if intl {
+            cfg.GamePaths.IntlSettingsTool == text
+        } else {
+            cfg.GamePaths.CnSettingsTool == text
+        };
+        if same {
+            return;
+        }
+        self.set_cfg(cx, |c| {
+            if intl {
+                c.GamePaths.IntlSettingsTool = text;
+            } else {
+                c.GamePaths.CnSettingsTool = text;
+            }
+        });
+    }
+
+    /// 是否深色主题。
+    pub fn dark(&self) -> bool {
+        self.dark
+    }
+
+    /// 某个页面的三级页签索引。
+    pub fn subtab(&self, mode: NavMode) -> usize {
+        self.sub_tabs[mode.index()]
+    }
+
+    /// 环境检测结果。
+    pub fn env_status(&self) -> EnvStatus {
+        self.env.clone()
+    }
+
+    /// 只读拿配置快照（`pages.rs` 里算显示文案用）。
+    pub fn cfg(&self, cx: &App) -> AppConfig {
+        self.settings.read_with(cx, |s, _| s.cfg.clone())
+    }
+
+    /// 切页面。
+    pub fn goto(&mut self, mode: NavMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        // 挂机页切到国服/国际服模块时，region 与二级页签下标强制同步到当前选中模块，
+        // 避免从首页/设置跳转过来时「二级页签高亮」与「模块正文内容」不一致。
+        if mode == NavMode::Game {
+            let cur = self.selected();
+            self.region = cur.server;
+            if let Some(ix) = nav::game_subtab_of(cur.server, cur.id) {
+                self.sub_tabs[NavMode::Game.index()] = ix;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 点顶栏一级页签：进该分区的入口页。
+    pub fn goto_section(&mut self, section: TopSection, cx: &mut Context<Self>) {
+        self.goto(NavMode::section_entry(section), cx);
+    }
+
+    /// 点左栏一条：Mode → 切页；Region → 切服并同步模块与二级页签；ParkTool → 窗口防卡死。
+    pub fn rail_click(&mut self, target: RailTarget, cx: &mut Context<Self>) {
+        match target {
+            RailTarget::Mode(m) => self.goto(m, cx),
+            RailTarget::Region(region) => {
+                let region_changed = self.region != region || self.selected().server != region;
+                self.region = region;
+                self.mode = NavMode::Game;
+                if region_changed {
+                    self.select_first_module();
+                } else if let Some(ix) = nav::game_subtab_of(region, self.selected_module.as_ref())
+                {
+                    self.sub_tabs[NavMode::Game.index()] = ix;
+                }
+                self.log(if region == ServerRegion::Cn {
+                    "已切到国服（网易·实况足球在线）"
+                } else {
+                    "已切到国际服（Steam PC 版）"
+                });
+                cx.notify();
+            }
+            RailTarget::ParkTool => {
+                // 正式版这里是「窗口防卡死」工具。这里做真事：把游戏窗口拉回屏幕内。
+                self.park_window(cx);
+            }
+        }
+    }
+
+    /// 跳转到「设置」指定子页签（0=防检测 / 1=画面与性能 / 2=手柄与输入 / 3=挂机与日志）。
+    pub fn goto_settings_tab(&mut self, subtab: usize, cx: &mut Context<Self>) {
+        self.goto(NavMode::Settings, cx);
+        self.set_subtab(subtab, cx);
+    }
+
+    /// 设三级页签。
+    ///
+    /// 挂机页的页签就是模块本身：点「周活动」必须真的切到周活动模块，
+    /// 否则五个页签的卡片标题、副标题、运行设置全都一样（用户报过这个问题）。
+    pub fn set_subtab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mode = self.mode;
+        let max = mode.subtabs_for(self.region).len();
+        if max == 0 {
+            return;
+        }
+        let index = index.min(max - 1);
+        self.sub_tabs[mode.index()] = index;
+        if mode == NavMode::Game {
+            if let Some(id) = nav::game_module_ids(self.region).get(index) {
+                self.select_module(id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 选模块（首页卡片 / 挂机页都走这里，无条件同步挂机页二级页签下标）。
+    pub fn select_module(&mut self, id: &str) {
+        if let Some(module) = catalog::find(id) {
+            self.selected_module = module.id.into();
+            self.region = module.server;
+            if let Some(ix) = nav::game_subtab_of(module.server, module.id) {
+                self.sub_tabs[NavMode::Game.index()] = ix;
+            }
+        }
+    }
+
+    /// 重新探测环境。
+    /// 手柄页的「重新检测」——**重查代理投放状态与游戏目录**，不是左栏那个环境检测。
+    ///
+    /// 这两件事容易混：左栏「环境检测」查的是 ViGEmBus 驱动 / OCR 模型 / 游戏窗口
+    /// 三件事，属于「能不能跑」；手柄页这一行查的是「代理投到哪个目录了、还在不在」，
+    /// 属于「投没投进去」。用户刚点完投放/撤回，要确认结果时会点这个按钮，
+    /// 这时候刷一行「手柄驱动 就绪 · OCR 就绪」毫无信息量。
+    ///
+    /// 目录探测本身不缓存（见 `pad_dir_status` 的注释），所以这里只需把结论写进日志
+    /// 并让界面重绘一次即可。
+    pub(crate) fn recheck_pad_dir(&mut self, cx: &mut Context<Self>) {
+        let exe_line = self.exe_dir_proxy_status();
+        let intl = self.pad_dir_status(cx, true);
+        let cn = self.pad_dir_status(cx, false);
+        self.log(format!("代理重新检测：{exe_line}"));
+        self.log(format!("  {intl}"));
+        self.log(format!("  {cn}"));
+        // 后端（ViGEmBus / 进程内代理）也一并报一句：切换后端后用户会顺手点这个按钮，
+        // 光看目录状态无法确认「现在到底用哪套」。
+        let game_running = bot_sys::gamepath::is_running(bot_sys::gamepath::profile(
+            self.region != ServerRegion::Cn,
+        ));
+        self.log(format!(
+            "  当前后端：{}（游戏{}）",
+            self.pad_backend_label(cx),
+            if game_running { "运行中" } else { "未运行" }
+        ));
+        self.set_pad_status(
+            false,
+            format!(
+                "重新检测完成：{exe_line} · {intl} · {cn}"
+            ),
+            cx,
+        );
+    }
+
+    /// 左栏「环境检测 → 重新检测」：驱动 / OCR / 游戏窗口。
+    pub fn recheck_env(&mut self, cx: &mut Context<Self>) {
+        self.env = probe_env();
+        self.log(format!(
+            "重新检测完成：手柄驱动 {} · OCR {} · 游戏窗口 {}",
+            if self.env.pad_ready { "就绪" } else { "缺失" },
+            if self.env.ocr_ready { "就绪" } else { "缺失" },
+            if self.env.game_found { "已找到" } else { "未启动" },
+        ));
+        cx.notify();
+    }
+
+    /// 由配置造一个事件推送状态机。
+    ///
+    /// 单独抽出来是因为 `--notify-selftest` 与单测也要用同一份构造逻辑；
+    /// 手抄一遍参数顺序极易把「合并分钟」和「摘要间隔」写反。
+    fn build_feed(n: &bot_core::config::NotifyConfig) -> bot_sys::notify_feed::Feed {
+        let target = bot_sys::notify::Target {
+            url: n.WebhookUrl.clone(),
+            instance: n.InstanceName.clone(),
+            on_stop: n.OnStop,
+            on_error: n.OnError,
+            on_match_done: n.OnMatchDone,
+            on_max_level: n.OnMaxLevel,
+            on_warn_log: n.OnWarnLog,
+            on_running_summary: n.OnRunningSummary,
+        };
+        bot_sys::notify_feed::Feed::new(
+            target,
+            n.MergeMinutes,
+            n.DailySendLimit,
+            n.SummaryIntervalMinutes,
+        )
+    }
+
+    /// 当前时刻，两套口径一起给：`ms` 用于算间隔（进程启动起算的单调毫秒），
+    /// `day` 用于判跨天重置配额（本地日序号）。
+    fn feed_moment(&self) -> bot_sys::notify_feed::Moment {
+        let ms = self
+            .feed_start
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let (y, mo, d, ..) = bot_sys::filelog::now_parts6();
+        // 日序号用「年 * 512 + 月 * 32 + 日」这种不重复的简单编码，
+        // 只为判「是不是同一天」，不需要真实历法值。
+        let day = (y as u32) * 512 + (mo as u32) * 32 + (d as u32);
+        bot_sys::notify_feed::Moment::new(ms, day)
+    }
+
+    /// 把一条 [`Outgoing`] 丢到后台线程真发。
+    ///
+    /// 不在此处等结果：HTTP 超时 8 秒，等就把界面卡住了。成功失败都回日志。
+    fn dispatch_notify(&self, msg: bot_sys::notify_feed::Outgoing) {
+        let target = self.feed_target();
+        let tx = self.bg_tx.clone();
+        let kind_label = msg.kind.label();
+        std::thread::spawn(move || {
+            let line = match bot_sys::notify::send(&target, msg.kind, &msg.title, &msg.body) {
+                Ok(bot_sys::notify::Sent::Ok(code)) => {
+                    format!("[Info] 推送已发出（{kind_label}，HTTP {code}）")
+                }
+                Ok(bot_sys::notify::Sent::Skipped(why)) => {
+                    format!("[Info] 推送跳过（{kind_label}）：{why}")
+                }
+                Err(e) => format!("[Warn] 推送失败（{kind_label}）：{e}"),
+            };
+            let _ = tx.send(line);
+        });
+    }
+
+    /// 状态机内部只存了一份 `Target`，取出来给发送线程用。
+    fn feed_target(&self) -> bot_sys::notify::Target {
+        self.feed.target().clone()
+    }
+
+    /// 心跳：每 250ms 由 ticker 调用一次，但真正干活最多 20 秒一次
+    /// （与正式版 `WeChatFeed` 的定时器周期一致——合并窗口以分钟计，
+    /// 更密的心跳只是白烧 CPU）。
+    pub(crate) fn pump_notify(&mut self, cx: &mut Context<Self>) {
+        if !self.feed.is_active() {
+            return;
+        }
+        let now_ms = self.feed_moment().ms;
+        if now_ms.saturating_sub(self.feed_tick_ms) < 20_000 {
+            return;
+        }
+        self.feed_tick_ms = now_ms;
+
+        let summary = format!(
+            "已完成 {} 场（关键 {}）· 用时 {} 秒",
+            self.engine_matches, self.engine_key_matches, self.engine_elapsed
+        );
+        let moment = self.feed_moment();
+        let out = self.feed.flush_due(moment, Some(&summary));
+        for m in out {
+            self.dispatch_notify(m);
+        }
+        if let Some(warn) = self.feed.take_quota_warning() {
+            self.log(format!("[Warn] {warn}"));
+            cx.notify();
+        }
+    }
+
+    /// 「测试发送」：真发一条推送，不在主线程上发。
+    ///    /// 走后台线程的原因见 `bg_tx` 的注释：HTTP 超时 8 秒，同步发会把窗口卡死。
+    pub(crate) fn notify_test(&mut self, cx: &mut Context<Self>) {
+        let n = self.cfg(cx).Notify;
+        if n.WebhookUrl.trim().is_empty() {
+            self.log("[Warn] 测试发送：还没填 Webhook URL");
+            cx.notify();
+            return;
+        }
+        let target = bot_sys::notify::Target {
+            url: n.WebhookUrl.clone(),
+            instance: n.InstanceName.clone(),
+            on_stop: n.OnStop,
+            on_error: n.OnError,
+            on_match_done: n.OnMatchDone,
+            on_max_level: n.OnMaxLevel,
+            on_warn_log: n.OnWarnLog,
+            on_running_summary: n.OnRunningSummary,
+        };
+        let tx = self.bg_tx.clone();
+        let host = match bot_sys::http::host_of(&n.WebhookUrl) {
+            Some(h) => h,
+            None => n.WebhookUrl.clone(),
+        };
+        self.log(format!("[Info] 测试发送 → {host} …"));
+        cx.notify();
+        // join 不能要：这里必须立刻返回，否则界面还是卡 8 秒。
+        std::thread::spawn(move || {
+            let msg = match bot_sys::notify::send(
+                &target,
+                bot_sys::notify::NotifyKind::Test,
+                "eFootballBot 测试消息",
+                "如果你看到这条，说明推送通道已接通",
+            ) {
+                Ok(bot_sys::notify::Sent::Ok(code)) => {
+                    format!("[Info] 测试发送成功（HTTP {code}）")
+                }
+                Ok(bot_sys::notify::Sent::Skipped(why)) => {
+                    format!("[Warn] 测试发送跳过：{why}")
+                }
+                Err(e) => format!("[Error] 测试发送失败：{e}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// 「检查更新」：主源清单优先、GitHub 兜底，全在后台线程跑。
+    ///
+    /// 只检查不下载：替换正在运行的 exe 要独立更新器进程，那是另一件事。
+    /// 这里把「有没有新版本、从哪下、校验值是多少」查清楚写进日志，
+    /// 用户点「立即更新」时才有真实信息可依据，而不是一个永远灰色的按钮。
+    pub(crate) fn check_update(&mut self, cx: &mut Context<Self>) {
+        let u = self.cfg(cx).Update;
+        let opts = bot_sys::update::CheckOptions {
+            repository: if u.Repository.trim().is_empty() {
+                bot_sys::update::DEFAULT_REPOSITORY.to_string()
+            } else {
+                u.Repository.trim().to_string()
+            },
+            primary_base_url: if u.PrimaryBaseUrl.trim().is_empty() {
+                bot_sys::update::BUILTIN_PRIMARY_BASE_URL.to_string()
+            } else {
+                u.PrimaryBaseUrl.trim().to_string()
+            },
+            include_prerelease: u.IncludePrerelease,
+            default_mirror: Some(
+                bot_sys::update::MIRROR_PREFIXES
+                    [self.pick_ix("pick-gh-mirror", 0).min(bot_sys::update::MIRROR_PREFIXES.len() - 1)]
+                    .to_string(),
+            ),
+        };
+        let current = APP_VERSION.trim_start_matches('v').to_string();
+        let tx = self.bg_tx.clone();
+        // 检查结果要留给「立即更新」用：下载来源 / 体积 / SHA256 全以这次检查为准，
+        // 不重新查一遍、也不让按钮自己猜。
+        let pending = self.pending_update.clone();
+        self.log(format!(
+            "[Info] 检查更新 → {}（当前 {APP_VERSION}{}）…",
+            opts.repository,
+            if opts.include_prerelease { "，含测试版" } else { "" }
+        ));
+        cx.notify();
+        std::thread::spawn(move || {
+            let msg = match bot_sys::update::check(&opts, &current) {
+                bot_sys::update::Check::UpToDate(what) => {
+                    if let Ok(mut slot) = pending.lock() {
+                        *slot = None;
+                    }
+                    format!("[Info] {what}")
+                }
+                bot_sys::update::Check::Available(info) => {
+                    let mb = if info.total_bytes > 0 {
+                        format!("，{:.1} MB", info.total_bytes as f64 / 1_048_576.0)
+                    } else {
+                        String::new()
+                    };
+                    let hash = if info.expected_sha256.is_some() {
+                        "，有 SHA256"
+                    } else {
+                        "，无 SHA256（旧版发版）"
+                    };
+                    let delta_note = if !info.delta_urls.is_empty() && info.delta_bytes > 0 {
+                        format!("，支持差量补丁 {:.1} MB", info.delta_bytes as f64 / 1_048_576.0)
+                    } else {
+                        String::new()
+                    };
+                    let line = format!(
+                        "[Info] 发现新版本 {}（{}{mb}{delta_note}{hash}）· {} 个下载来源",
+                        info.name,
+                        if info.single_executable { "裸 exe" } else { "zip 包" },
+                        info.urls.len()
+                    );
+                    // 检查结果要留着给「立即更新」用：不重新查一遍，也不信任按钮回包里
+                    // 的任何东西 —— 下载来源、体积、SHA256 全部以这次检查为准。
+                    if let Ok(mut slot) = pending.lock() {
+                        *slot = Some(info.clone());
+                    }
+                    line
+                }
+                bot_sys::update::Check::Error(e) => format!("[Error] 检查更新失败：{e}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// 「立即更新」：下载 → 校验 → 原子交换 → 起新实例 → 本进程退出。
+    ///
+    /// 与正式版 `UpdateApplier.ApplyAsync` 同流程，但砍掉差量补丁（Rust 侧的
+    /// `deltapatch` 是给模型包用的，exe 的补丁链还没接）。差量只加速、不承担正确性，
+    /// 少了它最坏就是多下 100 MB。
+    pub(crate) fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_busy {
+            self.log("[Warn] 更新正在进行，请等它结束");
+            cx.notify();
+            return;
+        }
+        let info = match self.pending_update.lock().ok().and_then(|mut s| s.take()) {
+            Some(i) => i,
+            None => {
+                // 没先点「检查更新」就直接点「立即更新」：说明用户不知道要先查。
+                // 直接替他查一遍，而不是报「没有可用的更新包」这种废话说。
+                self.log("[Info] 还没检查过更新，先查一遍…");
+                self.check_update(cx);
+                return;
+            }
+        };
+
+        self.update_busy = true;
+        self.update_status = format!("准备下载 v{}…", info.version);
+        let tx = self.update_tx.clone();
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.update_busy = false;
+                self.log(format!("[Error] 更新失败：取不到当前 exe 路径（{e}）"));
+                cx.notify();
+                return;
+            }
+        };
+        let temp = self.exe_dir.join("data-beta").join("tmp").join("update");
+        let host = info
+            .urls
+            .first()
+            .and_then(|u| bot_sys::http::host_of(u))
+            .unwrap_or_else(|| "?".into());
+        self.log(format!(
+            "[Info] 开始下载 v{}（来源 {host}，约 {:.1} MB，{} 个候选地址）",
+            info.version,
+            info.total_bytes as f64 / 1_048_576.0,
+            info.urls.len()
+        ));
+        cx.notify();
+
+        std::thread::spawn(move || {
+            let result = download_and_apply(&info, &exe, &temp, &tx, true);
+            // 结论只走 tx：pct 100 记「失败」、255 记「就位并退出」。
+            // 再往 bg 发一份就会在运行日志里出现两条一模一样的结论。
+            let (code, text) = match result {
+                Ok(note) => (255, note),
+                Err(e) => (100, format!("[Error] 更新失败：{e}")),
+            };
+            let _ = tx.send((code, text));
+        });
+    }
+
+    /// 「下载内核」：镜像链逐个试，成功即装到 `<data>/fastgithub/FastGithub.exe`。
+    ///
+    /// 38 MB 的包 + 5 个候选地址，串行最坏要几分钟，必须后台跑；进度走
+    /// `kernel_tx` 回主线程，界面里只显示当前在做什么，不画进度条。
+    pub(crate) fn download_kernel(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir();
+        if self.kernel_busy {
+            self.log("[Info] 内核正在下载中，请稍候");
+            return;
+        }
+        if bot_sys::kernel::is_installed(&data_dir) {
+            let bytes = bot_sys::kernel::installed_bytes(&data_dir).unwrap_or(0);
+            self.log(format!(
+                "[Info] 内核已安装（{}，{:.1} MB），重新下载会覆盖",
+                bot_sys::kernel::exe_path(&data_dir).display(),
+                bytes as f64 / 1_048_576.0
+            ));
+        }
+
+        self.kernel_busy = true;
+        self.kernel_status = format!(
+            "正在准备下载 FastGithub {}（约 38 MB，{} 个通道）…",
+            bot_sys::kernel::VERSION,
+            bot_sys::update::MIRROR_PREFIXES.len() + 1
+        );
+        cx.notify();
+
+        let tx = self.kernel_tx.clone();
+        let data_dir2 = data_dir.clone();
+        let mirror = bot_sys::update::MIRROR_PREFIXES
+            [self.pick_ix("pick-gh-mirror", 0).min(bot_sys::update::MIRROR_PREFIXES.len() - 1)]
+        .to_string();
+
+        std::thread::spawn(move || {
+            let r = bot_sys::kernel::download(&data_dir2, Some(&mirror), &mut |line| {
+                let _ = tx.send(line);
+            });
+            let note = match r {
+                Ok(p) => format!("[OK] 内核已就绪：{}", p.display()),
+                Err(e) => format!("[Error] 内核下载失败：{e}"),
+            };
+            let _ = tx.send(note);
+        });
+    }
+
+    /// 走正常退出流程：存配置 → 停引擎 → 收预览 → 让 gpui 退出。
+    ///
+    /// 为什么不能直接 `std::process::exit`：引擎线程退出时会 `restore_all` 把手柄
+    /// 接管还原，硬退会让物理手柄永久停留在「被禁用」状态。
+    pub(crate) fn shutdown_and_exit(&mut self, cx: &mut Context<Self>) {
+        self.log("[Info] 新版本已就位，正在退出以便接管…");
+        self.persist_config(cx);
+        self.engine.shutdown();
+        if let Some(mut cap) = self.preview_cap.take() {
+            cap.stop();
+        }
+        // 给引擎线程 1.5 秒收尾（恢复手柄），然后退。用户看到的是「正在退出」。
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            final_cleanup();
+            std::process::exit(0);
+        });
+        cx.notify();
+    }
+
+    /// 「镜像测速」：并发探所有镜像 + 直连，结果按耗时排序写日志。
+    ///
+    /// 串行最坏 5 × 8 秒 = 40 秒，用户会以为卡死，所以必须并发 + 后台线程。
+    pub(crate) fn probe_mirrors(&mut self, cx: &mut Context<Self>) {
+        let chosen = bot_sys::update::MIRROR_PREFIXES
+            [self.pick_ix("pick-gh-mirror", 0).min(bot_sys::update::MIRROR_PREFIXES.len() - 1)]
+        .to_string();
+        let tx = self.bg_tx.clone();
+        self.log(format!("[Info] 镜像测速：并发探 {} 条线路（含 GitHub 直连）…", bot_sys::update::MIRROR_PREFIXES.len() + 1));
+        cx.notify();
+        std::thread::spawn(move || {
+            let results = bot_sys::update::probe_mirrors(Some(&chosen));
+            let mut lines = vec!["[Info] 镜像测速结果（快 → 慢）：".to_string()];
+            for r in &results {
+                lines.push(format!("    {}", r.summary()));
+            }
+            match results.first() {
+                Some(best) if best.ok() => {
+                    lines.push(format!("  最快：{}", best.summary()));
+                }
+                _ => lines.push("[Warn] 全部线路都不通，检查网络或代理".to_string()),
+            }
+            let _ = tx.send(lines.join("\n"));
+        });
+    }
+
+    /// 「设为默认镜像」：把当前下拉选中的镜像记住并落盘。
+    ///
+    /// 正式版把默认镜像写在内核自己的 `mirror.txt`，这里还留在界面状态里——
+    /// 挂机自身不用镜像，只有更新/内核下载用，等内核移植时再一起落盘。
+    pub(crate) fn set_default_mirror(&mut self, cx: &mut Context<Self>) {
+        let ix = self.pick_ix("pick-gh-mirror", 0);
+        let prefix = bot_sys::update::MIRROR_PREFIXES[ix.min(bot_sys::update::MIRROR_PREFIXES.len() - 1)];
+        self.log(format!("[Info] 默认镜像已设为 {prefix}（更新下载优先走它）"));
+        cx.notify();
+    }
+
+    /// 「测量全部」：并发探所有服务器，失败不重试（用户点一次就是想知道当下能不能连）。
+    ///
+    /// 为什么要并发 + 后台线程：16 台 × 1.5 秒超时 = 24 秒串行，窗口会被冻住。
+    /// 并发上限与正式版 `SemaphoreSlim(16)` 对齐。
+    pub(crate) fn measure_networks(&mut self, cx: &mut Context<Self>) {
+        if self.net_measuring {
+            self.log("[Info] 网络测量：上一轮还在跑，等它结束");
+            cx.notify();
+            return;
+        }
+        self.net_measuring = true;
+        let tx = self.net_tx.clone();
+        let log = self.bg_tx.clone();
+        let extra = self.net_extra.clone();
+        let seeds = bot_sys::servers::seed_servers();
+        let total = seeds.len() + extra.len();
+        self.log(format!(
+            "[Info] 网络测量：并发探 {total} 个服务器（游戏服 ICMP / 更新与候选服 TCP）…",
+        ));
+        cx.notify();
+        std::thread::spawn(move || {
+            let mut rows: Vec<(String, bot_sys::netprobe::Method)> = seeds
+                .iter()
+                .map(|s| {
+                    let m = if s.use_icmp {
+                        bot_sys::netprobe::Method::Icmp
+                    } else {
+                        bot_sys::netprobe::Method::Tcp(s.port)
+                    };
+                    (s.ip.clone(), m)
+                })
+                .collect();
+            for (_, host, is_game) in extra.iter() {
+                rows.push((
+                    host.clone(),
+                    bot_sys::netprobe::Method::for_kind(*is_game),
+                ));
+            }
+            let mut table: Vec<Option<u32>> = vec![None; rows.len()];
+            // 每批 32 并发，155 台服务器约 5~7 秒完成
+            for (base, chunk) in rows.chunks(32).enumerate() {
+                let mut handles = Vec::new();
+                for (j, (ip, method)) in chunk.iter().enumerate() {
+                    let ip = ip.clone();
+                    let method = *method;
+                    handles.push((
+                        base * 32 + j,
+                        std::thread::spawn(move || {
+                            let probe = bot_sys::netprobe::Probe::new("", &ip, method);
+                            probe.run(1200).0.ms()
+                        }),
+                    ));
+                }
+                for (idx, h) in handles {
+                    if idx < table.len() {
+                        table[idx] = h.join().unwrap_or(None);
+                    }
+                }
+            }
+            let reachable = table.iter().filter(|x| x.is_some()).count();
+            let best = table.iter().flatten().min().copied();
+            let _ = log.send(format!(
+                "[Info] 网络测量完成：可达 {reachable}/{} 台{}",
+                table.len(),
+                match best {
+                    Some(ms) => format!("，最快 {ms} ms"),
+                    None => "，全部无响应（检查网络 / 代理 / 防火墙）".to_string(),
+                }
+            ));
+            let _ = tx.send(table);
+        });
+    }
+
+    /// 取消测量：没有真的中断在跑的线程（TCP 建连无法从外部打断），
+    /// 只是不再等结果 —— 所以这里如实说明，而不是假装取消了。
+    pub(crate) fn cancel_measure(&mut self, cx: &mut Context<Self>) {
+        if !self.net_measuring {
+            self.log("[Info] 取消测量：当前没有正在进行的测量");
+        } else {
+            self.log("[Warn] 测量进行中：单台超时 1.2 秒，32 并发分批跑完后自动刷新");
+        }
+        cx.notify();
+    }
+
+    /// 表格的完整行：内置 155 台清单 + 用户添加的。返回 `(名称, 主机, 类型)`。
+    pub(crate) fn net_all_rows(&self) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = bot_sys::servers::seed_servers()
+            .iter()
+            .map(|s| (s.label.clone(), s.ip.clone(), s.kind.clone()))
+            .collect();
+        for (host, ip, is_game) in self.net_extra.iter() {
+            out.push((
+                host.clone(),
+                ip.clone(),
+                if *is_game { "游戏服" } else { "自定义" }.to_string(),
+            ));
+        }
+        out
+    }
+
+    /// 点击表头切换排序列 / 升降序。
+    pub(crate) fn toggle_net_sort(&mut self, col: usize, cx: &mut Context<Self>) {
+        if self.net_sort_col == col {
+            self.net_sort_asc = !self.net_sort_asc;
+        } else {
+            self.net_sort_col = col;
+            self.net_sort_asc = true;
+        }
+        cx.notify();
+    }
+
+    fn save_net_custom(&self) {
+        let path = self.exe_dir.join("data-beta").join("network-custom.json");
+        let hosts: Vec<String> = self.net_extra.iter().map(|(_, h, _)| h.clone()).collect();
+        bot_sys::servers::save_custom_targets(&path, &hosts);
+    }
+
+    /// 「添加 IP / 域名」：接受 IP、域名，`域名:端口` 不处理（探测方法由类型决定）。
+    ///
+    /// 只做**格式层面**的校验（非空、无空格、不是明显乱码），能不能连上交给测量。
+    /// 用户想加一台连不上的服务器是合法需求（比如想知道「这台是不是真的挂了」）。
+    pub(crate) fn add_net_target(&mut self, cx: &mut Context<Self>) {
+        let raw = self.ui_text_of("Net.NewTarget", "").trim().to_string();
+        if raw.is_empty() {
+            self.log("[Warn] 添加监测目标：先在上面输入 IP 或域名");
+            cx.notify();
+            return;
+        }
+        if raw.chars().any(|c| c.is_whitespace()) || raw.contains('/') {
+            self.log(format!("[Warn] 添加监测目标：`{raw}` 格式不对（只填 IP 或域名，别带空格 / 路径）"));
+            cx.notify();
+            return;
+        }
+        if self
+            .net_all_rows()
+            .iter()
+            .any(|(_, host, _)| host.eq_ignore_ascii_case(&raw))
+        {
+            self.log(format!("[Warn] 添加监测目标：`{raw}` 已经在列表里了"));
+            cx.notify();
+            return;
+        }
+        // 手动加的一律按候选服（TCP 443）探：游戏服的 ICMP 端口 5735 只对官方服务器有意义，
+        // 用户自己填的目标用 TCP 反而更有参考价值（能连上就说明主机活着）。
+        self.net_extra.push((raw.clone(), raw.clone(), false));
+        self.net_latency.push(None);
+        self.save_net_custom();
+        self.set_ui_text("Net.NewTarget", String::new(), cx);
+        self.log(format!("[Info] 已添加监测目标：{raw}（已持久化，点「测量全部」测延迟）"));
+        cx.notify();
+    }
+
+    /// 「移除选中」：只删用户添加的项，内置清单是只读的。
+    pub(crate) fn remove_net_target(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.net_selected else {
+            self.log("[Warn] 移除选中：先点一行把它选中");
+            cx.notify();
+            return;
+        };
+        let builtin = bot_sys::servers::seed_servers().len();
+        if ix < builtin {
+            self.log(format!(
+                "[Warn] 移除选中：第 {} 行是内置清单（只读），只能删自己添加的",
+                ix + 1
+            ));
+            cx.notify();
+            return;
+        }
+        let extra_ix = ix - builtin;
+        if extra_ix >= self.net_extra.len() {
+            self.log("[Warn] 移除选中：行号已失效（列表变过），重新点一行");
+            self.net_selected = None;
+            cx.notify();
+            return;
+        }
+        let (name, _, _) = self.net_extra.remove(extra_ix);
+        if ix < self.net_latency.len() {
+            self.net_latency.remove(ix);
+        }
+        self.save_net_custom();
+        self.net_selected = None;
+        self.log(format!("[Info] 已移除监测目标：{name}"));
+        cx.notify();
+    }
+
+    /// 点表格某行：选中（正式版同一行为）。
+    pub(crate) fn select_net_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.net_selected = Some(ix);
+        cx.notify();
+    }
+
+    /// 未移植动作的统一出口：**明确告诉用户没做**，而不是点了没反应。
+    ///
+    /// 之前按钮根本没挂 `on_click`，用户点下去毫无反馈——那是最差的一种「假界面」。
+    /// 现在哪怕功能没实现，也在运行日志里写清楚是哪一项、缺什么。
+    /// 单步排障：暂停态让引擎强行走一拍（观察 + 决策），随后继续暂停。
+    ///
+    /// 三个拒绝场景都要说清理由，不能只写「无法执行」——
+    /// 用户点这个按钮就是为了知道「为什么它不动」。
+    pub(crate) fn dev_step(&mut self, cx: &mut Context<Self>) {
+        let state = self.runtime.snapshot().state;
+        if !self.engine.is_connected() {
+            self.log("[Info] 单步：当前没有运行中的挂机。");
+            cx.notify();
+            return;
+        }
+        match state {
+            RunState::Paused => {}
+            RunState::Running => {
+                self.log("[Info] 单步：请先暂停（单步只用于暂停状态下看一拍）。");
+                cx.notify();
+                return;
+            }
+            _ => {
+                self.log("[Info] 单步：当前没有运行中的挂机。");
+                cx.notify();
+                return;
+            }
+        }
+        if self.engine.send(Msg::cmd_step()) {
+            self.log("[Info] 单步：已请求执行一拍。");
+        } else {
+            self.log("[Error] 单步命令发送失败：引擎线程不可用");
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn action_stub(&mut self, what: &str, detail: &str, cx: &mut Context<Self>) {
+        self.log(format!("[Info] {what}：{detail}"));
+        cx.notify();
+    }
+
+    /// 是否正在跑训练帧采集（开发页按钮文案与置灰用）。
+    pub fn collecting_frames(&self) -> bool {
+        self.selected_module.as_ref() == ids::INTL_TRAIN_FRAMES
+            && self.runtime.snapshot().state != RunState::Idle
+    }
+
+    /// 开发页「开始自动采集」：切到训练帧采集模块并启动。
+    ///
+    /// 为什么不能直接改 `selected_module` 就开跑：`module_id` 只在
+    /// `LocalEngine::start` 里读一次，引擎线程里的那个 `Scenario` 之后不会变。
+    /// 想换模块只能把线程收掉重建 —— 这里先 `shutdown()` 就是干这个。
+    pub(crate) fn dev_collect_start(&mut self, cx: &mut Context<Self>) {
+        let state = self.runtime.snapshot().state;
+        if state != RunState::Idle {
+            self.log("[Info] 训练帧采集：当前有挂机在跑，先停下来再开始采集。");
+            cx.notify();
+            return;
+        }
+
+        if self.engine.is_connected() {
+            self.engine.send(Msg::cmd_stop());
+            self.engine.shutdown();
+            for line in self.engine.drain_log() {
+                self.log(line);
+            }
+        }
+
+        self.select_module(ids::INTL_TRAIN_FRAMES);
+        self.log(
+            "[Info] 训练帧采集：开始自动导航，采集 主菜单 / 比赛选择页 / 我的联赛 / 锦标赛 / 周活动 五页各一张。",
+        );
+        self.start(cx);
+        cx.notify();
+    }
+
+    /// 开发页「立即停止」。
+    pub(crate) fn dev_collect_stop(&mut self, cx: &mut Context<Self>) {
+        if self.runtime.snapshot().state == RunState::Idle {
+            self.log("[Info] 停止采集：当前没有正在进行的采集。");
+            cx.notify();
+            return;
+        }
+        self.log("[Info] 训练帧采集：已请求停止。");
+        self.stop(cx);
+    }
+
+    /// 把日志写进系统剪贴板。
+    pub(crate) fn copy_logs(&mut self, cx: &mut Context<Self>) {
+        let text = self.logs_joined();
+        let n = self.logs.len();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.log(format!("已复制 {n} 行日志到剪贴板"));
+        cx.notify();
+    }
+
+    /// 把「阻塞的 shell 激活」丢到后台线程。
+    ///
+    /// ## 为什么必须后台（这是一次真实闪退的根因）
+    ///
+    /// `ShellExecuteW` 起 `steam://rungameid/…` 走的是 shell 的 DDE/COM 激活，
+    /// 它是**同步且会泵 Windows 消息**的。在主线程里调用，等于让 gpui 的事件分发
+    /// 重入一遍：外层持有 `App` 的 RefCell 借用，内层再 `borrow_mut()` 就直接 panic
+    /// —— 实测 panic 位置 `gpui-ce-0.3.0/src/app/async_context.rs:102:27`，
+    /// 消息 `RefCell already borrowed`（`update_entity` 里的 `app.borrow_mut()`）。
+    ///
+    /// release 配置是 `panic = "abort"`，所以这个 panic 表现为 Windows 事件日志里的
+    /// `0xc0000409 / BEX64 / P9:7`（`FAST_FAIL_FATAL_APP_EXIT`），用户看到的是
+    /// 「点了『快速打开游戏』就系统卡死、程序闪退」——Steam 冷启动那几秒正是卡死，
+    /// 卡死结束时 panic 已经把进程带走。
+    ///
+    /// 顺带的好处：Steam 冷启动要几十秒，后台起不会让窗口变「未响应」。
+    fn shell_bg<F>(&self, what: &'static str, f: F)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let msg = match f() {
+                Ok(detail) => detail,
+                Err(e) => format!("[{e}] {what}失败"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// 在资源管理器里打开一个目录（不存在就退到上一级已有的目录）。
+    pub(crate) fn open_folder(&mut self, dir: &std::path::Path, what: &str, cx: &mut Context<Self>) {
+        let mut target = dir.to_path_buf();
+        while !target.exists() {
+            match target.parent() {
+                Some(p) => target = p.to_path_buf(),
+                None => {
+                    self.log(format!("[Warn] {what}：目录不存在（{}）", dir.display()));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        // explorer.exe 也要后台起：它会同步做 COM 初始化，走 UI 线程同样有重入风险。
+        let label = what.to_string();
+        let shown = target.display().to_string();
+        self.shell_bg("打开目录", move || {
+            std::process::Command::new("explorer.exe")
+                .arg(&target)
+                .spawn()
+                .map(|_| format!("已打开 {label}：{shown}"))
+                .map_err(|e| e.to_string())
+        });
+        cx.notify();
+    }
+
+    /// 右栏折叠/展开（挂机页右上角 `>` / `<`）。
+    pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
+        // 挂机页与设置类页面各有自己的展开状态：官方截图里挂机页右栏是展开的、
+        // 设置类是折叠的，用一个字段会在切页时把两种默认值互相污染。
+        if self.mode.right_column() == nav::RightColumn::Full {
+            self.right_open = !self.right_open;
+        } else {
+            self.side_open = !self.side_open;
+        }
+        cx.notify();
+    }
+
+    /// 换上新的一帧预览。
+    ///
+    /// **必须走这里，不能直接给 `self.preview` 赋值**：新帧要顺手转成
+    /// `RenderImage` 并缓存，旧图要登记到 `preview_image_stale` 等下一次
+    /// `render` 里用 `Window::drop_image` 摘掉 atlas 纹理。
+    /// 少这一步 → atlas 里每帧留一份整帧纹理，挂机越久显存越满。
+    fn set_preview_frame(&mut self, bgra: Vec<u8>, w: u32, h: u32) {
+        let frame = right_panel::PreviewFrame {
+            width: w,
+            height: h,
+            bgra,
+        };
+        let new_image = right_panel::preview_to_image(&frame);
+        if let Some(old) = std::mem::replace(&mut self.preview_image, new_image) {
+            self.preview_image_stale.push(old);
+        }
+        self.preview = Some(frame);
+    }
+
+    /// 清掉预览图（关预览 / 切到 DWM 接管时）。
+    fn clear_preview_frame(&mut self) {
+        self.preview = None;
+        if let Some(old) = self.preview_image.take() {
+            self.preview_image_stale.push(old);
+        }
+    }
+
+    /// 把 `preview_image_stale` 里攒下的旧纹理从 atlas 摘掉。
+    ///
+    /// 只有拿到 `&mut Window` 的地方能调（`drop_image` 需要 window 才能清
+    /// 当前窗口那一份），所以放在 `render` 开头跑。
+    fn flush_stale_preview_images(&mut self, window: &mut Window) {
+        if self.preview_image_stale.is_empty() {
+            return;
+        }
+        for old in std::mem::take(&mut self.preview_image_stale) {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    /// DWM 缩略图的一拍：注册 / 摆放 / 自检 / 回退。
+    ///
+    /// 对齐正式版 `MainWindow.Preview.cs` 的 `TryStartDwmPreview` +
+    /// `UpdateDwmPlacement` 两段逻辑，节拍挂在 250ms 的 ticker 上。
+    fn tick_dwm_preview(&mut self) {
+        let dest = self.self_hwnd.get();
+        // 主窗口句柄要等首帧 canvas paint 之后才有。
+        if dest == 0 {
+            return;
+        }
+
+        // 游戏窗口句柄每拍探一次，**放在 `visible` / `dwm_rect` 两道早退之前**：
+        // 那两道在页面切走、右栏折叠时会命中，而 `ensure_preview_capture()`
+        // 要用这个值起帧流抓帧线程 —— 停在旧值上就会拿一个已经失效的句柄去建
+        // WGC，线程建不起来又每拍重建。
+        let src = find_game_window_for(Some(self.region)).unwrap_or(0);
+        self.game_hwnd = src;
+
+        // 是否应该显示：预览开关 + 右栏此刻真的是展开的。
+        // 三态各用各的开关（`right_open` 管挂机页，`side_open` 管设置类页面），
+        // 混用会出现「点了折叠但缩略图还浮在那里」。
+        let visible = self.preview_on
+            && match self.mode.right_column() {
+                nav::RightColumn::Hidden => false,
+                nav::RightColumn::Full => self.right_open,
+                nav::RightColumn::Collapsed => self.side_open,
+            };
+
+        if !visible {
+            self.dwm.hide();
+            self.dwm_active = false;
+            return;
+        }
+        let Some(rect) = self.dwm_rect.get() else {
+            // 布局还没跑（刚切页/刚展开），这一拍不动。
+            return;
+        };
+
+        // 源窗口还找得到吗？（上面已经探过并存进 `game_hwnd`）
+        let src = self.game_hwnd;
+
+        // ── 游戏被关掉（或从来没起来）──────────────────────────────
+        //
+        // 这是「关上游戏、预览没关，日志就无限跳」的那条路：缩略图注册时的源
+        // 句柄已经失效，但 `PreviewHost` 仍然 `is_attached()`，于是每一拍都进
+        // `place()` → `source_alive()` 失败 → 计数 → `Lost` → 打日志 →
+        // 250ms 后再来一遍，一秒四条，一直刷到用户手动关预览为止。
+        //
+        // 正确处理是**把缩略图注销掉**（`PreviewHost` 换成全新的，旧的在 Drop
+        // 里 `DwmUnregisterThumbnail`），然后把这个会话标成失败并只打一条。
+        // 之后靠 `dwm_failed` 锁住，不再每拍重试；游戏重新起来（`src != 0`）
+        // 立刻清标记，不等退避到期 —— 用户重开游戏就该马上恢复画面。
+        if src == 0 {
+            if self.dwm.is_attached() {
+                self.dwm = dwm_preview::PreviewHost::new();
+            }
+            self.dwm_active = false;
+            if !self.dwm_failed {
+                self.dwm_failed = true;
+                self.dwm_retry_ms = 0;
+                self.dwm_lost_logged = true;
+                self.log("[Info] 未找到游戏窗口，实时预览已暂停（重新打开游戏后自动恢复）");
+            }
+            return;
+        }
+
+        // 失败过就退避 3 秒再试，别每拍重走一遍。
+        //
+        // 注意条件**不能**再带 `!self.dwm.is_attached()`：进入 `Lost` 之后缩略图
+        // 仍然注册着（只 hide、不 unregister），带上这个条件等于退避永远不生效，
+        // 实测 70 秒刷了 268 条日志。
+        let now = self.self_hwnd_ms();
+        if self.dwm_failed && now < self.dwm_retry_ms {
+            return;
+        }
+        if self.dwm_failed {
+            // 退避到期：清掉累计的 unhealthy（否则下一拍立刻又判 Lost，
+            // 永远出不来），允许真正重试一次。
+            self.dwm.reset_health();
+            self.dwm_failed = false;
+        }
+
+        // 源窗口换了（游戏重启）就重注册。
+        if !self.dwm.is_attached() || self.dwm.source_handle() != src {
+            match self.dwm.attach(dest, src) {
+                Ok(()) => {
+                    self.dwm_failed = false;
+                    self.dwm_active = true;
+                    self.dwm_lost_logged = false;
+                    self.log(format!(
+                        "[Info] 实时画面已开启（DWM 缩略图，源 #0x{src:X}）"
+                    ));
+                    // DWM 接管后帧流线程没有意义了，收掉省一份 WGC 会话。
+                    if let Some(mut cap) = self.preview_cap.take() {
+                        cap.stop();
+                    }
+                }
+                Err(e) => {
+                    self.dwm_failed = true;
+                    self.dwm_retry_ms = now.saturating_add(3000);
+                    self.dwm_active = false;
+                    if !self.dwm_lost_logged {
+                        self.dwm_lost_logged = true;
+                        self.log(format!(
+                            "[Info] 实时画面使用帧流预览（DWM 缩略图不可用：{e}）"
+                        ));
+                    }
+                    return;
+                }
+            }
+        }
+
+        match self.dwm.place(rect) {
+            dwm_preview::Placement::Ok => {
+                self.dwm_active = true;
+                self.dwm_lost_logged = false;
+            }
+            // 源表面暂时查不到尺寸：这一拍先保持现状（可能只是窗口正在被搬动）。
+            dwm_preview::Placement::Unhealthy(_) => {}
+            dwm_preview::Placement::Lost => {
+                // 连续 8 拍（≈2 秒）都拿不到源尺寸 —— 典型是停靠到屏外。
+                // 此时必须把画面交回帧流，否则用户只看到一块黑。
+                self.dwm.hide();
+                self.dwm_active = false;
+                // 退避，别再每拍重走一遍：`unhealthy` 只增不减，之后每一拍都会
+                // 立刻判 Lost，于是 250ms 一条日志刷屏（实测 70 秒 268 条），
+                // 每条还要落盘 + `cx.notify()` 触发一次整窗重绘。
+                self.dwm_failed = true;
+                self.dwm_retry_ms = self.self_hwnd_ms().saturating_add(3000);
+                // 日志只打一次：退避到期后会重试一次，重试仍失败就是同一条 Lost，
+                // 不该再写一遍（否则 3 秒一条，挂一晚又是上万行）。
+                if !self.dwm_lost_logged {
+                    self.dwm_lost_logged = true;
+                    self.log(
+                        "[Info] DWM 缩略图不可用（游戏窗口可能已停靠到屏幕外），实时画面回退为帧流预览",
+                    );
+                }
+            }
+        }
+    }
+
+    /// 取一个单调毫秒（DWM 重连节流用，不需要绝对墙钟）。
+    fn self_hwnd_ms(&self) -> u64 {
+        use std::sync::OnceLock;
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+
+    /// 开/关实时预览抓帧。关掉时把上一帧清掉，避免停在一个过时画面。
+    ///
+    /// ## 为什么要有独立的预览抓帧线程
+    ///
+    /// 引擎那条帧通道只在「开始挂机」之后才有帧。用户想确认「认没认到游戏窗口」
+    /// 时通常会先去点预览，而这时引擎根本没跑 —— 于是只看到一个空框写
+    /// 「预览未开启」，被当成功能坏了（实机反馈 2026-12-01）。
+    ///
+    /// 现在另起一条只读抓帧线程：不碰手柄、不碰 OCR、不改引擎状态。
+    /// 引擎在跑时仍优先用引擎的帧（那是真正喂给 OCR 的那一张）。
+    pub(crate) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_on = !self.preview_on;
+        if self.preview_on {
+            // 重新开预览要重置「DWM 失败过」的标记 —— 用户手动重试就该真的重试一次
+            // （比如刚才游戏窗口被停靠着，现在搬回来了）。
+            self.dwm_failed = false;
+            self.dwm_retry_ms = 0;
+            self.dwm_lost_logged = false;
+            self.preview_err_logged = false;
+            self.preview_last_ms = 0;
+            self.log("[Info] 已开启实时预览");
+        } else {
+            if let Some(mut cap) = self.preview_cap.take() {
+                cap.stop();
+            }
+            // 关预览就把缩略图**注销**，不是只 hide。
+            //
+            // 只 hide 的话 `PreviewHost` 一直持着 `DwmRegisterThumbnail` 的句柄，
+            // 而 DWM 会继续为这个源维持一份合成表面 —— 预览关着、游戏还在跑，
+            // 照样白占显存。换成新的 `PreviewHost` 让旧的走 `Drop` →
+            // `DwmUnregisterThumbnail`。
+            self.dwm = dwm_preview::PreviewHost::new();
+            self.dwm_active = false;
+            self.dwm_failed = false;
+            self.dwm_retry_ms = 0;
+            self.clear_preview_frame();
+            self.log("[Info] 已关闭实时预览");
+        }
+        cx.notify();
+    }
+
+    /// 帧流预览按需起线程（DWM 接管时不必抓帧，省一份 WGC 会话与 CPU）。
+    fn ensure_preview_capture(&mut self, _cx: &App) {
+        // 线程自己退出过（抓帧器建不起来 / 重建失败）就丢掉重起 ——
+        // 只看 `is_some()` 的话，线程死了槽位永远是空的，预览永久黑屏。
+        if let Some(cap) = self.preview_cap.as_ref() {
+            if !cap.is_finished() {
+                return;
+            }
+        }
+        if let Some(mut dead) = self.preview_cap.take() {
+            dead.stop();
+        }
+        let backend = "wgc";
+        // 没游戏窗口就**别起线程**。
+        //
+        // 以前这里是 `find_game_window().unwrap_or(0)` 直接把 0 传下去：WGC 后端
+        // 在 `hwnd==0` 时立刻报错退出，于是 `preview_cap` 每拍被判「线程没了 →
+        // 重建」→ 每拍一条 `[Warn] 预览抓帧启动失败`。用户关掉游戏、预览没关，
+        // 日志就这么无限跳下去。
+        //
+        // 现在统一用 `tick_dwm_preview` 探到的 `game_hwnd`：没有窗口就静默返回，
+        // 等窗口出现（游戏重开）自然在下一拍起线程。
+        let hwnd = if self.game_hwnd != 0 {
+            self.game_hwnd
+        } else {
+            // 兜底自查一次（`tick_dwm_preview` 在右栏不可见/布局未就绪时会提前
+            // return，没机会更新 `game_hwnd`）。找不到就静默等下一拍。
+            let h = find_game_window_for(Some(self.region)).unwrap_or(0);
+            self.game_hwnd = h;
+            h
+        };
+        if hwnd == 0 {
+            return;
+        }
+        let interval: u32 = 300;
+        match preview::PreviewCapture::start(backend, hwnd, interval) {
+            Ok(cap) => {
+                self.preview_cap = Some(cap);
+                self.preview_err_logged = false;
+            }
+            Err(e) => {
+                // 失败也只说一次：这个函数每 250ms 就会被调，重复打就是刷屏。
+                if !self.preview_err_logged {
+                    self.preview_err_logged = true;
+                    self.log(format!("[Warn] 预览抓帧启动失败：{e}"));
+                }
+            }
+        }
+    }
+
+    /// 正在录制哪个热键（`None` = 没在录）。
+    pub fn hotkey_capturing(&self) -> Option<bool> {
+        self.hotkey_capture
+    }
+
+    /// 挂机页那个按钮上的文案：`暂停/终止热键 F10`。
+    pub fn hotkey_label(&self, cx: &App) -> String {
+        if self.hotkey_capture == Some(false) {
+            return "按下目标键…".to_string();
+        }
+        format!("暂停/终止热键 {}", self.cfg(cx).Hotkey.display_string())
+    }
+
+    /// 开始录制主热键 / 恢复热键。`resume = true` 录恢复键。
+    ///
+    /// 录制期间钩子仍在工作，但 `CAPTURING` 为真时任何非修饰键都会被当成
+    /// 「用户想要的键」上报，不再匹配已有热键 —— 否则录 F10 时按下去就先把挂机停了。
+    pub(crate) fn hotkey_record(&mut self, resume: bool, cx: &mut Context<Self>) {
+        match self.hotkey.as_ref() {
+            Some(h) => {
+                h.begin_capture();
+                self.hotkey_capture = Some(resume);
+                self.log(if resume {
+                    "[Info] 正在录制恢复热键：按任意键或鼠标键（Esc 取消）"
+                } else {
+                    "[Info] 正在录制暂停/终止热键：按任意键或鼠标键（Esc 取消）"
+                });
+            }
+            None => {
+                self.log("[Warn] 全局热键未启用或注册失败，先在下面打开开关并重启程序");
+            }
+        }
+        cx.notify();
+    }
+
+    /// 热键配置改了之后重新装钩子（旧的先卸、再按新配置装）。
+    ///
+    /// 为什么必须重装：`SetWindowsHookEx` 的钩子只按「类型」注册，规格存在
+    /// 本模块的全局原子量里；原子量虽然立刻生效，但开关从关到开需要真的装钩子。
+    pub(crate) fn hotkey_reload(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.cfg(cx).Hotkey;
+        // 先卸：`Drop` 会等待泵消息线程退出，避免和新钩子抢配置。
+        self.hotkey = None;
+        if cfg.Enabled {
+            let spec =
+                |vk: i32, mods: i32, mouse: bool| bot_sys::hotkey::HotkeySpec::new(vk, mods, mouse);
+            self.hotkey = bot_sys::hotkey::HotkeyListener::start(
+                spec(cfg.VirtualKey, cfg.Modifiers, cfg.IsMouse),
+                spec(cfg.ResumeVirtualKey, cfg.ResumeModifiers, cfg.ResumeIsMouse),
+            );
+            self.log(if self.hotkey.is_some() {
+                format!(
+                    "[Info] 全局热键已生效：{} / 恢复 {}",
+                    cfg.display_string(),
+                    cfg.resume_display_string()
+                )
+            } else {
+                "[Warn] 全局热键注册失败（系统拒绝了低级钩子）".to_string()
+            });
+        } else {
+            self.log("[Info] 全局热键已关闭");
+        }
+        cx.notify();
+    }
+
+    /// 切深浅色（左栏「主题与外观」）。
+    pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        // 本程序的界面颜色全部是 `ui::c(深色值)` 走 token 表出来的，
+        // 只改 gpui 组件库的 Theme 是看不出任何变化的 —— 两件都要做。
+        ui::set_dark(self.dark);
+        if self.dark {
+            gpui::component::Theme::change(gpui::component::ThemeMode::Dark, None, cx);
+            self.log("已切到深色主题");
+        } else {
+            gpui::component::Theme::change(gpui::component::ThemeMode::Light, None, cx);
+            self.log("已切到浅色主题");
+        }
+        cx.notify();
+    }
+
+    /// 左栏「窗口防卡死」的实际动作：把游戏窗口拉回屏幕内并置顶一次。
+    pub(crate) fn park_window(&mut self, cx: &mut Context<Self>) {
+        match find_game_window() {
+            Some(hwnd) => match bot_sys::winpos::move_onscreen(hwnd) {
+                Ok((x, y)) => {
+                    self.log(format!("[Info] 已把游戏窗口移回屏幕内：({x}, {y})"));
+                }
+                Err(err) => self.log(format!("[Warn] 窗口校正失败：{err}")),
+            },
+            None => self.log("[Warn] 窗口防卡死：没有找到游戏窗口"),
+        }
+        cx.notify();
+    }
+
+    /// 开关当前值：先看运行期覆盖表，没有就读配置。
+    fn toggle_value(&self, cx: &App, key: &'static str) -> bool {
+        if let Some((_, v)) = self.toggles.iter().find(|(k, _)| *k == key) {
+            return *v;
+        }
+        cfg_bool(&self.cfg(cx), key).unwrap_or_else(|| Self::default_on(key))
+    }
+
+    /// 翻转开关并写回配置（能映射到配置的才写，其余是纯前端状态）。
+    /// 一个能点开的下拉（外观 + 浮层选项 + 选中回写）。
+    ///
+    /// `key` 是全局唯一的元素 id，同时用来记「现在开着哪个」。
+    #[allow(clippy::too_many_arguments)]
+    pub fn picker(
+        &self,
+        key: &'static str,
+        value: impl Into<SharedString>,
+        options: &'static [&'static str],
+        selected: usize,
+        width: f32,
+        cx: &Context<Self>,
+        on_pick: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        ui::select(
+            key,
+            value,
+            options,
+            selected,
+            width,
+            self.is_select_open(key),
+            cx,
+            on_pick,
+        )
+    }
+
+    /// 选项随时间变的下拉（日志文件列表）：外观与 [`picker`] 完全一致，
+    /// 只是选项是运行时算出来的 `Vec<SharedString>` 而不是 `&'static [...]`。
+    pub fn picker_dyn(
+        &self,
+        key: &'static str,
+        value: impl Into<SharedString>,
+        options: Vec<SharedString>,
+        selected: usize,
+        width: f32,
+        cx: &Context<Self>,
+        on_pick: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        ui::select_owned(
+            key,
+            value,
+            options,
+            selected,
+            width,
+            self.is_select_open(key),
+            cx,
+            on_pick,
+        )
+    }
+
+    /// 数字型下拉：`labels` 与 `values` 等长，选中第 `ix` 项就把 `values[ix]` 交给 `apply`。
+    ///
+    /// 为什么用 `fn` 指针而不是 `FnMut` 闭包：这些回写全都是「改某个字段」这一种形状，
+    /// 没有捕获。用 fn 指针能省掉每个调用点的 `move` 与生命周期噪声。
+    pub fn picker_num(
+        &self,
+        key: &'static str,
+        value: impl Into<SharedString>,
+        labels: &'static [&'static str],
+        values: &'static [i32],
+        current: i32,
+        width: f32,
+        cx: &Context<Self>,
+        apply: fn(&mut AppConfig, i32),
+    ) -> AnyElement {
+        let selected = values.iter().position(|v| *v == current).unwrap_or(0);
+        self.picker(key, value, labels, selected, width, cx, move |me, ix, cx| {
+            let v = values[ix];
+            me.set_cfg(cx, |c| apply(c, v));
+        })
+    }
+
+    /// 字符串型下拉（难度、加成等级这类）。
+    pub fn picker_str(
+        &self,
+        key: &'static str,
+        value: impl Into<SharedString>,
+        labels: &'static [&'static str],
+        current: &str,
+        width: f32,
+        cx: &Context<Self>,
+        apply: fn(&mut AppConfig, String),
+    ) -> AnyElement {
+        let selected = labels.iter().position(|v| *v == current).unwrap_or(0);
+        self.picker(key, value, labels, selected, width, cx, move |me, ix, cx| {
+            let v = labels[ix].to_string();
+            me.set_cfg(cx, |c| apply(c, v));
+        })
+    }
+
+    /// 纯前端下拉的当前下标（没选过就用 `default`）。
+    pub fn pick_ix(&self, key: &'static str, default: usize) -> usize {
+        self.picks
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or(default)
+    }
+
+    /// 记住纯前端下拉的选择。值没变就不通知，避免无意义重绘。
+    pub fn set_pick(&mut self, key: &'static str, ix: usize, cx: &mut Context<Self>) {
+        match self.picks.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => {
+                if slot.1 == ix {
+                    return;
+                }
+                slot.1 = ix;
+            }
+            None => self.picks.push((key, ix)),
+        }
+        cx.notify();
+    }
+
+    /// 某个下拉此刻是不是展开着（`ui::select` 的 `open` 参数直接用它）。
+    pub fn is_select_open(&self, key: &str) -> bool {
+        self.select_open.as_ref().map(|k| k.as_ref() == key).unwrap_or(false)
+    }
+
+    // ---------------- 日志历史页 ----------------
+
+    /// `logs` 目录（与正式版一致：exe 同级 `logs\`，拷走整个文件夹时日志跟着走）。
+    pub fn log_dir(&self) -> PathBuf {
+        bot_sys::filelog::log_dir(&self.exe_dir)
+    }
+
+    /// 重新扫描日志目录，并默认选中当前正在写的那个文件。
+    ///
+    /// 与正式版 `RefreshLogFileList` 一致：按创建时间倒序；选中的优先是
+    /// `FileLogger.CurrentLogPath`，其次是第一条。
+    pub(crate) fn refresh_log_files(&mut self, cx: &mut Context<Self>) {
+        self.log_files = bot_sys::filelog::list_files(&self.log_dir());
+        if self.log_files.is_empty() {
+            self.log_sel = 0;
+            self.log_lines.clear();
+            self.log_total = 0;
+            self.log_status = "暂无日志文件".into();
+            cx.notify();
+            return;
+        }
+        let current = self.filelog.as_ref().map(|l| l.path().to_path_buf());
+        self.log_sel = current
+            .and_then(|cur| self.log_files.iter().position(|f| f.path == cur))
+            .unwrap_or(0);
+        let sel = self.log_sel;
+        self.load_log_file(sel, cx);
+    }
+
+    /// 载入第 `ix` 个文件的尾部。
+    ///
+    /// 只取末尾 5000 行：Debug 级跑 8 小时能写几十万行，全量渲染会卡死界面 ——
+    /// 而那正是用户最需要它响应的时刻。
+    pub(crate) fn load_log_file(&mut self, ix: usize, cx: &mut Context<Self>) {
+        const MAX_LOADED_LINES: usize = 5000;
+        let Some(info) = self.log_files.get(ix) else {
+            return;
+        };
+        let path = info.path.clone();
+        // `name` 只用来拼下拉框（选项本身来自 log_files），状态行改用完整路径 ——
+        // 与正式版一致：用户截图反馈时要能看出是哪个目录下的哪个文件。
+        let _ = &info.name;
+        match bot_sys::filelog::read_tail(&path, MAX_LOADED_LINES) {
+            Ok((raw, total)) => {
+                let skipped = total.saturating_sub(MAX_LOADED_LINES as u64);
+                // 文件头那几行（`# 注释` / `session:` / `pid:` / `logs:`）不是日志行。
+                // 之前把它们也塞进列表：没有时间戳、没有级别，一整块灰字占掉前九行，
+                // 用户实机截图直接反馈「日志还是有问题」。这里只保留 `parse_line`
+                // 认得出来的行 —— 版本号、命令行这些在同目录的 `about` 页有。
+                self.log_lines = raw
+                    .iter()
+                    .filter_map(|line| bot_sys::filelog::parse_line(line))
+                    .collect();
+                self.log_total = total;
+                self.log_status = if skipped > 0 {
+                    format!(
+                        "{} | 末尾 {} / {total} 条日志（大文件仅载入末尾 {MAX_LOADED_LINES} 行）",
+                        path.display(),
+                        self.log_lines.len()
+                    )
+                } else {
+                    format!(
+                        "{} | {} / {total} 条日志",
+                        path.display(),
+                        self.log_lines.len()
+                    )
+                };
+            }
+            Err(e) => {
+                self.log_lines.clear();
+                self.log_status = format!("读取失败：{e}");
+            }
+        }
+        self.log_sel = ix;
+        cx.notify();
+    }
+
+    /// 删除第 `ix` 个日志文件。
+    ///
+    /// 正式版同款规则：**当前正在写的文件不能删**（Windows 上其实删得掉，
+    /// 但写指针会继续指向已删除的 inode，后面整段日志静默丢失）。
+    pub(crate) fn delete_log_file(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(info) = self.log_files.get(ix) else {
+            return;
+        };
+        let name = info.name.clone();
+        let path = info.path.clone();
+        if let Some(cur) = self.filelog.as_ref().map(|l| l.path().to_path_buf()) {
+            if cur == path {
+                self.log_at(
+                    bot_sys::LogLevel::Warn,
+                    "当前正在写入的日志文件不能删除。",
+                );
+                cx.notify();
+                return;
+            }
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                self.log_at(bot_sys::LogLevel::Info, format!("已删除日志：{name}"));
+                self.refresh_log_files(cx);
+            }
+            Err(e) => {
+                self.log_at(
+                    bot_sys::LogLevel::Error,
+                    format!("删除日志失败：{e}"),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// 生成诊断反馈包（对齐正式版 `BtnDiagReport_Click`）。
+    ///
+    /// 采集在后台线程跑：systeminfo + 几条 PowerShell + wevtutil，最坏一分多钟。
+    /// 同步做的话窗口会白掉，用户以为死了。进度用单独的通道回主线程，
+    /// 因为这里要更新的是「状态行」而不是运行日志。
+    pub(crate) fn diag_report(&mut self, cx: &mut Context<Self>) {
+        if self.diag_busy {
+            self.log("[Info] 反馈包正在生成，稍等…");
+            cx.notify();
+            return;
+        }
+        self.diag_busy = true;
+        self.diag_status = "正在收集系统信息…（约 1~2 分钟，请勿关闭程序）".into();
+        self.log("[Info] 开始收集诊断信息…");
+        cx.notify();
+
+        let exe_dir = self.exe_dir.clone();
+        let data_dir = bot_core::config::AppConfig::config_path(&exe_dir)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| exe_dir.clone());
+        let log_dir = self.log_dir();
+        let version = APP_VERSION.to_string();
+        let note = self.ui_text_of("Feedback.Note", "");
+        let progress_tx = self.diag_tx.clone();
+        let done_tx = self.diag_tx.clone();
+
+        std::thread::spawn(move || {
+            let result = bot_sys::diag::collect(
+                &exe_dir,
+                &data_dir,
+                &log_dir,
+                &version,
+                &note,
+                |step| {
+                    let _ = progress_tx.send(DiagMsg::Progress(step.to_string()));
+                },
+            );
+            let _ = done_tx.send(DiagMsg::Done(result));
+        });
+    }
+
+    /// 诊断报告根目录（`<data>/DiagReport`）。
+    /// 数据目录：`<exe_dir>/data-beta`。与 `AppConfig::config_path` 的上层一致。
+    pub fn data_dir(&self) -> PathBuf {
+        bot_core::config::AppConfig::config_path(&self.exe_dir)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.exe_dir.join("data-beta"))
+    }
+
+    pub fn diag_root(&self) -> PathBuf {
+        bot_core::config::AppConfig::config_path(&self.exe_dir)
+            .parent()
+            .map(|p| p.join("DiagReport"))
+            .unwrap_or_else(|| self.exe_dir.join("DiagReport"))
+    }
+
+    /// 日志筛选档位（`全部 / Info / Warn / Error`）。
+    ///
+    /// 「全部」直接返回全部行；其余档按严重度**下限**过滤（选 Warn 只留 Warn+Error，
+    /// 与正式版 `PassesLogFilter` 同义）。
+    pub fn log_lines_filtered(&self) -> Vec<(String, String, String)> {
+        let pick = self.pick_ix("pick-log-filter", 0);
+        let min = match pick {
+            1 => 1u8, // Info：Info/Success 及以上
+            2 => 2,   // Warn
+            3 => 3,   // Error
+            _ => 0,   // 全部（含 Debug）
+        };
+        if min == 0 {
+            return self.log_lines.clone();
+        }
+        self.log_lines
+            .iter()
+            .filter(|(_, lv, _)| bot_sys::filelog::severity(bot_sys::filelog::level_from_tag(lv)) >= min)
+            .cloned()
+            .collect()
+    }
+
+    /// 取一个可编辑输入框（外观已按官方对齐）。key 见 `text_fields::SPECS`。
+    ///
+    /// 宽 `None` = 占满父容器。
+    pub fn text_input(&self, key: &str, width: Option<f32>) -> AnyElement {
+        match self.texts.get(key) {
+            Some(state) => ui::text_input(state, width).into_any_element(),
+            // 键写错时降级成只读框，绝不 panic、绝不留空位。
+            None => ui::text_field("").into_any_element(),
+        }
+    }
+
+    /// 输入框改动 → 写配置（不落盘，等失焦/回车）。
+    ///
+    /// 返回 `true` 表示确实写进去了。解析失败返回 `false`，输入框里的字保留
+    /// 让用户继续改 —— 敲到一半的「1」不该被强行改回「4」。
+    pub(crate) fn apply_text_field(
+        &mut self,
+        key: &'static str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !text_fields::apply_public(&mut AppConfig::default(), key, text) {
+            return false;
+        }
+        self.settings.update(cx, |s, cx| {
+            text_fields::apply_public(&mut s.cfg, key, text);
+            s.dirty = true;
+            cx.notify();
+        });
+        true
+    }
+
+    /// 纯 UI 文本（没有配置字段的那些框）。
+    pub(crate) fn set_ui_text(&mut self, key: &'static str, text: String, _cx: &mut Context<Self>) {
+        match self.ui_text.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v = text,
+            None => self.ui_text.push((key, text)),
+        }
+    }
+
+    /// 取纯 UI 文本（没有就用兜底值）。
+    pub fn ui_text_of(&self, key: &str, fallback: &str) -> String {
+        self.ui_text
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// 改配置并立刻落盘。
+    ///
+    /// 下拉选中就是一次真正的配置变更 —— 不落盘的话用户改完重启又变回去了，
+    /// 那种「假设置」比没有设置更气人。
+    pub fn set_cfg(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppConfig)) {
+        self.settings.update(cx, |s, cx| {
+            f(&mut s.cfg);
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    fn toggle_set(&mut self, cx: &mut Context<Self>, key: &'static str) {
+        let now = !self.toggle_value(cx, key);
+        match self.toggles.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v = now,
+            None => self.toggles.push((key, now)),
+        }
+        // 能映射的键同步落配置，用户在设置页改了，下次启动还在
+        self.settings.update(cx, |s, cx| {
+            if set_cfg_bool(&mut s.cfg, key, now) {
+                s.dirty = true;
+            }
+            cx.notify();
+        });
+        // 落盘：之前这里只在 `Hotkey.Enabled` 分支里调 `persist_config`，
+        // 其它开关虽然把 `dirty` 置了真，但没有任何地方触发保存 ——
+        // 界面上开关会翻，`config.json` 却一直是旧值，重启又变回去。
+        // （实机验过：点「训练数据采集」开关后像素从灰轨道变白钮，文件没动。）
+        self.persist_config(cx);
+        // 热键开关必须真的装卸钩子：只改配置的话，用户在界面上打开开关
+        // 会发现热键依然不响应，直到重启程序（这属于「点了没反应」）。
+        if key == "Hotkey.Enabled" {
+            self.hotkey_reload(cx);
+        }
+    }
+
+    /// 没有对应配置项、但出厂默认开启的纯前端开关（与正式版一致）。
+pub fn default_on(key: &str) -> bool {
+    matches!(key, "Hotkey.Enabled")
+}
+
+/// 一行开关（标题 + 药丸），点了就地翻转。
+    pub fn switch_row_with(
+        &self,
+        title: impl Into<SharedString>,
+        key: &'static str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let on = self.toggle_value(cx, key);
+        let weak = cx.weak_entity();
+        let mut row = ui::switch_row(title, on, SharedString::from(format!("sw-{key}")));
+        row = row.on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |me, cx| me.toggle_set(cx, key));
+        });
+        row.into_any_element()
+    }
+
+    /// 一个药丸 + 小标签（设置页通知区那种并排开关），可点击翻转。
+    /// 拆分交互的开关胶囊：点左侧胶囊切开关，点右侧文字跳转到对应详细设置页签。
+    pub fn switch_pill_link(
+        &self,
+        label: impl Into<SharedString>,
+        key: &'static str,
+        settings_subtab: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let on = self.toggle_value(cx, key);
+        let weak_toggle = cx.weak_entity();
+        let weak_nav = cx.weak_entity();
+        h_flex()
+            .gap(px(7.))
+            .items_center()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!("spl-pill-{key}")))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_toggle.update(cx, |me, cx| me.toggle_set(cx, key));
+                    })
+                    .child(ui::pill(on)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("spl-lbl-{key}")))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(ui::c(ui::TEXT))
+                    .hover(|s| s.text_color(ui::c(ui::ACCENT)))
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_nav
+                            .update(cx, |me, cx| me.goto_settings_tab(settings_subtab, cx));
+                    })
+                    .child(label.into()),
+            )
+            .into_any_element()
+    }
+
+    /// 可点击跳转到对应详细设置页签的字段文字标签。
+    pub fn setting_label_link(
+        &self,
+        label: &'static str,
+        id: &'static str,
+        settings_subtab: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .text_color(ui::c(ui::TEXT_MUTED))
+            .hover(|s| s.text_color(ui::c(ui::ACCENT)))
+            .on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |me, cx| me.goto_settings_tab(settings_subtab, cx));
+            })
+            .child(label)
+            .into_any_element()
+    }
+
+    pub fn switch_pill(
+        &self,
+        label: impl Into<SharedString>,
+        key: &'static str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let on = self.toggle_value(cx, key);
+        let weak = cx.weak_entity();
+        h_flex()
+            .id(SharedString::from(format!("sp-{key}")))
+            .gap(px(7.))
+            .items_center()
+            .cursor_pointer()
+            .child(ui::pill(on))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(ui::c(ui::TEXT))
+                    .child(label.into()),
+            )
+            .on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |me, cx| me.toggle_set(cx, key));
+            })
+            .into_any_element()
+    }
+
+    /// 挂机页「运行设置」卡片：基础三项 + 物品/加成 + 节奏 + 赛后 + 运行环境。
+    /// 「运行设置」卡片内容 —— 官方 `shot-game.png` 卡2：
+    /// 5 个分区，之间用 `#434343` 1px 分隔线（官方 y=448/508/568/666，x=290..1125）。
+    pub fn module_settings(&self, cx: &Context<Self>) -> AnyElement {
+        let cfg = self.cfg(cx);
+
+        let difficulty = if self.region == ServerRegion::Cn {
+            cfg.CnMyLeague.Difficulty.clone()
+        } else {
+            cfg.MyLeague.Difficulty.clone()
+        };
+        let difficulty = if difficulty.is_empty() {
+            "传奇".to_string()
+        } else {
+            difficulty
+        };
+
+        let hairline = || -> Div { div().h(px(0.8)).w_full().flex_shrink_0().bg(ui::c(ui::HAIRLINE)) };
+        let field_label = |t: &'static str| -> Div {
+            div()
+                .text_size(px(11.5))
+                .text_color(ui::c(ui::TEXT))
+                .child(t)
+        };
+        // 自适应字段列：不再锁死固定宽度，彻底避免内部控件比列宽大时溢出重叠。
+        let col = |label: &'static str, ctl: AnyElement, min_w: f32| -> AnyElement {
+            v_flex()
+                .min_w(px(min_w))
+                .flex_shrink_0()
+                .gap(px(5.))
+                .child(field_label(label))
+                .child(ctl)
+                .into_any_element()
+        };
+
+        let _tip = |t: &'static str| -> Div {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(ui::c(ui::TEXT_MUTED))
+                .child(t)
+        };
+        let tip_plain = |t: &'static str| -> Div {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(ui::c(ui::TEXT))
+                .child(t)
+        };
+
+        let mid = self.selected_module.to_string();
+
+        // 国际服「我的联赛」是唯一有难度 / 场次 / 物品加成 / 赛后地图四项的模块，整块单独写。
+        if mid == bot_core::catalog::ids::INTL_LEAGUE {
+            return v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(0.))
+                // ── 分区 1：难度 / 场次 ───────────────────────────────
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(14.))
+                        .flex_wrap()
+                        .items_start()
+                        .child(col(
+                            "比赛难度",
+                            self.picker_str(
+                                "pick-intl-difficulty",
+                                difficulty.clone(),
+                                &bot_core::config::DIFFICULTIES,
+                                difficulty.as_str(),
+                                116.,
+                                cx,
+                                |c, v| c.MyLeague.Difficulty = v,
+                            ),
+                            116.,
+                        ))
+                        .child(col(
+                            "完成场次停止",
+                            self.picker_num(
+                                "pick-intl-stop",
+                                if cfg.MyLeague.StopAfterMatches > 0 {
+                                    format!("{} 场", cfg.MyLeague.StopAfterMatches)
+                                } else {
+                                    "0（无限）".to_string()
+                                },
+                                STOP_MATCH_LABELS,
+                                &STOP_MATCH_VALUES,
+                                cfg.MyLeague.StopAfterMatches,
+                                118.,
+                                cx,
+                                |c, v| c.MyLeague.StopAfterMatches = v,
+                            ),
+                            118.,
+                        ))
+                        .child(col(
+                            "关键比赛停止",
+                            self.picker_num(
+                                "pick-intl-stop-key",
+                                if cfg.MyLeague.StopAfterKeyMatches > 0 {
+                                    format!("{} 场", cfg.MyLeague.StopAfterKeyMatches)
+                                } else {
+                                    "0（无限）".to_string()
+                                },
+                                STOP_KEY_LABELS,
+                                &STOP_KEY_VALUES,
+                                cfg.MyLeague.StopAfterKeyMatches,
+                                118.,
+                                cx,
+                                |c, v| c.MyLeague.StopAfterKeyMatches = v,
+                            ),
+                            118.,
+                        )),
+                )
+                .child(div().h(px(10.0)).flex_shrink_0())
+                .child(hairline())
+                .child(div().h(px(10.0)).flex_shrink_0())
+                // ── 分区 2：只打关键比赛（说明与开关同行）────────────────
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(10.))
+                        .flex_wrap()
+                        .items_center()
+                        .child(div().flex_shrink_0().child(self.switch_row_with(
+                            "只打关键比赛",
+                            "MyLeague.OnlyKeyMatches",
+                            cx,
+                        )))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(field_label("开赛后等待"))
+                                .child(self.text_input("MyLeague.SkipNormalMatchDelaySeconds", Some(48.)))
+                                .child(field_label("秒再重启")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(ui::c(ui::TEXT_DIM))
+                                .child("每跳过一场需重启游戏（约 1~2 分钟），连续 3 次失败自动停用"),
+                        ),
+                )
+                .child(div().h(px(10.0)).flex_shrink_0())
+                .child(hairline())
+                .child(div().h(px(10.0)).flex_shrink_0())
+                // ── 分区 3：物品页购买（分组防拆行）────────────────────
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(12.))
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(self.switch_pill("物品页自动购买", "MyLeague.BuyExpBoost", cx))
+                                .child(field_label("经验值"))
+                                .child(self.picker_str(
+                                    "pick-intl-expboost",
+                                    cfg.MyLeague.ExpBoostLevel.clone(),
+                                    &bot_core::config::EXP_BOOST_LEVELS,
+                                    cfg.MyLeague.ExpBoostLevel.as_str(),
+                                    86.,
+                                    cx,
+                                    |c, v| c.MyLeague.ExpBoostLevel = v,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(self.switch_pill("教练强化", "MyLeague.BuyCoachBoost", cx))
+                                .child(field_label("状态"))
+                                .child(self.picker_str(
+                                    "pick-intl-condition",
+                                    cfg.MyLeague.ConditionLevel.clone(),
+                                    &bot_core::config::CONDITION_LEVELS,
+                                    cfg.MyLeague.ConditionLevel.as_str(),
+                                    86.,
+                                    cx,
+                                    |c, v| c.MyLeague.ConditionLevel = v,
+                                )),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        // 其它模块：先渲染「本模块自己的参数」，再接公共的节奏 + 运行环境尾段。
+        let mut body = v_flex().w_full().min_w_0().gap(px(0.));
+
+        match mid.as_str() {
+            bot_core::catalog::ids::INTL_WEEKLY => {
+                body = body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(14.))
+                            .flex_wrap()
+                            .items_start()
+                            .child(col(
+                                "活动难度",
+                                self.picker_str(
+                                    "pick-weekly-level",
+                                    cfg.Weekly.EventLevel.clone(),
+                                    &bot_core::config::EVENT_LEVELS,
+                                    cfg.Weekly.EventLevel.as_str(),
+                                    116.,
+                                    cx,
+                                    |c, v| c.Weekly.EventLevel = v,
+                                ),
+                                116.,
+                            ))
+                            .child(col(
+                                "完成场次停止",
+                                self.picker_num(
+                                    "pick-weekly-stop",
+                                    if cfg.Weekly.StopAfterMatches > 0 {
+                                        format!("{} 场", cfg.Weekly.StopAfterMatches)
+                                    } else {
+                                        "0（无限）".to_string()
+                                    },
+                                    STOP_MATCH_LABELS,
+                                    &STOP_MATCH_VALUES,
+                                    cfg.Weekly.StopAfterMatches,
+                                    118.,
+                                    cx,
+                                    |c, v| c.Weekly.StopAfterMatches = v,
+                                ),
+                                118.,
+                            )),
+                    )
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(tip_plain("按活动地图从上往下推进，当前活动刷满后自动换下一个；活动列表走完就停下等你。"));
+            }
+            bot_core::catalog::ids::INTL_LADDER => {
+                body = body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(14.))
+                            .flex_wrap()
+                            .items_start()
+                            .child(col(
+                                "达到组别停止",
+                                self.picker_num(
+                                    "pick-ladder-division",
+                                    if cfg.AiLadder.StopAtDivision > 0 {
+                                        format!("组别 {}", cfg.AiLadder.StopAtDivision)
+                                    } else {
+                                        "不停止".to_string()
+                                    },
+                                    DIVISION_LABELS,
+                                    &DIVISION_VALUES,
+                                    cfg.AiLadder.StopAtDivision,
+                                    116.,
+                                    cx,
+                                    |c, v| c.AiLadder.StopAtDivision = v,
+                                ),
+                                116.,
+                            ))
+                            .child(col(
+                                "完成场次停止",
+                                self.picker_num(
+                                    "pick-ladder-stop",
+                                    if cfg.AiLadder.StopAfterMatches > 0 {
+                                        format!("{} 场", cfg.AiLadder.StopAfterMatches)
+                                    } else {
+                                        "0（无限）".to_string()
+                                    },
+                                    STOP_MATCH_LABELS,
+                                    &STOP_MATCH_VALUES,
+                                    cfg.AiLadder.StopAfterMatches,
+                                    118.,
+                                    cx,
+                                    |c, v| c.AiLadder.StopAfterMatches = v,
+                                ),
+                                118.,
+                            )),
+                    )
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(tip_plain("组别循环往上冲：赢了继续，输了不降组；到达设定组别或场次用尽就停。"));
+            }
+            bot_core::catalog::ids::INTL_STUD_TRAIN | bot_core::catalog::ids::INTL_STUD_BUY => {
+                let is_buy = mid == bot_core::catalog::ids::INTL_STUD_BUY;
+                const STUD_MODE_LABELS: &[&str] = &["种马培训（打技能卡）", "种马购买（0GP 签人）"];
+                body = body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(10.))
+                            .flex_wrap()
+                            .items_center()
+                            .child(field_label("当前模式"))
+                            .child(self.picker(
+                                "pick-stud-mode",
+                                if is_buy {
+                                    "种马购买（0GP 签人）".to_string()
+                                } else {
+                                    "种马培训（打技能卡）".to_string()
+                                },
+                                STUD_MODE_LABELS,
+                                if is_buy { 1 } else { 0 },
+                                168.,
+                                cx,
+                                |me, ix, cx| {
+                                    let target = if ix == 1 {
+                                        bot_core::catalog::ids::INTL_STUD_BUY
+                                    } else {
+                                        bot_core::catalog::ids::INTL_STUD_TRAIN
+                                    };
+                                    me.selected_module = SharedString::from(target);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_primary_sm("开始购买种马"),
+                                "stud-buy-start",
+                                cx,
+                                |me, cx| {
+                                    me.selected_module =
+                                        SharedString::from(bot_core::catalog::ids::INTL_STUD_BUY);
+                                    me.start_module(bot_core::catalog::ids::INTL_STUD_BUY, cx);
+                                },
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_primary_sm("开始培训种马"),
+                                "stud-train-start",
+                                cx,
+                                |me, cx| {
+                                    me.selected_module =
+                                        SharedString::from(bot_core::catalog::ids::INTL_STUD_TRAIN);
+                                    me.start_module(bot_core::catalog::ids::INTL_STUD_TRAIN, cx);
+                                },
+                            )),
+                    )
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(14.))
+                            .flex_wrap()
+                            .items_start()
+                            .child(col(
+                                "买入门将",
+                                self.picker_num(
+                                    "pick-stud-gk",
+                                    format!("{} 名", cfg.StudTraining.BuyGoalkeeperCount),
+                                    STUD_LABELS,
+                                    &STUD_VALUES,
+                                    cfg.StudTraining.BuyGoalkeeperCount,
+                                    104.,
+                                    cx,
+                                    |c, v| c.StudTraining.BuyGoalkeeperCount = v,
+                                ),
+                                104.,
+                            ))
+                            .child(col(
+                                "买入外场",
+                                self.picker_num(
+                                    "pick-stud-of",
+                                    format!("{} 名", cfg.StudTraining.BuyOutfieldCount),
+                                    STUD_LABELS,
+                                    &STUD_VALUES,
+                                    cfg.StudTraining.BuyOutfieldCount,
+                                    104.,
+                                    cx,
+                                    |c, v| c.StudTraining.BuyOutfieldCount = v,
+                                ),
+                                104.,
+                            ))
+                            .child(col(
+                                "技能卡",
+                                // 技能卡最后一项是「全部用掉」，不是数字，所以直接给下标。
+                                self.picker(
+                                    "pick-stud-skill",
+                                    if cfg.StudTraining.SkillCardAll {
+                                        "全部用掉".to_string()
+                                    } else {
+                                        format!("{} 张", cfg.StudTraining.SkillCardCount)
+                                    },
+                                    SKILL_LABELS,
+                                    if cfg.StudTraining.SkillCardAll {
+                                        4
+                                    } else {
+                                        ix_of(&SKILL_VALUES[..4], cfg.StudTraining.SkillCardCount)
+                                    },
+                                    104.,
+                                    cx,
+                                    |me, ix, cx| {
+                                        me.set_cfg(cx, |c| {
+                                            if ix == 4 {
+                                                c.StudTraining.SkillCardAll = true;
+                                            } else {
+                                                c.StudTraining.SkillCardAll = false;
+                                                c.StudTraining.SkillCardCount = SKILL_VALUES[ix];
+                                            }
+                                        })
+                                    },
+                                ),
+                                104.,
+                            )),
+                    )
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(self.switch_row_with(
+                        "训练门将（默认只练外场）",
+                        "StudTraining.TrainGoalkeepers",
+                        cx,
+                    ))
+                    .child(div().h(px(6.0)).flex_shrink_0())
+                    .child(tip_plain("只买 0GP 的种马；买入后逐个练技巧，练满就换下一个。"));
+            }
+            bot_core::catalog::ids::CN_WEEKLY => {
+                body = body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(14.))
+                            .flex_wrap()
+                            .items_start()
+                            .child(col(
+                                "比赛难度",
+                                self.picker_str(
+                                    "pick-cnweekly-difficulty",
+                                    cfg.CnWeekly.Difficulty.clone(),
+                                    &bot_core::config::DIFFICULTIES,
+                                    cfg.CnWeekly.Difficulty.as_str(),
+                                    116.,
+                                    cx,
+                                    |c, v| c.CnWeekly.Difficulty = v,
+                                ),
+                                116.,
+                            ))
+                            .child(col(
+                                "完成场次停止",
+                                self.picker_num(
+                                    "pick-cnweekly-stop",
+                                    if cfg.CnWeekly.StopAfterMatches > 0 {
+                                        format!("{} 场", cfg.CnWeekly.StopAfterMatches)
+                                    } else {
+                                        "0（无限）".to_string()
+                                    },
+                                    STOP_MATCH_LABELS,
+                                    &STOP_MATCH_VALUES,
+                                    cfg.CnWeekly.StopAfterMatches,
+                                    118.,
+                                    cx,
+                                    |c, v| c.CnWeekly.StopAfterMatches = v,
+                                ),
+                                118.,
+                            )),
+                    )
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(tip_plain("比赛活动冠军赛：自动报名、自动配队，把整期打满。"));
+            }
+            bot_core::catalog::ids::CN_MY_LEAGUE => {
+                body = body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(14.))
+                            .flex_wrap()
+                            .items_start()
+                            .child(col(
+                                "比赛难度",
+                                self.picker_str(
+                                    "pick-cnleague-difficulty",
+                                    difficulty.clone(),
+                                    &bot_core::config::DIFFICULTIES,
+                                    difficulty.as_str(),
+                                    116.,
+                                    cx,
+                                    |c, v| c.CnMyLeague.Difficulty = v,
+                                ),
+                                116.,
+                            ))
+                            .child(col(
+                                "完成场次停止",
+                                self.picker_num(
+                                    "pick-cnleague-stop",
+                                    if cfg.CnMyLeague.StopAfterMatches > 0 {
+                                        format!("{} 场", cfg.CnMyLeague.StopAfterMatches)
+                                    } else {
+                                        "0（无限）".to_string()
+                                    },
+                                    STOP_MATCH_LABELS,
+                                    &STOP_MATCH_VALUES,
+                                    cfg.CnMyLeague.StopAfterMatches,
+                                    118.,
+                                    cx,
+                                    |c, v| c.CnMyLeague.StopAfterMatches = v,
+                                ),
+                                118.,
+                            )),
+                    )
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(hairline())
+                    .child(div().h(px(10.0)).flex_shrink_0())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(12.))
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(self.switch_pill("物品页自动购买", "CnMyLeague.BuyExpBoost", cx))
+                                    .child(field_label("经验值"))
+                                    .child(self.picker_str(
+                                        "pick-cnleague-expboost",
+                                        cfg.CnMyLeague.ExpBoostLevel.clone(),
+                                        &bot_core::config::EXP_BOOST_LEVELS,
+                                        cfg.CnMyLeague.ExpBoostLevel.as_str(),
+                                        86.,
+                                        cx,
+                                        |c, v| c.CnMyLeague.ExpBoostLevel = v,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(self.switch_pill("教练强化", "CnMyLeague.BuyCoachBoost", cx))
+                                    .child(self.switch_pill("状态加成", "CnMyLeague.BuyConditionBoost", cx))
+                                    .child(self.picker_str(
+                                        "pick-cnleague-condition",
+                                        cfg.CnMyLeague.ConditionLevel.clone(),
+                                        &bot_core::config::CONDITION_LEVELS,
+                                        cfg.CnMyLeague.ConditionLevel.as_str(),
+                                        86.,
+                                        cx,
+                                        |c, v| c.CnMyLeague.ConditionLevel = v,
+                                    )),
+                            ),
+                    );
+            }
+            bot_core::catalog::ids::INTL_PRE_MATCH | bot_core::catalog::ids::CN_PRE_MATCH => {
+                body = body
+                    .child(tip_plain("调用游戏自带的赛前设置工具，把难度、镜头、手柄布局一次配好。"))
+                    .child(div().h(px(8.0)).flex_shrink_0())
+                    .child(div().child(ui::bullet("只需在游戏大版本更新后，或换新电脑时跑一次")))
+                    .child(div().mt(px(4.0)).child(ui::bullet("配好之后直接切到对应挂机模块开跑")))
+                    .child(div().mt(px(4.0)).child(ui::bullet("工具弹的是游戏自己的设置界面，不会改注册表")));
+            }
+            _ => {
+                body = body.child(tip_plain("本模块没有可调参数，直接点「开始」即可。"));
+            }
+        }
+
+        body.into_any_element()
+    }
+
+    /// 折叠态下「模块设置」标题栏的一行动态摘要。
+    pub fn module_summary_line(&self, cx: &App) -> String {
+        let cfg = self.cfg(cx);
+        match self.selected_module.as_ref() {
+            bot_core::catalog::ids::INTL_LEAGUE => format!(
+                "难度 {} · 完赛停 {} · 关键停 {}{}",
+                cfg.MyLeague.Difficulty,
+                if cfg.MyLeague.StopAfterMatches == 0 {
+                    "不限".into()
+                } else {
+                    format!("{}场", cfg.MyLeague.StopAfterMatches)
+                },
+                if cfg.MyLeague.StopAfterKeyMatches == 0 {
+                    "不限".into()
+                } else {
+                    format!("{}场", cfg.MyLeague.StopAfterKeyMatches)
+                },
+                if cfg.MyLeague.OnlyKeyMatches { " · 只打关键场" } else { "" },
+            ),
+            bot_core::catalog::ids::INTL_WEEKLY => format!(
+                "赛事等级 {} · 完赛停 {}",
+                cfg.Weekly.EventLevel,
+                if cfg.Weekly.StopAfterMatches == 0 {
+                    "不限".into()
+                } else {
+                    format!("{}场", cfg.Weekly.StopAfterMatches)
+                }
+            ),
+            bot_core::catalog::ids::INTL_LADDER => format!(
+                "目标组别 {} · 完赛停 {}",
+                if cfg.AiLadder.StopAtDivision == 0 {
+                    "不限".into()
+                } else {
+                    format!("D{}", cfg.AiLadder.StopAtDivision)
+                },
+                if cfg.AiLadder.StopAfterMatches == 0 {
+                    "不限".into()
+                } else {
+                    format!("{}场", cfg.AiLadder.StopAfterMatches)
+                }
+            ),
+            bot_core::catalog::ids::CN_WEEKLY => format!(
+                "难度 {} · 完赛停 {}",
+                cfg.CnWeekly.Difficulty,
+                if cfg.CnWeekly.StopAfterMatches == 0 {
+                    "不限".into()
+                } else {
+                    format!("{}场", cfg.CnWeekly.StopAfterMatches)
+                }
+            ),
+            bot_core::catalog::ids::CN_MY_LEAGUE => format!(
+                "难度 {} · 完赛停 {}",
+                cfg.CnMyLeague.Difficulty,
+                if cfg.CnMyLeague.StopAfterMatches == 0 {
+                    "不限".into()
+                } else {
+                    format!("{}场", cfg.CnMyLeague.StopAfterMatches)
+                }
+            ),
+            _ => "本模块专属参数".to_string(),
+        }
+    }
+
+    /// 折叠态下「通用设置」标题栏的一行动态摘要。
+    pub fn common_summary_line(&self, cx: &App, is_cn: bool) -> String {
+        let cfg = self.cfg(cx);
+        let pad = self.pad_backend_label(cx);
+        let tier = if cfg.VisionSidecar.Tier.trim().eq_ignore_ascii_case("small") {
+            "small"
+        } else {
+            "tiny"
+        };
+        let min_s = cfg.Timing.IdleTapMinMs as f64 / 1000.0;
+        let max_s = cfg.Timing.IdleTapMaxMs as f64 / 1000.0;
+        let mut parts = vec![
+            format!("节奏 {min_s:.0}~{max_s:.0}s"),
+            pad,
+            format!("OCR {tier}"),
+        ];
+        if !is_cn && cfg.PostMatchActivity.AutoAdvanceWeeklyTasks {
+            parts.push("赛后周任务".into());
+        }
+        if cfg.BackgroundParking.Enabled {
+            parts.push("后台停靠".into());
+        }
+        if cfg.Hotkey.Enabled {
+            parts.push(cfg.Hotkey.display_string());
+        }
+        parts.join("  /  ")
+    }
+
+    /// 全挂机模块通用的运行设置（通用设置卡片）：
+    /// - 比赛中挂机节奏
+    /// - 国际服通用：赛后活动地图自动推进周任务
+    /// - 全模块通用：手柄后端（默认进程内代理）、OCR 识别档（tiny/small）、拟人节奏、后台停靠、全局热键
+    pub fn common_bot_settings(&self, cx: &Context<Self>, is_cn: bool) -> AnyElement {
+        const OCR_TIER_OPTIONS: &[&str] = &["tiny（默认，快 2.5 倍）", "small（精度保险档）"];
+        const OCR_TIER_NAMES: &[&str] = &["tiny", "small"];
+
+        let field_label = |text: &'static str| -> Div {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(ui::c(ui::TEXT_MUTED))
+                .child(text)
+        };
+        let tip = |text: &'static str| -> Div {
+            div()
+                .text_size(px(10.5))
+                .line_height(px(15.5))
+                .text_color(ui::c(ui::TEXT_DIM))
+                .child(text)
+        };
+        let hairline = || -> Div {
+            div()
+                .h(px(0.8))
+                .w_full()
+                .flex_shrink_0()
+                .bg(ui::c(ui::HAIRLINE))
+        };
+
+        let cfg = self.cfg(cx);
+        let tier_ix = if cfg.VisionSidecar.Tier.trim().eq_ignore_ascii_case("small") {
+            1
+        } else {
+            0
+        };
+        let recording = self.hotkey_capturing();
+        let hotkey_text = if recording == Some(false) {
+            "请按下目标键…".to_string()
+        } else {
+            cfg.Hotkey.display_string()
+        };
+
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(0.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(self.setting_label_link("比赛中挂机节奏", "common-link-pacing", 3, cx))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(field_label("最小"))
+                            .child(self.text_input("Timing.IdleTapMinSec", Some(48.)))
+                            .child(field_label("秒")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(field_label("最大"))
+                            .child(self.text_input("Timing.IdleTapMaxSec", Some(48.)))
+                            .child(field_label("秒")),
+                    )
+                    .child(field_label("越小点得越勤，越大越像真人")),
+            );
+
+        // 国际服通用设置：赛后活动地图自动推进周任务（点胶囊开关，点文字跳转挂机与日志）
+        if !is_cn {
+            body = body
+                .child(div().h(px(8.0)).flex_shrink_0())
+                .child(self.switch_pill_link(
+                    "赛后活动地图：自动完成（推进）周任务（国际服通用）",
+                    "PostMatchActivity.AutoAdvanceWeeklyTasks",
+                    3,
+                    cx,
+                ));
+        }
+
+        body = body
+            .child(div().h(px(8.0)).flex_shrink_0())
+            .child(hairline())
+            .child(div().h(px(10.0)).flex_shrink_0())
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(self.setting_label_link("手柄后端", "common-link-pad", 2, cx))
+                            .child(self.picker(
+                                "pick-pad-common",
+                                self.pad_backend_label(cx),
+                                PAD_LABELS,
+                                match cfg.Pad.Backend {
+                                    bot_core::config::PadBackendKind::XInputProxy => 0,
+                                    bot_core::config::PadBackendKind::Vigem => 1,
+                                },
+                                136.,
+                                cx,
+                                |me, ix, cx| {
+                                    let b = if ix == 0 {
+                                        bot_core::config::PadBackendKind::XInputProxy
+                                    } else {
+                                        bot_core::config::PadBackendKind::Vigem
+                                    };
+                                    me.set_cfg(cx, |c| c.Pad.Backend = b)
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(self.setting_label_link("OCR 识别档", "common-link-ocr", 1, cx))
+                            .child(self.picker(
+                                "pick-ocr-tier-common",
+                                OCR_TIER_OPTIONS[tier_ix],
+                                OCR_TIER_OPTIONS,
+                                tier_ix,
+                                192.,
+                                cx,
+                                |me, ix, cx| {
+                                    let tier = OCR_TIER_NAMES[ix].to_string();
+                                    me.set_cfg(cx, |c| c.VisionSidecar.Tier = tier);
+                                    me.log(match ix {
+                                        1 => "[Info] OCR 识别档已切到 small（精度档，单帧约 241ms），下次开始挂机生效".to_string(),
+                                        _ => "[Info] OCR 识别档已切到 tiny（默认，单帧约 96ms），下次开始挂机生效".to_string(),
+                                    });
+                                },
+                            )),
+                    ),
+            )
+            .child(div().h(px(8.0)).flex_shrink_0())
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(self.switch_pill_link("拟人节奏", "Timing.HumanPacingEnabled", 0, cx))
+                    .child(self.switch_pill_link("后台停靠", "BackgroundParking.Enabled", 3, cx))
+                    .child(self.switch_pill_link("启用全局热键", "Hotkey.Enabled", 0, cx))
+                    .child(ui::clickable(
+                        ui::btn_outline(if recording == Some(false) {
+                            "按下目标键…"
+                        } else {
+                            "修改热键"
+                        }),
+                        "hotkey-record-common",
+                        cx,
+                        |me, cx| me.hotkey_record(false, cx),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(ui::c(ui::TEXT_STRONG))
+                            .child(hotkey_text),
+                    ),
+            )
+            .child(div().h(px(8.0)).flex_shrink_0())
+            .child(tip("超时: 单页 45 秒 · 单场 30 分钟；单场超时只作废本场并回菜单，会话继续跑，不会停挂机"));
+
+        body.into_any_element()
+    }
+
+    /// 查询某折叠分区是否处于展开态（未记录时使用调用方传入的默认展开态）。
+    pub fn section_expanded(&self, key: &str, default_open: bool) -> bool {
+        self.expanded_sections
+            .get(key)
+            .copied()
+            .unwrap_or(default_open)
+    }
+
+    /// 切换某折叠分区的展开/收起态。
+    pub fn toggle_section(&mut self, key: &str, cx: &mut Context<Self>) {
+        // 默认展开的只有「模块设置」(`mod-specific`)，其余默认收起以保证单屏完整展示。
+        let default_open = key == "mod-specific";
+        let cur = self.section_expanded(key, default_open);
+        self.expanded_sections.insert(key.to_string(), !cur);
+        cx.notify();
+    }
+
+    /// 手柄后端显示名。
+    pub fn pad_backend_label(&self, cx: &App) -> String {
+        match self.cfg(cx).Pad.Backend {
+            bot_core::config::PadBackendKind::Vigem => "ViGEmBus 接管".to_string(),
+            bot_core::config::PadBackendKind::XInputProxy => "进程内代理".to_string(),
+        }
+    }
+
+    // ---- 游戏内连接监控（Npcap 抓包 + 悬浮窗 + 全屏兼容）----
+
+    pub fn ingame_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.ingame_running {
+            self.ingame_stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.ingame_running = false;
+            self.hud_overlay.hide();
+            self.log("[Info] [游戏内监控] 已停止实时监控并隐藏悬浮窗");
+            cx.notify();
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ingame_stop = stop.clone();
+        self.ingame_running = true;
+        let tx = self.ingame_tx.clone();
+        let has_npcap = bot_sys::npcap::is_npcap_available();
+        self.log(if has_npcap {
+            "[Success] [游戏内监控] 已启动 Npcap 抓包监控（支持 STUN RTT / 包率 / 对局评级）"
+        } else {
+            "[Info] [游戏内监控] 未检测到 Npcap，已启动系统连接表回落监控"
+        });
+        // 启动监控自动弹出置顶透明 HUD 悬浮窗（不改动游戏窗口模式）
+        self.hud_overlay.show();
+        std::thread::spawn(move || {
+            bot_sys::npcap::run_monitor_loop(stop, move |upd| {
+                let _ = tx.send(upd);
+            });
+        });
+        cx.notify();
+    }
+
+    pub fn ingame_toggle_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.hud_overlay.is_visible() {
+            self.hud_overlay.hide();
+            self.log("[Info] [游戏内监控] 已隐藏桌面悬浮窗");
+        } else {
+            self.hud_overlay.show();
+            self.log("[Info] [游戏内监控] 已显示桌面透明置顶悬浮窗（每 500ms 自动维持最顶端，左键按住可拖动）");
+        }
+        cx.notify();
+    }
+
+    pub fn ingame_force_borderless(&mut self, cx: &mut Context<Self>) {
+        let hwnd = self.locate_game_hwnd();
+        match bot_sys::overlay::force_borderless(hwnd) {
+            Ok(msg) => {
+                self.log(format!("[Success] [全屏兼容] {msg}"));
+                self.hud_overlay.show();
+            }
+            Err(e) => self.log(format!("[Warn] [全屏兼容] {e}")),
+        }
+        cx.notify();
+    }
+
+    // ---- 超宽屏与 MPO 优化（ETK 附加工具）----
+
+    pub fn apply_ultrawide(&mut self, preset: bot_sys::ultrawide::AspectPreset, cx: &mut Context<Self>) {
+        let hwnd = self.locate_game_hwnd();
+        match bot_sys::ultrawide::apply_ultrawide(hwnd, preset) {
+            Ok(msg) => {
+                self.ultrawide_status = msg.clone();
+                self.log(format!("[Success] [超宽屏] {msg}"));
+            }
+            Err(e) => {
+                self.ultrawide_status = e.clone();
+                self.log(format!("[Warn] [超宽屏] {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_mpo(&mut self, cx: &mut Context<Self>) {
+        let target = !self.mpo_disabled;
+        match bot_sys::ultrawide::set_mpo_disabled(target) {
+            Ok(msg) => {
+                self.mpo_disabled = bot_sys::ultrawide::is_mpo_disabled();
+                self.ultrawide_status = msg.clone();
+                self.log(format!("[Success] [MPO 优化] {msg}"));
+            }
+            Err(e) => {
+                self.ultrawide_status = e.clone();
+                self.log(format!("[Warn] [MPO 优化] {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn locate_game_hwnd(&self) -> isize {
+        if self.game_hwnd != 0 {
+            return self.game_hwnd;
+        }
+        find_game_window_for(Some(self.region))
+            .or_else(|| find_game_window_for(None))
+            .unwrap_or(0)
+    }
+
+    // ---- 对战线路（强制 P2P / 更新服 hosts 优选）----
+
+    pub fn route_toggle_tcp(&mut self, cx: &mut Context<Self>) {
+        self.route_block_tcp = !self.route_block_tcp;
+        cx.notify();
+    }
+
+    pub fn route_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.route_busy {
+            return;
+        }
+        self.route_busy = true;
+        let tx = self.route_tx.clone();
+        std::thread::spawn(move || {
+            let p2p = bot_sys::netroute::p2p_status();
+            let hosts = bot_sys::netroute::update_hosts_status();
+            let _ = tx.send((true, "已刷新防火墙与 hosts 状态".into(), p2p, hosts));
+        });
+        cx.notify();
+    }
+
+    pub fn route_p2p_action(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.route_busy {
+            return;
+        }
+        self.route_busy = true;
+        let block_tcp = self.route_block_tcp;
+        let tx = self.route_tx.clone();
+        std::thread::spawn(move || {
+            let res = if enable {
+                bot_sys::netroute::p2p_enable(block_tcp)
+            } else {
+                bot_sys::netroute::p2p_disable()
+            };
+            let p2p = bot_sys::netroute::p2p_status();
+            let hosts = bot_sys::netroute::update_hosts_status();
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send((true, msg, p2p, hosts));
+                }
+                Err(err) => {
+                    let _ = tx.send((false, err, p2p, hosts));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn route_hosts_action(&mut self, optimize: bool, cx: &mut Context<Self>) {
+        if self.route_busy {
+            return;
+        }
+        self.route_busy = true;
+        let tx = self.route_tx.clone();
+        std::thread::spawn(move || {
+            let res = if optimize {
+                bot_sys::netroute::optimize_update_hosts()
+            } else {
+                bot_sys::netroute::restore_update_hosts()
+            };
+            let p2p = bot_sys::netroute::p2p_status();
+            let hosts = bot_sys::netroute::update_hosts_status();
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send((true, msg, p2p, hosts));
+                }
+                Err(err) => {
+                    let _ = tx.send((false, err, p2p, hosts));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// 日志保留说明（挂机与日志页尾部）。
+    pub fn retention_note(&self, cx: &App) -> String {
+        let cfg = self.cfg(cx);
+        format!(
+            "日志保留：最多 {} 个文件 / {} 天（data-beta\\logs）· 级别 {}",
+            cfg.MaxLogFiles, cfg.LogRetentionDays, cfg.FileLogLevel
+        )
+    }
+
+    /// 手柄页四行状态之一：某个服的「游戏目录 / 代理是否已投放」。
+    ///
+    /// 为什么做成实时探测而不是缓存：用户点「投放代理」「撤回代理」「手动选择目录」
+    /// 之后这三行必须立刻反映新状态，缓存住就会出现「日志说投放成功、状态行还写着未定位」。
+    /// 探测本身只查文件是否存在 + 走一遍定位链，`--paths` 实测 0.185s，够快。
+    pub fn pad_dir_status(&self, _cx: &App, intl: bool) -> String {
+        let p = bot_sys::gamepath::profile(intl);
+        let label = p.label;
+        // 优先用运行中进程的映像目录（最准），退回定位链（读配置 + 扫 Steam 库）。
+        let dir = bot_sys::gamepath::game_bin_dir(p).or_else(|| {
+            bot_sys::gamepath::locate_game_exe(p, None)
+                .and_then(|e| e.parent().map(|x| x.to_path_buf()))
+        });
+        match dir {
+            Some(d) => {
+                if bot_sys::proxy::has_proxy(&d) {
+                    format!("{label}: 已定位 · 代理已投放（{}）", d.display())
+                } else {
+                    format!("{label}: 已定位 · 未投放代理（{}）", d.display())
+                }
+            }
+            None => format!("{label}: 未定位到游戏目录"),
+        }
+    }
+
+    /// 手柄页状态行之一：「代理组件状态」——优先检测内嵌字节是否完整，其次看 exe 同级目录。
+    pub fn exe_dir_proxy_status(&self) -> String {
+        let d3 = self.exe_dir.join(bot_sys::proxy::DLL13).is_file();
+        let d4 = self.exe_dir.join(bot_sys::proxy::DLL14).is_file();
+        let embedded_ok = !bot_sys::proxy::EMBEDDED_DLL13.is_empty()
+            && !bot_sys::proxy::EMBEDDED_DLL14.is_empty();
+        if d3 && d4 {
+            "代理组件: 已就绪（程序目录外置 xinput1_3.dll / xinput1_4.dll）".to_string()
+        } else if embedded_ok {
+            "代理组件: 已就绪（xinput1_3.dll / xinput1_4.dll 已内嵌，可直接投放）".to_string()
+        } else {
+            format!(
+                "代理组件: 缺失（{}= {}, {}= {}）",
+                bot_sys::proxy::DLL13,
+                if d3 { "有" } else { "缺" },
+                bot_sys::proxy::DLL14,
+                if d4 { "有" } else { "缺" }
+            )
+        }
+    }
+}
+
+/// 一个「标签 + 只读值块」竖排块（挂机页运行设置的三联参数）。
+fn value_block(label: &'static str, value: impl Into<gpui::SharedString>) -> AnyElement {
+    v_flex()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(ui::c(ui::TEXT_MUTED))
+                .child(label),
+        )
+        .child(ui::dropdown(value))
+        .into_any_element()
+}
+
+/// 配置键 → 当前布尔值。返回 `None` 表示这个键没有对应的配置字段。
+fn cfg_bool(cfg: &AppConfig, key: &str) -> Option<bool> {
+    Some(match key {
+        "BackgroundParking.Enabled" => cfg.BackgroundParking.Enabled,
+        "Timing.HumanPacingEnabled" => cfg.Timing.HumanPacingEnabled,
+        "AutoCloseWhenDone" => cfg.AutoCloseWhenDone,
+        "DryRun" => cfg.DryRun,
+        "MyLeague.OnlyKeyMatches" => cfg.MyLeague.OnlyKeyMatches,
+        "MyLeague.BuyExpBoost" => cfg.MyLeague.BuyExpBoost,
+        "MyLeague.BuyCoachBoost" => cfg.MyLeague.BuyCoachBoost,
+        "MyLeague.BuyConditionBoost" => cfg.MyLeague.BuyConditionBoost,
+        "CnMyLeague.BuyExpBoost" => cfg.CnMyLeague.BuyExpBoost,
+        "CnMyLeague.BuyCoachBoost" => cfg.CnMyLeague.BuyCoachBoost,
+        "CnMyLeague.BuyConditionBoost" => cfg.CnMyLeague.BuyConditionBoost,
+        "PostMatchActivity.AutoAdvanceWeeklyTasks" => cfg.PostMatchActivity.AutoAdvanceWeeklyTasks,
+        "StudTraining.TrainGoalkeepers" => cfg.StudTraining.TrainGoalkeepers,
+        "StudTraining.SkillCardAll" => cfg.StudTraining.SkillCardAll,
+        "ShowRuntimeLog" => cfg.ShowRuntimeLog,
+        "FileLogEnabled" => cfg.FileLogEnabled,
+        "Notify.OnStop" => cfg.Notify.OnStop,
+        "Notify.OnError" => cfg.Notify.OnError,
+        "Notify.OnMatchDone" => cfg.Notify.OnMatchDone,
+        "Notify.OnMaxLevel" => cfg.Notify.OnMaxLevel,
+        "Notify.OnWarnLog" => cfg.Notify.OnWarnLog,
+        "Notify.OnRunningSummary" => cfg.Notify.OnRunningSummary,
+        "Hotkey.Enabled" => cfg.Hotkey.Enabled,
+        "Update.CheckOnStartup" => cfg.Update.CheckOnStartup,
+        "Update.IncludePrerelease" => cfg.Update.IncludePrerelease,
+        "Update.AutoDownloadInstall" => cfg.Update.AutoDownloadInstall,
+        "Audio.MuteGame" => cfg.Audio.MuteGame,
+        // 满级换人用的是联赛模块的字段（官方同一份配置里也是 MyLeague.AutoSwapMaxLevel）
+        "Swap.Enabled" => cfg.MyLeague.AutoSwapMaxLevel,
+        // 开发者页两个存帧开关
+        "FrameDump.Enabled" => cfg.FrameDump.Enabled,
+        "Learning.CollectSuspicious" => cfg.Learning.CollectSuspicious,
+        _ => return None,
+    })
+}
+
+/// 写回配置。返回 `false` 表示这个键没有对应字段（纯前端状态）。
+fn set_cfg_bool(cfg: &mut AppConfig, key: &str, value: bool) -> bool {
+    match key {
+        "BackgroundParking.Enabled" => cfg.BackgroundParking.Enabled = value,
+        "Timing.HumanPacingEnabled" => cfg.Timing.HumanPacingEnabled = value,
+        "AutoCloseWhenDone" => cfg.AutoCloseWhenDone = value,
+        "DryRun" => cfg.DryRun = value,
+        "MyLeague.OnlyKeyMatches" => cfg.MyLeague.OnlyKeyMatches = value,
+        "MyLeague.BuyExpBoost" => cfg.MyLeague.BuyExpBoost = value,
+        "MyLeague.BuyCoachBoost" => cfg.MyLeague.BuyCoachBoost = value,
+        "MyLeague.BuyConditionBoost" => cfg.MyLeague.BuyConditionBoost = value,
+        "CnMyLeague.BuyExpBoost" => cfg.CnMyLeague.BuyExpBoost = value,
+        "CnMyLeague.BuyCoachBoost" => cfg.CnMyLeague.BuyCoachBoost = value,
+        "CnMyLeague.BuyConditionBoost" => cfg.CnMyLeague.BuyConditionBoost = value,
+        "PostMatchActivity.AutoAdvanceWeeklyTasks" => {
+            cfg.PostMatchActivity.AutoAdvanceWeeklyTasks = value
+        }
+        "StudTraining.TrainGoalkeepers" => cfg.StudTraining.TrainGoalkeepers = value,
+        "StudTraining.SkillCardAll" => cfg.StudTraining.SkillCardAll = value,
+        "ShowRuntimeLog" => cfg.ShowRuntimeLog = value,
+        "FileLogEnabled" => cfg.FileLogEnabled = value,
+        "Notify.OnStop" => cfg.Notify.OnStop = value,
+        "Notify.OnError" => cfg.Notify.OnError = value,
+        "Notify.OnMatchDone" => cfg.Notify.OnMatchDone = value,
+        "Notify.OnMaxLevel" => cfg.Notify.OnMaxLevel = value,
+        "Notify.OnWarnLog" => cfg.Notify.OnWarnLog = value,
+        "Notify.OnRunningSummary" => cfg.Notify.OnRunningSummary = value,
+        "Hotkey.Enabled" => cfg.Hotkey.Enabled = value,
+        "Update.CheckOnStartup" => cfg.Update.CheckOnStartup = value,
+        "Update.IncludePrerelease" => cfg.Update.IncludePrerelease = value,
+        "Update.AutoDownloadInstall" => cfg.Update.AutoDownloadInstall = value,
+        "Audio.MuteGame" => {
+            cfg.Audio.MuteGame = value;
+            let _ = bot_sys::audio::apply_game_mute(value);
+        }
+        "Swap.Enabled" => cfg.MyLeague.AutoSwapMaxLevel = value,
+        "FrameDump.Enabled" => cfg.FrameDump.Enabled = value,
+        "Learning.CollectSuspicious" => cfg.Learning.CollectSuspicious = value,
+        _ => return false,
+    }
+    true
+}
+
+/// 非 YAML 行（文件头、旧版 .log/.txt）按内容猜级别。
+///
+/// 与正式版 `GuessLegacyLevel` 同义：认 `[ERROR]/[WARN]/[OK]/[DEBUG]` 这几种前缀，
+/// 认不出来一律 Info —— 猜错级别最多是颜色不对，比整行不显示强。
+// MARK: 更新下载与交换
+
+/// 下载候选地址 → 校验 → 拆包 → 原子交换。返回给用户看的一句话。
+///
+/// ## 为什么候选之间要「回卷文件长度」
+///
+/// 同一份字节有多个来源（主源 / 各加速镜像 / GitHub 直连）。前一个来源下了一半
+/// 就断掉、下一个来源接着往同一个文件里写 —— 不截断就会得到「前半段来自 A、
+/// 后半段来自 B」的缝合怪，SHA256 必然对不上但报错信息会指向哈希而不是网络。
+///
+/// ## SHA256 什么时候一定校验
+///
+/// 清单给了哈希就必须对上，否则换上一个来源不明的 exe 是不可接受的。清单没给
+/// （老版本发版）时只靠「体积 + 是 PE 文件」兜底，这种情况下日志会明确写出来。
+fn download_and_apply(
+    info: &bot_sys::update::UpdateInfo,
+    exe_path: &std::path::Path,
+    temp_root: &std::path::Path,
+    tx: &std::sync::mpsc::Sender<(u8, String)>,
+    launch: bool,
+) -> Result<String, String> {
+    let stamp = format!("{}", std::process::id());
+    let work = temp_root.join(format!("v{}-{stamp}", info.version));
+    std::fs::create_dir_all(&work).map_err(|e| format!("建临时目录失败：{e}"))?;
+    let bin = work.join("download.bin");
+
+    let expected = info
+        .expected_sha256
+        .as_ref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64);
+
+    // 优先走差量补丁通道（免下整包 94 MB exe）：任何一步校验失败自动无缝回退整包下载。
+    if info.single_executable && !info.delta_urls.is_empty() {
+        if let Some(note) = try_delta_update(info, exe_path, &work, expected.as_deref(), tx, launch)
+        {
+            return Ok(note);
+        }
+    }
+
+    let mut last_err = String::from("没有可用的下载地址");
+    let mut ok = false;
+    for (i, url) in info.urls.iter().enumerate() {
+        let host = bot_sys::http::host_of(url).unwrap_or_else(|| "?".into());
+        let _ = tx.send((
+            0,
+            format!("下载中（{}/{}) {host}…", i + 1, info.urls.len()),
+        ));
+        // 每个候选都从零写：File::create 会截断，这就是「回卷」。
+        let mut last_report = 0u64;
+        let r = bot_sys::http::download_to(url, &bin, &mut |written, _total| {
+            // 每 2 MB 报一次：100 MB 的包不会把界面刷成刷屏，而进度条仍然在动。
+            if written - last_report >= 2 * 1024 * 1024 {
+                last_report = written;
+                let pct = if info.total_bytes > 0 {
+                    ((written as f64 / info.total_bytes as f64) * 100.0).min(99.0) as u8
+                } else {
+                    50
+                };
+                let _ = tx.send((
+                    pct,
+                    format!(
+                        "下载中 {:.1} / {:.1} MB（{host}）",
+                        written as f64 / 1_048_576.0,
+                        info.total_bytes as f64 / 1_048_576.0
+                    ),
+                ));
+            }
+        });
+        match r {
+            Ok(n) => {
+                // Content-Length 与实际不符时上面的 download_to 不报错（分块传输没有长度），
+                // 这里用清单登记的体积兜一次。
+                if info.total_bytes > 0 && n != info.total_bytes as u64 {
+                    last_err = format!("{host} 体积不符：收到 {n} 字节，清单登记 {}", info.total_bytes);
+                    continue;
+                }
+                ok = true;
+                break;
+            }
+            Err(e) => {
+                last_err = format!("{host}：{e}");
+                let _ = std::fs::remove_file(&bin);
+            }
+        }
+    }
+    if !ok {
+        return Err(format!("所有下载通道均失败（最后一条：{last_err}）"));
+    }
+
+    let _ = tx.send((99, "校验完整性…".to_string()));
+    let got = bot_sys::applier::sha256_file(&bin)?;
+    if let Some(want) = &expected {
+        if &got != want {
+            let _ = std::fs::remove_file(&bin);
+            return Err(format!(
+                "SHA256 不符（实际 {}…，期望 {}…），已丢弃下载内容",
+                &got[..12],
+                &want[..12]
+            ));
+        }
+    }
+
+    // 取出新版 exe：裸 exe 直接用；zip 解压后找第一层（或根级）的 exe。
+    let new_exe = if info.single_executable {
+        let head = std::fs::read(&bin).map_err(|e| format!("读取下载内容失败：{e}"))?;
+        if !head.starts_with(b"MZ") {
+            return Err("下载内容不是 PE 可执行文件（镜像可能返回了错误页）".to_string());
+        }
+        bin.clone()
+    } else {
+        let _ = tx.send((99, "解包…".to_string()));
+        let dir = work.join("extracted");
+        unzip_to(&bin, &dir)?;
+        find_exe(&dir).ok_or_else(|| "zip 里找不到 exe".to_string())?
+    };
+
+    let _ = tx.send((99, "交换文件…".to_string()));
+    bot_sys::applier::swap_exe(exe_path, &new_exe)?;
+    if launch {
+        bot_sys::applier::launch_new_version(exe_path)?;
+    }
+    let _ = std::fs::remove_dir_all(&work);
+
+    let hash_note = if expected.is_some() {
+        "SHA256 已校验"
+    } else {
+        "清单未提供 SHA256，仅校验体积"
+    };
+    // 只有真启动了新实例才能说「已启动」；`--apply-test` 走 launch=false，
+    // 说「已启动」就是在报告一件没发生的事。
+    if launch {
+        Ok(format!(
+            "[Info] v{} 已就位（{hash_note}），新版本已启动，本窗口即将退出",
+            info.version
+        ))
+    } else {
+        Ok(format!(
+            "[Info] v{} 已就位（{hash_note}），未启动新实例（测试模式）",
+            info.version
+        ))
+    }
+}
+
+/// 尝试差量更新：下载小体积 `.ebdp` 补丁 → 本地与当前 exe 合成新版 → 双 SHA256 校验 → 原子交换。
+/// 返回 `Some(成功说明)` 表示已彻底完成；返回 `None` 表示不可用/校验失败，由调用方无缝回退整包下载。
+fn try_delta_update(
+    info: &bot_sys::update::UpdateInfo,
+    exe_path: &std::path::Path,
+    work: &std::path::Path,
+    expected_new_sha: Option<&str>,
+    tx: &std::sync::mpsc::Sender<(u8, String)>,
+    launch: bool,
+) -> Option<String> {
+    // 若清单给出了源 exe 期望哈希，先本地比对：不匹配说明本机 exe 被改过，直接跳过下载省流量。
+    if let Some(want_old) = info
+        .delta_from_sha256
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+    {
+        if let Ok(cur_sha) = bot_sys::applier::sha256_file(exe_path) {
+            if cur_sha != want_old {
+                let _ = tx.send((0, "本机版本哈希与差量基线不符，回退整包下载…".to_string()));
+                return None;
+            }
+        }
+    }
+
+    let patch_file = work.join("update.ebdp");
+    let patched_exe = work.join("patched.exe");
+    let mut downloaded = false;
+    let mut patch_written = 0u64;
+
+    for (i, url) in info.delta_urls.iter().enumerate() {
+        let host = bot_sys::http::host_of(url).unwrap_or_else(|| "?".into());
+        let _ = tx.send((
+            0,
+            format!("差量补丁下载中（{}/{}) {host}…", i + 1, info.delta_urls.len()),
+        ));
+        let mut last_report = 0u64;
+        let r = bot_sys::http::download_to(url, &patch_file, &mut |written, _total| {
+            if written - last_report >= 512 * 1024 {
+                last_report = written;
+                let pct = if info.delta_bytes > 0 {
+                    ((written as f64 / info.delta_bytes as f64) * 90.0).min(90.0) as u8
+                } else {
+                    45
+                };
+                let _ = tx.send((
+                    pct,
+                    format!(
+                        "差量补丁 {:.1} / {:.1} MB（{host}）",
+                        written as f64 / 1_048_576.0,
+                        info.delta_bytes as f64 / 1_048_576.0
+                    ),
+                ));
+            }
+        });
+        if let Ok(n) = r {
+            if info.delta_bytes > 0 && n != info.delta_bytes as u64 {
+                let _ = std::fs::remove_file(&patch_file);
+                continue;
+            }
+            patch_written = n;
+            downloaded = true;
+            break;
+        }
+        let _ = std::fs::remove_file(&patch_file);
+    }
+    if !downloaded {
+        let _ = tx.send((0, "差量补丁下载失败，自动回退整包下载…".to_string()));
+        return None;
+    }
+
+    if let Some(want_patch_sha) = info
+        .delta_sha256
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+    {
+        if bot_sys::applier::sha256_file(&patch_file).ok().as_deref() != Some(want_patch_sha.as_str())
+        {
+            let _ = std::fs::remove_file(&patch_file);
+            let _ = tx.send((0, "差量补丁校验不通过，自动回退整包下载…".to_string()));
+            return None;
+        }
+    }
+
+    let _ = tx.send((94, "正在本地合成新版程序（差量应用）…".to_string()));
+    if let Err(e) = bot_sys::deltapatch::apply_patch(exe_path, &patch_file, &patched_exe) {
+        let _ = std::fs::remove_file(&patch_file);
+        let _ = std::fs::remove_file(&patched_exe);
+        let _ = tx.send((0, format!("差量合成失败（{e}），自动回退整包下载…")));
+        return None;
+    }
+
+    if let Some(want_new) = expected_new_sha {
+        if bot_sys::applier::sha256_file(&patched_exe).ok().as_deref() != Some(want_new) {
+            let _ = std::fs::remove_file(&patched_exe);
+            let _ = tx.send((0, "差量合成后 SHA256 不符，自动回退整包下载…".to_string()));
+            return None;
+        }
+    }
+    let head = std::fs::read(&patched_exe).ok()?;
+    if !head.starts_with(b"MZ") {
+        let _ = std::fs::remove_file(&patched_exe);
+        return None;
+    }
+
+    let _ = tx.send((99, "交换文件…".to_string()));
+    if bot_sys::applier::swap_exe(exe_path, &patched_exe).is_err() {
+        return None;
+    }
+    if launch && bot_sys::applier::launch_new_version(exe_path).is_err() {
+        return None;
+    }
+    let _ = std::fs::remove_dir_all(work);
+
+    let delta_mb = patch_written as f64 / 1_048_576.0;
+    let full_mb = info.total_bytes as f64 / 1_048_576.0;
+    let summary = if info.total_bytes > 0 {
+        format!("差量补丁 {delta_mb:.1} MB，省去整包 {full_mb:.1} MB，双 SHA256 已校验")
+    } else {
+        format!("差量补丁 {delta_mb:.1} MB，双 SHA256 已校验")
+    };
+    if launch {
+        Some(format!(
+            "[Info] v{} 差量更新已就位（{summary}），新版本已启动，本窗口即将退出",
+            info.version
+        ))
+    } else {
+        Some(format!(
+            "[Info] v{} 差量更新已就位（{summary}），未启动新实例（测试模式）",
+            info.version
+        ))
+    }
+}
+
+/// 极简 zip 解包（只认 store + deflate，够解官方发的发版包）。
+/// 解包 zip 到 `out`。用系统的 `tar.exe`（Windows 10 1803 起自带 bsdtar，认 zip）。
+///
+/// 自己写 deflate 解码器是能写的，但那是 400 行没人测过的位操作代码，只在
+/// 「兼容 ≤2.0.2 老发版 zip」这条冷路径上跑 —— 一旦有 bug 就是把一个坏 exe
+/// 换上去。系统自带 bsdtar 用的是 libarchive，比这个项目里任何自研代码都可靠。
+fn unzip_to(zip: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("建解包目录失败：{e}"))?;
+    let o = bot_sys::exec::run(
+        "tar.exe",
+        &[
+            "-xf",
+            &zip.to_string_lossy(),
+            "-C",
+            &out.to_string_lossy(),
+        ],
+        std::time::Duration::from_secs(120),
+    );
+    if o.status != 0 || o.timed_out {
+        return Err(format!("解包失败（tar 退出码 {}）：{}", o.status, o.text.trim()));
+    }
+    Ok(())
+}
+
+/// 在解包目录里找一个 exe：先根级，再一层子目录（老发版包的内层目录不固定）。
+fn find_exe(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    while let Some(d) = dirs.pop() {
+        let rd = std::fs::read_dir(&d).ok()?;
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if dirs.len() < 8 {
+                    dirs.push(p);
+                }
+            } else if p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+            {
+                // 多个 exe 时取最大的那个：发版包里常常带一堆运行时 dll/exe。
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
+                    best = Some((size, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+// MARK: 渲染
+
+impl Render for ConsoleApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 先把上一帧（或上几帧）换下来的预览纹理从 sprite atlas 里摘掉。
+        //
+        // `pump_events` 拿不到 `&mut Window`，只能把旧 `RenderImage` 攒在
+        // `preview_image_stale` 里，到这里统一 `drop_image`。少这一步，
+        // atlas 里每帧留一份整帧纹理 —— 挂机越久显存越满、整机越卡。
+        self.flush_stale_preview_images(window);
+        let mode = self.mode;
+
+        // 中栏内容由 NavMode 决定（正式版：10 个页面各有自己的面板）
+        let body = match mode {
+            NavMode::Home => pages::home(self, cx),
+            NavMode::Game => pages::game(self, cx),
+            NavMode::Settings | NavMode::DevTools => {
+                if mode == NavMode::DevTools {
+                    pages::devtools(self, cx)
+                } else {
+                    pages::settings(self, cx)
+                }
+            }
+            NavMode::Update => pages::update(self, cx),
+            NavMode::GitHub => pages::github(self, cx),
+            NavMode::Network => pages::network(self, cx),
+            NavMode::LogViewer => pages::logs(self, cx),
+            NavMode::Feedback => pages::feedback(self, cx),
+            NavMode::About => pages::about(self, cx),
+        };
+
+        // 中栏顶部的三级页签条（首页没有）
+        let subtabs = if mode.subtabs_for(self.region).is_empty() {
+            None
+        } else {
+            Some(
+                shell::render_subtabs(mode, self.region, self.subtab(mode), cx).into_any_element(),
+            )
+        };
+
+        // 右栏三态：首页不显示、设置类折叠成窄条、挂机页完整
+        let right = match mode.right_column() {
+            nav::RightColumn::Hidden => None,
+            // 设置类页面右栏默认折叠，但**必须能展开**：早先这里无视开关恒渲染窄条，
+            // 点窄条时状态翻了却没有任何视觉变化 —— 表现为「点了没反应」。
+            // 挂机页与设置类各有一个开关，各自的默认值都保留官方截图的像素基准。
+            nav::RightColumn::Collapsed if !self.side_open => {
+                Some(right_panel::render_collapsed(cx).into_any_element())
+            }
+            nav::RightColumn::Full if !self.right_open => {
+                Some(right_panel::render_collapsed(cx).into_any_element())
+            }
+            nav::RightColumn::Collapsed | nav::RightColumn::Full => Some(
+                right_panel::render(
+                    right_panel::RightPanelData {
+                        preview: self.preview.as_ref(),
+                        preview_image: self.preview_image.as_ref(),
+                        preview_on: self.preview_on,
+                        preview_rect: &self.dwm_rect,
+                        preview_hwnd: &self.self_hwnd,
+                        dwm_active: self.dwm_active,
+                        screen_label: self.last_screen_label(),
+                        state_label: self.runtime.snapshot().state.label(),
+                        module_name: self.selected().name,
+                        matches: self.engine_matches,
+                        key_matches: self.engine_key_matches,
+                        leveled: self.leveled_count(),
+                        elapsed_s: self.engine_elapsed,
+                        logs: &self.logs,
+                        log_scroll: &self.log_scroll,
+                        log_filter_ix: self.pick_ix("pick-rp-filter", 0),
+                        log_filter_open: self.is_select_open("pick-rp-filter"),
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            ),
+        };
+
+        // 外壳：顶栏横跨整个窗口，下面才是三列
+        v_flex()
+            .w_full()
+            .h_full()
+            .bg(ui::c(ui::BG_APP))
+            .text_color(ui::c(ui::TEXT))
+            .child(shell::render_top_bar(self, window, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(shell::render_rail(self, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .when_some(subtabs, |this, tabs| {
+                                this.child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(46.))
+                                        .flex_shrink_0()
+                                        .px(px(ui::CONTENT_PAD))
+                                        .border_b_1()
+                                        .border_color(ui::c(ui::BORDER_LINE))
+                                        .items_center()
+                                        .child(tabs),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("page-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .px(px(ui::CONTENT_PAD))
+                                    .py(px(ui::CONTENT_PAD))
+                                    .child(body),
+                            ),
+                    )
+                    .when_some(right, |this, panel| this.child(panel)),
+            )
+    }
+}
+
+impl ConsoleApp {
+    /// 右栏「当前画面」标签：由引擎最近一帧上报的界面名给出。
+    fn last_screen_label(&self) -> &str {
+        self.last_screen.as_deref().unwrap_or("—")
+    }
+
+    /// 球员满级数（Rust 引擎侧尚未单独上报，先取关键比赛数之外的 0。
+    /// 为什么不用假数字：宁可显示 0 也不编造战绩）。
+    fn leveled_count(&self) -> u64 {
+        0
+    }
+}
+
+// MARK: 窗口 / IO 决策
+
+/// 「用真实 IO 还是演练」的决策结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoPlan {
+    pub hwnd: isize,
+    /// true = 抓真实画面 + 发真实按键；false = DryRun（空转）。
+    pub real: bool,
+    /// 需要提示用户的告警（real=false 时非空）。
+    pub warnings: Vec<&'static str>,
+}
+
+/// 由「是否找到游戏窗口」推导 IO 方案。
+///
+/// 抽成纯函数是为了可测：`start()` 里那段逻辑嵌在需要 `Context<Self>` 的方法中，
+/// 单测没法覆盖。而「没窗口必须告警」是防止用户挂了几小时发现一场没打的关键，
+/// 必须能测。
+pub fn plan_io(hwnd: Option<isize>) -> IoPlan {
+    let h = hwnd.unwrap_or(0);
+    let real = h != 0;
+    let warnings = if real {
+        Vec::new()
+    } else {
+        vec![
+            "[Warn] 未找到游戏窗口 —— 当前为演练模式（DryRun）",
+            "[Warn] 演练模式不会发送任何手柄按键，也不会产生战绩",
+            "[Warn] 请先启动游戏，再点停止后重新开始",
+        ]
+    };
+    IoPlan {
+        hwnd: h,
+        real,
+        warnings,
+    }
+}
+
+/// 按可选服务器归属精确匹配游戏进程的主窗口句柄（对齐正式版 `GameWindow.cs`）。
+///
+/// - `Some(ServerRegion::Intl)`：只认 `eFootball.exe` 的可见主窗口；
+/// - `Some(ServerRegion::Cn)`：只认 `eFootballOnline.exe` 的可见主窗口；
+/// - `None`：两服进程都认（供「窗口防卡死」等跨服工具使用）。
+///
+/// 彻底杜绝旧版「只看窗口标题含 eFootball / 实况足球」把资源管理器目录、浏览器标签页
+/// 或另一服客户端误抓成游戏画面的问题。
+fn find_game_window() -> Option<isize> {
+    find_game_window_for(None)
+}
+
+#[cfg(windows)]
+fn find_game_window_for(region: Option<ServerRegion>) -> Option<isize> {
+    let mut target_pids: Vec<u32> = match region {
+        Some(ServerRegion::Intl) => bot_sys::gamepath::pids_of(bot_sys::gamepath::INTL_GAME_EXE),
+        Some(ServerRegion::Cn) => bot_sys::gamepath::pids_of(bot_sys::gamepath::CN_GAME_EXE),
+        None => {
+            let mut v = bot_sys::gamepath::pids_of(bot_sys::gamepath::INTL_GAME_EXE);
+            v.extend(bot_sys::gamepath::pids_of(bot_sys::gamepath::CN_GAME_EXE));
+            v
+        }
+    };
+    target_pids.sort_unstable();
+    target_pids.dedup();
+    if target_pids.is_empty() {
+        return None;
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    struct ScanCtx {
+        pids: Vec<u32>,
+        best_hwnd: Option<isize>,
+        best_area: i64,
+    }
+
+    extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let ctx = &mut *(lparam as *mut ScanCtx);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if ctx.pids.binary_search(&pid).is_err() {
+                return 1;
+            }
+            let mut r = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return 1;
+            }
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            if w < 320 || h < 240 {
+                return 1;
+            }
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+            let area = (w as i64) * (h as i64);
+            if area > ctx.best_area {
+                ctx.best_area = area;
+                ctx.best_hwnd = Some(hwnd);
+            }
+            1
+        }
+    }
+
+    let mut ctx = ScanCtx {
+        pids: target_pids,
+        best_hwnd: None,
+        best_area: 0,
+    };
+    unsafe {
+        EnumWindows(enum_proc, &mut ctx as *mut ScanCtx as isize);
+    }
+    ctx.best_hwnd
+}
+
+#[cfg(not(windows))]
+fn find_game_window_for(_region: Option<ServerRegion>) -> Option<isize> {
+    None
+}
+
+fn spawn_ticker(cx: &mut App, entity: gpui::Entity<ConsoleApp>) {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = entity.update(cx, |app, cx| {
+                // 引擎事件是统计的唯一真相来源；本地 tick 只在本机计时（无引擎时也能看到用时）
+                app.pump_events(cx);
+                app.pump_notify(cx);
+                app.runtime.tick();
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
+/// `--paths`：把游戏定位结果全打出来。现场排查「为什么找不到游戏」用它，
+/// 不用开界面、不用管理员权限、不碰游戏进程。
+fn paths_report() {
+    use std::io::Write as _;
+    let mut w = std::io::stdout();
+    let _ = writeln!(w, "\n===== 游戏路径定位 =====");
+    for intl in [true, false] {
+        let p = bot_sys::gamepath::profile(intl);
+        let _ = writeln!(w, "\n[{}]", p.label);
+        let _ = writeln!(
+            w,
+            "  进程 {}：运行中 {} 个",
+            p.process_name,
+            bot_sys::gamepath::running_count(p)
+        );
+        match bot_sys::gamepath::locate_settings(p, "") {
+            Some(s) => {
+                let _ = writeln!(w, "  Settings.exe：{}", s.display());
+                if let Some(d) = bot_sys::gamepath::game_directory(p, "") {
+                    let _ = writeln!(w, "  游戏目录：{}", d.display());
+                }
+            }
+            None => {
+                let _ = writeln!(w, "  Settings.exe：未定位（游戏没启动过就找不到）");
+            }
+        }
+        match bot_sys::gamepath::locate_game_exe(p, None) {
+            Some(e) => {
+                let _ = writeln!(w, "  游戏本体：{}", e.display());
+                if let Some(d) = e.parent() {
+                    let _ = writeln!(
+                        w,
+                        "  投放目标：{}（代理已投放：{}）",
+                        d.display(),
+                        bot_sys::proxy::has_proxy(d)
+                    );
+                }
+            }
+            None => {
+                let _ = writeln!(w, "  游戏本体：未定位");
+            }
+        }
+    }
+    let libs = bot_sys::gamepath::steam_libraries();
+    let _ = writeln!(w, "\nSteam 库：{} 个", libs.len());
+    for l in libs {
+        let _ = writeln!(w, "  {}", l.display());
+    }
+}
+
+/// 装 panic 钩子：把 panic 文本落到 `data-beta/panic-*.txt`。
+///
+/// 为什么必须有：release 配置是 `panic = "abort"`（`Cargo.toml` 的 `[profile.release]`），
+/// panic 之后进程直接 `__fastfail(7)`，Windows 事件日志里只有
+/// `0xc0000409 / BEX64 / P9:7`，**一个字的原因都没有**。用户报「点一下某个按钮就闪退」
+/// 时，没有这个钩子就只能靠猜。GUI 子系统下 stderr 也是黑洞，打不到任何地方。
+///
+/// 写盘失败不重试、不 panic：钩子里再 panic 会直接把 abort 变成死循环。
+fn install_panic_hook() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "?".into());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "（payload 不是字符串）".into()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let text = format!(
+            "位置：{loc}\n消息：{payload}\n\n调用栈：\n{bt}\n",
+        );
+        // 文件名带秒级时间戳：连点几次能分别留下证据，不会被后一次覆盖。
+        let (y, mo, d, h, mi, s) = bot_sys::filelog::now_parts6();
+        let dir = bot_core::config::AppConfig::beta_data_dir(&exe_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("panic-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.txt"));
+        let _ = std::fs::write(&path, &text);
+        // panic 之后进程会 `__fastfail(7)` 直接死，`Drop` 全不跑。
+        // 这里抢在死之前把手柄接管状态清掉：否则共享内存里 `PAD_FLAG_ACTIVE`
+        // 一直挂着，用户看到「软件明明没开，手柄却还写着被接管」。
+        // C 侧 1500ms 心跳超时会自己透传，所以这不影响游戏能不能操作，
+        // 只是让状态和现实一致（并顺手把 PANIC 置位，让代理立刻松手）。
+        let _ = bot_input::proxy::clear_takeover_default();
+        // 有控制台时也打一份（`--xxx` 诊断分支跑在终端里，看得到）。
+        eprintln!("[panic] {text}");
+    }));
+}
+
+/// 退出前的最后一道清理（正常退、新版本接管、panic 之外的所有路径都会走到）。
+///
+/// 三件事，对应三个「软件已经关了但东西还在动」的现场：
+///
+/// 1. **把手柄接管状态复位**。`PAD_FLAG_ACTIVE` 留在共享内存里时，
+///    界面上的「接管中」灯一直亮着，用户以为还有东西在操作游戏。
+///    顺手置 `PANIC` 让 C 侧立刻透传，不等 1500ms 心跳超时。
+/// 2. **把还没恢复的物理手柄恢复回来**。`pad-restore.txt` 是落盘的恢复记录，
+///    引擎线程正常收尾时会 `restore_all`；但如果退出走的是 UI 线程先死的那条路，
+///    这里补一刀 —— 真手柄卡在「被禁用」状态是最难自救的故障。
+/// 3. **收掉残留的视觉服务**。作业对象会兜住它，但那是内核行为，用户看不见；
+///    这里主动杀一次，好让日志和现实一致。
+pub(crate) fn final_cleanup() {
+    let _ = bot_input::proxy::clear_takeover_default();
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    if bot_padctl::has_pending_restore(&exe_dir) {
+        // 走 `unless_other_session`：退出兜底与引擎线程同进程，若标记里是**自己**
+        // 的 pid（引擎线程异常退出、没来得及撤标记），必须照样恢复 ——
+        // 否则用户的手柄永远禁用在设备管理器里，这是最难自救的故障。
+        match bot_padctl::restore_all_unless_other_session(&exe_dir) {
+            Some((n, msg)) => {
+                if n > 0 {
+                    eprintln!("[cleanup] 退出恢复手柄 {n} 个：{msg}");
+                }
+            }
+            None => eprintln!("[cleanup] 新挂机会话已接管手柄，跳过恢复"),
+        }
+    }
+    // 无论有没有待恢复记录，都把自己留下的会话标记清掉：留着一条指向已退出
+    // 进程的标记本身无害（pid 复用那一层已经挡住），但下次排障时看到它还在，
+    // 会误以为「上次退出时挂机还没结束」。
+    if !bot_padctl::is_other_bot_session_active(&exe_dir) {
+        bot_padctl::remove_session_marker(&exe_dir);
+    }
+
+    let killed = bot_sys::orphan::kill_orphans_named("vision-svc.exe");
+    for k in &killed {
+        eprintln!("[cleanup] 收掉视觉服务 pid={}（父进程 {} 已退出）", k.pid, k.ppid);
+    }
+
+    // 兜底恢复游戏音频（若用户开启了挂机静音后直接关闭窗口）
+    let _ = bot_sys::audio::apply_game_mute(false);
+}
+
+/// 控制台类入口（跑完就 `exit`，不出界面）。
+///
+/// 这批开关**不能**自提权：`ShellExecuteW("runas")` 起的是新进程，标准输出不会
+/// 回到调用者的终端 —— 一旦在这里提权重来，`--diag` / `--selftest` 之类在
+/// CI、bash、cmd 里跑就变成「什么都不打印，退出码还是 0」，比失败更难查。
+/// 它们本来也不需要管理员（不碰游戏目录、不抓帧）。
+const CONSOLE_MODES: &[&str] = &[
+    "--smoke",
+    "--padtest",
+    "--live",
+    "--perf",
+    "--replay",
+    "--paths",
+    "--update-check",
+    "--apply-test",
+    "--kernel-test",
+    "--net-probe",
+    "--notify-feed-selftest",
+    "--diag",
+    "--selftest-all",
+    "--selftest",
+    // 这两个放在这里 = 命令行投放 / 撤回**不会**自己再提权一次。
+    //
+    // 界面那条路是：本进程已是管理员 → 把自身复制到临时目录 → 带这两个参数跑一次
+    // → 读它的 stdout。如果它自己又 `runas` 一次，真正干活的就是第三个进程了，
+    // 调用方读到的变成空 stdout + 退出码 0，比直接失败更难查。
+    // 命令行直接跑也一样：提权重来会丢掉 stdout，所以宁可如实报 os error 5，
+    // 由调用者自己开一个管理员终端。
+    "--deploy-proxy",
+    "--remove-proxy",
+];
+
+fn main() {
+    // 必须在任何东西之前：panic 钩子只影响之后发生的 panic。
+    install_panic_hook();
+
+    // ---- 自提权（比进程守护还早，顺序不能换）----
+    //
+    // ## 为什么必须排在 `jobguard::ensure_installed()` **之前**
+    //
+    // 2026-12-02 实机事故：双击 exe 后**什么都不发生**——没有窗口、没有日志、
+    // 没有报错，进程看一眼就没了。禁用提权（`PITCH_NO_ELEVATE=1`）能正常开界面，
+    // 直接用 `-Verb RunAs` 启动也能正常开界面，说明死在「自提权重启」这一步。
+    //
+    // 根因是两条机制撞在一起：
+    //
+    // 1. `ensure_installed()` 给**自身进程**建了一个带
+    //    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的作业，把自己加进去；
+    // 2. `ShellExecuteW` 派生的提权子进程作为作业成员的子进程，**自动继承**
+    //    作业身份（这正是作业守护能收掉 `vision-svc` 的原理）；
+    // 3. 父进程走 `std::process::exit(0)`，作业句柄随之关闭 →
+    //    内核立刻终止作业里的**所有**进程，包括刚刚起来的提权界面。
+    //
+    // 于是「先装守护、再提权重启」这条路径在 release 下必然自杀，而且
+    // 因为杀在子进程的 `main` 之前，一个字节的日志都不会留下。
+    //
+    // 顺序换成「先提权、后装守护」后：父进程此时不属任何作业，派生的提权子进程
+    // 干净存活；子进程走到下面自己装守护，`vision-svc` 照样被守住。
+    //
+    // ## 其余说明（保留）
+    //
+    // 为什么放在最顶端而不是「所有诊断分支之后、单实例锁之前」：位置决定覆盖面。
+    // 放后面时 `--deploy-proxy` 分支在它之前就 `exit` 了，命令行投放永远以
+    // asInvoker 跑；界面里的按钮也只能靠另起一个提权子进程去干活，自己仍是普通
+    // 权限 —— 于是 WGC 抓管理员游戏的窗口返回 `0x80070005`、OCR 全空、模块永远
+    // Wait，用户看到「在跑但一动不动」。放到最顶端，**整个进程**从头到尾都是
+    // 管理员，这两个问题一起消失。
+    //
+    // 为什么不能只靠 `app.manifest` 的 `requireAdministrator`：gpui-ce 的
+    // `windows-manifest` 默认特性也会 embed 一份 `asInvoker` 的 RT_MANIFEST，
+    // 两个 `.res` 撞在一起时链接器报 `.rsrc merge failure: multiple non-default
+    // manifests` 并自行保留一份 —— 实测留下的是 gpui 那份 asInvoker。
+    // 所以运行时这道 `ensure_elevated_or_relaunch` 才是真正的保证。
+    //
+    // 提权成功后本进程 `exit(0)`，由提权子进程接管；用户看到的就是界面正常打开。
+    // 本机 `ConsentPromptBehaviorAdmin=0`（不提示直接提升）时全程无 UAC 弹窗。
+    let all_args: Vec<String> = std::env::args().skip(1).collect();
+    let console_mode = all_args
+        .iter()
+        .any(|a| CONSOLE_MODES.iter().any(|m| a == m));
+    if !console_mode && !bot_sys::shell::ensure_elevated_or_relaunch(&all_args) {
+        // 已经派生了提权后的自己，本进程静默退出（不开第二个窗口）。
+        //
+        // **这里千万不能先 `jobguard::ensure_installed()`** —— 见上面的说明，
+        // 装了守护再退出会把提权子进程一起带走。
+        std::process::exit(0);
+    }
+
+    // ---- 进程守护（在自提权之后，见上面的事故说明）----
+    //
+    // 用户要求（2026-12-01）：「挂机软件 exe 关闭时必须关闭所有操作进程，
+    // 无论是闪退还是主动关闭」。做法是 Windows 作业对象 + KILL_ON_JOB_CLOSE：
+    // 本进程 join 一个作业，之后 spawn 的 vision-svc.exe 自动成为成员；
+    // 本进程无论以何种方式消失（正常退、任务管理器结束、panic abort、蓝屏前的
+    // 强制终止），内核都会把作业里的所有进程一起收掉。
+    //
+    // 为什么不能只靠 `Drop`：release 是 `panic = "abort"`，panic 之后
+    // `__fastfail(7)`，所有析构都不跑；任务管理器「结束任务」也不跑。
+    // 之前的实现只有 `VisionClient::drop → kill()`，这两条路都漏。
+    //
+    // 失败不拦流程：极少数被更强沙箱/降权环境下 CreateJobObject 会失败，
+    // 那种情况下还有 `orphan` 的启动清理与 panic hook 里的状态复位兜着。
+    if let Err(e) = bot_sys::jobguard::ensure_installed() {
+        eprintln!("[warn] 进程守护未安装：{e}");
+    }
+
+    // 各种无 GUI 自检分支必须在建窗口之前返回，否则会先起 D3D 再退出。
+    //
+    // `--replay`：用仓库里 153 张真实截图的 OCR 结果驱动状态机。
+    // 比 `--selftest` 更有说服力：selftest 用手写脚本帧（我知道答案），
+    // replay 用真实 OCR（我不能控制识别结果）。
+    // `--live`：真机感知自检（抓真实桌面 → 真实 OCR → 决策）。
+    // `--padtest`：真手柄闭环验证（插虚拟手柄 → 发键 → XInput 读回）。
+    // `--smoke`：真实 IO 全装配冒烟（RealIo + OCR + ViGEm + 引擎循环）。
+    if std::env::args().any(|a| a == "--smoke") {
+        let module = std::env::args()
+            .skip_while(|a| a != "--module")
+            .nth(1)
+            .unwrap_or_else(|| bot_core::catalog::ids::INTL_LEAGUE.to_string());
+        let report = smoke::run(&module);
+        smoke::print_report(&report);
+        std::process::exit(if report.all_ok() { 0 } else { 1 });
+    }
+
+    if std::env::args().any(|a| a == "--padtest") {
+        let report = padtest::run();
+        padtest::print_report(&report);
+        std::process::exit(if report.all_ok() { 0 } else { 1 });
+    }
+
+    if std::env::args().any(|a| a == "--live") {
+        let reports = live::run();
+        live::print_report(&reports);
+        let ok = reports.iter().filter(|r| r.ok()).count();
+        std::process::exit(if ok > 0 { 0 } else { 1 });
+    }
+
+    // `--perf`：端到端性能基准（抓帧 / 常驻 OCR 冷启动 / 首帧 / 稳态 / 决策）。
+    //
+    // 为什么不用 `--live` 的 OCR 数字：它每次起一个新进程，1.6 秒里大半是
+    // 进程启动 + ONNX 模型加载，不是推理。拿它和正式版日志里的 61ms 比是错的。
+    if std::env::args().any(|a| a == "--perf") {
+        let rest: Vec<String> = std::env::args()
+            .skip_while(|a| a != "--perf")
+            .skip(1)
+            .collect();
+        let rounds: usize = rest.first().and_then(|s| s.parse().ok()).unwrap_or(15);
+        // 可选第二个参数 = 检测长边上限，第三个 = 模型档位（tiny / small）。
+        //   PitchConsole.exe --perf 15 800 small
+        let det_limit: i32 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let tier: &str = rest.get(2).map(|s| s.as_str()).unwrap_or("tiny");
+        let report = perf::run_full(rounds, det_limit, tier);
+        perf::print_report(&report);
+        std::process::exit(if report.errors.is_empty() { 0 } else { 1 });
+    }
+
+    if std::env::args().any(|a| a == "--replay") {
+        let report = replay::run(&["intl"]);
+        replay::print_report(&report);
+        std::process::exit(if report.crashed == 0 && report.empty_ocr == 0 {
+            0
+        } else {
+            1
+        });
+    }
+
+    // `--selftest-all`：从清单派生的全模块自检（不用记列表）。
+    if std::env::args().any(|a| a == "--paths") {
+        paths_report();
+        std::process::exit(0);
+    }
+
+    // `--make-delta <old.exe> <new.exe> <out.ebdp>` / `--apply-delta <old.exe> <patch.ebdp> <out.exe>`：
+    // 发布侧一键制作差量补丁 & 本地验证差量合成（无需额外工具）。
+    if let Some(mode) = std::env::args().find(|a| a == "--make-delta" || a == "--apply-delta") {
+        let rest: Vec<String> = std::env::args()
+            .skip_while(|a| a != &mode)
+            .skip(1)
+            .take(3)
+            .collect();
+        if rest.len() < 3 {
+            if mode == "--make-delta" {
+                eprintln!("用法：Ebot-r.exe --make-delta <旧版.exe> <新版.exe> <输出.ebdp>");
+            } else {
+                eprintln!("用法：Ebot-r.exe --apply-delta <旧版.exe> <补丁.ebdp> <输出.exe>");
+            }
+            std::process::exit(2);
+        }
+        let (p1, p2, p3) = (
+            std::path::PathBuf::from(&rest[0]),
+            std::path::PathBuf::from(&rest[1]),
+            std::path::PathBuf::from(&rest[2]),
+        );
+        if mode == "--make-delta" {
+            let old_bytes = match std::fs::read(&p1) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[Error] 读取旧版文件失败：{e}");
+                    std::process::exit(1);
+                }
+            };
+            let new_bytes = match std::fs::read(&p2) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[Error] 读取新版文件失败：{e}");
+                    std::process::exit(1);
+                }
+            };
+            match bot_sys::deltapatch::create_patch(&old_bytes, &new_bytes, &p3) {
+                Ok(()) => {
+                    let old_sha = bot_sys::applier::sha256_file(&p1).unwrap_or_default();
+                    let new_sha = bot_sys::applier::sha256_file(&p2).unwrap_or_default();
+                    let patch_sha = bot_sys::applier::sha256_file(&p3).unwrap_or_default();
+                    let new_size = new_bytes.len() as u64;
+                    let patch_size = std::fs::metadata(&p3).map(|m| m.len()).unwrap_or(0);
+                    let desc = bot_sys::deltapatch::describe_patch(patch_size, new_size);
+                    println!("[OK] 差量补丁生成完成：{desc}");
+                    println!(
+                        "{{\"fromSha256\":\"{old_sha}\",\"newSha256\":\"{new_sha}\",\"newSize\":{new_size},\"patchSha256\":\"{patch_sha}\",\"patchSize\":{patch_size}}}"
+                    );
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("[Error] 生成差量补丁失败：{e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match bot_sys::deltapatch::apply_patch(&p1, &p2, &p3) {
+                Ok(()) => {
+                    let out_sha = bot_sys::applier::sha256_file(&p3).unwrap_or_default();
+                    println!("[OK] 差量应用成功 → {} (SHA256={out_sha})", p3.display());
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("[Error] 差量应用失败：{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    // `--deploy-proxy <dir>` / `--remove-proxy <dir>`：命令行投放 / 撤回入口。
+    //
+    // 没界面时也能用（`PitchConsole.exe --deploy-proxy "…\Win64"`），界面按钮那条路
+    // 则是把本进程复制到临时目录再带这两个参数跑一次，靠 stdout 拿逐条结果。
+    //
+    // **必须放在单实例锁之前**：它跑完就 exit，不该因为主界面正开着而失败。
+    if let Some(mode) = std::env::args().find(|a| a == "--deploy-proxy" || a == "--remove-proxy") {
+        let dir = std::env::args()
+            .skip_while(|a| a != &mode)
+            .nth(1)
+            .unwrap_or_default();
+        if dir.is_empty() {
+            eprintln!("用法：Ebot-r.exe {mode} <游戏 Binaries\\Win64 目录>");
+            std::process::exit(2);
+        }
+        let path = std::path::PathBuf::from(&dir);
+        if mode == "--deploy-proxy" {
+            // 提权进程里服务端不知道界面选的是哪个服，按目录里现有 exe 判：
+            // 有 eFootballOnline.exe 就是国服，否则国际服。
+            let exe_name = if path.join("eFootballOnline.exe").is_file() {
+                bot_sys::gamepath::CN_GAME_EXE
+            } else {
+                bot_sys::gamepath::INTL_GAME_EXE
+            };
+            match bot_sys::proxy::deploy(&path, &format!("{exe_name}.exe")) {
+                Ok(r) => {
+                    for line in &r.lines {
+                        println!("{line}");
+                    }
+                    println!("[OK] 投放完成：{}", r.dir.display());
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("[Error] 投放失败：{e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            let lines = bot_sys::proxy::remove(&path);
+            let failed = lines.iter().any(|l| l.contains("失败"));
+            for line in &lines {
+                println!("{line}");
+            }
+            std::process::exit(if failed { 1 } else { 0 });
+        }
+    }
+    // `--update-check`：跑一次真实版本检查（给自动化验证用，不开界面）。
+    // 可选第二参数覆盖「当前版本」，用来验证「发现新版本」那条分支。
+    if std::env::args().any(|a| a == "--update-check") {
+        let opts = bot_sys::update::CheckOptions::default();
+        let forced = std::env::args()
+            .skip_while(|a| a != "--update-check")
+            .nth(1)
+            .filter(|s| !s.starts_with("--"));
+        let current = match forced.as_deref() {
+            Some(v) => v.trim_start_matches('v').to_string(),
+            None => APP_VERSION.trim_start_matches('v').to_string(),
+        };
+        println!(
+            "仓库 {} · 主源 {} · 当前 v{current} · 含测试版 {}",
+            opts.repository, opts.primary_base_url, opts.include_prerelease
+        );
+        match bot_sys::update::check(&opts, &current) {
+            bot_sys::update::Check::UpToDate(w) => println!("[UP-TO-DATE] {w}"),
+            bot_sys::update::Check::Available(i) => {
+                println!("[AVAILABLE] {}  {} 字节", i.name, i.total_bytes);
+                println!("  裸 exe：{}", i.single_executable);
+                println!("  SHA256：{:?}", i.expected_sha256);
+                for u in &i.urls {
+                    println!("  · {u}");
+                }
+            }
+            bot_sys::update::Check::Error(e) => println!("[ERROR] {e}"),
+        }
+        std::process::exit(0);
+    }
+    // `--apply-test`：实测「下载 → 校验 → 解包 → 交换」这条链，但不启动新实例、不退本进程。
+    //
+    // 交换的目标换成临时目录里的假 exe，真实程序本体一根手指都不碰 —— 更新器写错的
+    // 代价是用户机器上多一个坏文件，所以验证必须在替身上做。
+    if std::env::args().any(|a| a == "--apply-test") {
+        let dir = std::env::temp_dir().join("pitch-apply-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("PitchConsole.exe");
+        std::fs::write(&fake_exe, b"OLD-BUILD").unwrap();
+        println!("替身：{}", fake_exe.display());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 进度另起一个线程打印：`download_to` 的回调是同步的，主线程被它占着。
+        let printer = std::thread::spawn(move || {
+            let mut last = String::new();
+            while let Ok((_p, t)) = rx.recv() {
+                if t != last {
+                    println!("  {t}");
+                    last = t;
+                }
+            }
+        });
+        // 用本地桩跑：真发版包 131 MB，本机从 R2 只有 70 KB/s，一次验证半小时。
+        // 桩用 python http.server 起，内容可以是任意字节 —— 链路本身与包大小无关。
+        //   PITCH_APPLY_URL=http://127.0.0.1:PORT/x.bin
+        //   PITCH_APPLY_SHA=<sha256>   可选，给了就强制校验
+        //   PITCH_APPLY_ZIP=1          可选，按 zip 走解包分支
+        let info = if let Ok(url) = std::env::var("PITCH_APPLY_URL") {
+            // PITCH_APPLY_URL2 给第二个候选：验证「前一个失败后回卷文件、下一个接着下」。
+            let mut urls = vec![url];
+            if let Ok(u2) = std::env::var("PITCH_APPLY_URL2") {
+                urls.push(u2);
+            }
+            let probe = dir.join("probe.bin");
+            let mut total = 0u64;
+            // 候选可能都是坏的，探测失败不影响后面的正式下载（拿不到体积就按 0 走）。
+            let _ = bot_sys::http::download_to(&urls[0], &probe, &mut |w, _| total = w);
+            let size = std::fs::metadata(&probe).map(|m| m.len()).unwrap_or(total);
+            let _ = std::fs::remove_file(&probe);
+            // PITCH_APPLY_SIZE 允许谎报体积，用来验证「体积不符必须拒绝」这条分支。
+            // 不这么做的话，这里用真实下载量填 total_bytes，永远自洽、永远测不到。
+            let claimed = std::env::var("PITCH_APPLY_SIZE")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(size as i64);
+            bot_sys::update::UpdateInfo {
+                version: "9.9.9-test".into(),
+                name: "stub".into(),
+                urls,
+                total_bytes: claimed,
+                body: None,
+                single_executable: std::env::var("PITCH_APPLY_ZIP").is_err(),
+                expected_sha256: std::env::var("PITCH_APPLY_SHA").ok(),
+                delta_urls: Vec::new(),
+                delta_bytes: 0,
+                delta_sha256: None,
+                delta_from_sha256: None,
+            }
+        } else {
+            match bot_sys::update::check(&bot_sys::update::CheckOptions::default(), "3.0.0") {
+                bot_sys::update::Check::Available(i) => i,
+                bot_sys::update::Check::UpToDate(w) => {
+                    println!("[SKIP] 已是最新，无可更新：{w}");
+                    std::process::exit(0);
+                }
+                bot_sys::update::Check::Error(e) => {
+                    println!("[FAIL] 检查更新失败：{e}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        println!(
+            "目标 v{}  {:.1} MB  裸 exe={}  来源 {} 个",
+            info.version,
+            info.total_bytes as f64 / 1_048_576.0,
+            info.single_executable,
+            info.urls.len()
+        );
+        // 只印体积与哈希，不印完整 URL（里面可能带签名令牌）
+        // 保留前两个候选：多候选回卷这件事只有两个以上候选才测得到。
+        let info = bot_sys::update::UpdateInfo {
+            urls: info.urls.iter().take(2).cloned().collect(),
+            ..info
+        };
+        let t0 = std::time::Instant::now();
+        let r = download_and_apply(&info, &fake_exe, &dir, &tx, false);
+        let secs = t0.elapsed().as_secs_f64();
+        drop(tx);
+        let _ = printer.join();
+        match r {
+            Ok(note) => {
+                let size = std::fs::metadata(&fake_exe).map(|m| m.len()).unwrap_or(0);
+                let bak = bot_sys::applier::old_path_for(&fake_exe);
+                println!("[OK] {note}");
+                println!("  用时 {secs:.1}s  新本体 {size} 字节  备份存在={}", bak.is_file());
+                // 只校验它是个 PE，不执行 —— 执行就等于把用户的程序换成了发版包
+                let head = std::fs::read(&fake_exe).unwrap_or_default();
+                println!("  PE 头 = {:?}", &head[..2.min(head.len())]);
+            }
+            Err(e) => println!("[FAIL] {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::process::exit(0);
+    }
+    // `--kernel-test`：走完整条内核安装链（下载 → 校验 → 解包 → 落地），但用 PITCH_KERNEL_URL
+    // 指向的桩包，不下 38 MB。装到临时 data 目录，不碰用户真实内核。
+    if std::env::args().any(|a| a == "--kernel-test") {
+        let root = std::env::temp_dir().join("pitch-kernel-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        println!("data_dir = {}", root.display());
+        println!("asset    = {}", bot_sys::kernel::release_asset_url());
+        let t0 = std::time::Instant::now();
+        let r = bot_sys::kernel::download(&root, None, &mut |line| println!("  {line}"));
+        let secs = t0.elapsed().as_secs_f64();
+        match r {
+            Ok(p) => {
+                let bytes = bot_sys::kernel::installed_bytes(&root).unwrap_or(0);
+                println!("[OK] 用时 {secs:.1}s");
+                println!("  路径 = {}", p.display());
+                println!("  体积 = {bytes} 字节");
+                println!("  is_installed = {}", bot_sys::kernel::is_installed(&root));
+                let head = std::fs::read(&p).unwrap_or_default();
+                println!("  头两字节 = {:?}", &head[..2.min(head.len())]);
+                println!(
+                    "  .new 残留 = {}",
+                    root.join("fastgithub").join("FastGithub.exe.new").exists()
+                );
+            }
+            Err(e) => println!("[FAIL] {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        std::process::exit(0);
+    }
+    // `--net-probe`：真跑一遍网络测量（不开界面），把延迟表打出来。
+    // 复用 `netprobe`，验证的是界面按钮用的同一套探测代码。
+    if std::env::args().any(|a| a == "--net-probe") {
+        let seeds = bot_sys::servers::seed_servers();
+        println!("内置 {} 个服务器", seeds.len());
+        // 先做一次最朴素的单点探测：把 8.8.8.8 和第一个游戏服直接打出来。
+        // 如果这里就是「无响应」而并发表也全空，说明是探测本身不通（环境/防火墙），
+        // 不是并发逻辑的问题——两步分开打就是为了省掉这种猜测。
+        for ip in ["8.8.8.8", "1.1.1.1", "34.175.145.144"] {
+            println!(
+                "  预检 {ip}  icmp={:?}  tcp443={:?}",
+                bot_sys::netprobe::icmp_ping(ip, 1500),
+                bot_sys::netprobe::tcp_latency(ip, 443, 1500)
+            );
+        }
+        let mut rows: Vec<(String, String, bool)> = seeds
+            .iter()
+            .map(|s| (s.label.clone(), s.ip.clone(), s.use_icmp))
+            .collect();
+        // 额外探一个已知不可达的保留域，验证「无响应」这条路。
+        rows.push(("不可达样本".into(), "no-such-host.invalid".into(), false));
+        let mut table: Vec<Option<u32>> = vec![None; rows.len()];
+        for (base, chunk) in rows.chunks(16).enumerate() {
+            let mut handles = Vec::new();
+            for (j, (_, ip, is_game)) in chunk.iter().enumerate() {
+                let ip = ip.clone();
+                let is_game = *is_game;
+                handles.push((
+                    base * 16 + j,
+                    std::thread::spawn(move || {
+                        bot_sys::netprobe::Probe::new(
+                            "",
+                            &ip,
+                            bot_sys::netprobe::Method::for_kind(is_game),
+                        )
+                        .run(1500)
+                        .0
+                        .ms()
+                    }),
+                ));
+            }
+            for (idx, h) in handles {
+                if idx < table.len() {
+                    table[idx] = match h.join() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("  线程 {idx} 崩了：{e:?}");
+                            None
+                        }
+                    };
+                }
+            }
+        }
+        for ((name, ip, kind), lat) in rows.iter().zip(table.iter()) {
+            let cell = match lat {
+                Some(ms) => format!("{ms} ms"),
+                None => "无响应".to_string(),
+            };
+            println!("  {name:<18} {ip:<18} {kind}  {cell}");
+        }
+        let reachable = table.iter().filter(|x| x.is_some()).count();
+        println!("可达 {reachable}/{} 台", table.len());
+        std::process::exit(0);
+    }
+
+    // `--notify-test <url>`：真发一条测试推送（给自动化验证用）。
+    // 直接复用界面按钮那条路径，所以它验证的是生产代码，不是替身。
+    if let Some(url) = std::env::args()
+        .skip_while(|a| a != "--notify-test")
+        .nth(1)
+    {
+        let target = bot_sys::notify::Target {
+            url,
+            instance: "CI".into(),
+            ..Default::default()
+        };
+        let outcome = bot_sys::notify::send(
+            &target,
+            bot_sys::notify::NotifyKind::Test,
+            "eFootballBot 测试消息",
+            "如果你看到这条，说明推送通道已接通",
+        );
+        match outcome {
+            Ok(bot_sys::notify::Sent::Ok(code)) => println!("[OK] HTTP {code}"),
+            Ok(bot_sys::notify::Sent::Skipped(why)) => println!("[SKIP] {why}"),
+            Err(e) => println!("[FAIL] {e}"),
+        }
+        std::process::exit(0);
+    }
+    // `--notify-feed-selftest`：不联网，跑一遍事件推送状态机，把它「会发什么」打出来。
+    // 用来验证合并节流与每日配额真的按预期收敛——这两条逻辑出错的表现是
+    // 「推送太多被平台封」或「一场都没推」，都很难在真机上复现。
+    if std::env::args().any(|a| a == "--notify-feed-selftest") {
+        use bot_sys::notify_feed::{Feed, Moment};
+        let target = bot_sys::notify::Target {
+            url: "https://example.com/hook".into(),
+            instance: "selftest".into(),
+            ..Default::default()
+        };
+        // 默认值全开（`Target::default()` 是全 false，会被 precheck 全拦掉）。
+        let target = bot_sys::notify::Target {
+            on_stop: true,
+            on_error: true,
+            on_match_done: true,
+            on_max_level: true,
+            on_warn_log: true,
+            on_running_summary: true,
+            ..target
+        };
+        let mut feed = Feed::new(target, 5, 50, 60);
+        let t = |secs: u64| Moment::new(secs * 1000, 1);
+        feed.session_start(t(0));
+        println!("\n===== 事件推送状态机自测（合并 5 分钟 / 配额 50 / 摘要 60 分钟）=====");
+        let mut n = 0;
+        let emit = |out: Option<bot_sys::notify_feed::Outgoing>, n: &mut i32| {
+            if let Some(o) = out {
+                *n += 1;
+                println!("[{:>2}] {:<8} {} | {}", n, o.kind.label(), o.title, o.body.replace('\n', " ⏎ "));
+            }
+        };
+        emit(feed.match_done(t(10), "我的联赛", false, 1, 0), &mut n);
+        emit(feed.match_done(t(40), "我的联赛", false, 2, 0), &mut n);
+        emit(feed.match_done(t(80), "我的联赛", true, 3, 1), &mut n);
+        println!("    —— 上面两场落在 5 分钟窗口内，被合并 ——");
+        emit(feed.match_done(t(400), "我的联赛", false, 4, 0), &mut n);
+        emit(feed.log_line(t(410), "某次重连", false), &mut n);
+        emit(feed.log_line(t(412), "一次真错误", true), &mut n);
+        for o in feed.flush_due(t(3700), Some("已完成 4 场 · 用时 900 秒")) {
+            n += 1;
+            println!("[{n:>2}] {:<8} {} | {}", o.kind.label(), o.title, o.body);
+        }
+        println!("\n今日已发 {} 条，配额 {} 条", feed.sent_today(), 50);
+        println!("结论：{}", if n == 5 { "全部符合预期" } else { "数量与预期不符" });
+        std::process::exit(if n == 5 { 0 } else { 1 });
+    }
+    // `--diag`：跑一次完整诊断打包（给自动化验证用，不开界面）。
+    // 走的是界面按钮同一条 `bot_sys::diag::collect`，所以验证的是生产代码。
+    if std::env::args().any(|a| a == "--diag") {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let data_dir = bot_core::config::AppConfig::beta_data_dir(&exe_dir);
+        let log_dir = bot_sys::filelog::log_dir(&exe_dir);
+        println!("exe_dir  = {}", exe_dir.display());
+        println!("data_dir = {}", data_dir.display());
+        println!("log_dir  = {}", log_dir.display());
+        let t0 = std::time::Instant::now();
+        let out = bot_sys::diag::collect(
+            &exe_dir,
+            &data_dir,
+            &log_dir,
+            APP_VERSION,
+            "命令行 --diag 验证",
+            |step| println!("  … {step}"),
+        );
+        match out {
+            Ok(rep) => {
+                println!("[OK] 用时 {:.1}s", t0.elapsed().as_secs_f32());
+                println!("     路径 = {}", rep.path.display());
+                println!("     打包 = {}", rep.zipped);
+                for w in &rep.warnings {
+                    println!("     [Warn] {w}");
+                }
+                if rep.zipped {
+                    match std::fs::metadata(&rep.path) {
+                        Ok(m) => println!("     体积 = {} KB", m.len() / 1024),
+                        Err(e) => println!("     体积读取失败：{e}"),
+                    }
+                }
+            }
+            Err(e) => println!("[FAIL] {e}"),
+        }
+        std::process::exit(0);
+    }
+    if std::env::args().any(|a| a == "--selftest-all") {
+        let (sc, tool, fails) = selftest::run_all();
+        let mut w = std::io::stdout();
+        use std::io::Write as _;
+        let _ = writeln!(w, "\n===== 全模块自检（从清单派生）=====");
+        let _ = writeln!(w, "  场景通过：{sc}");
+        let _ = writeln!(w, "  工具正确拒绝：{tool}");
+        if fails.is_empty() {
+            let _ = writeln!(w, "\n结论：全部通过");
+            std::process::exit(0);
+        } else {
+            let _ = writeln!(w, "\n失败项：");
+            for f in &fails {
+                let _ = writeln!(w, "  {f}");
+            }
+            std::process::exit(1);
+        }
+    }
+
+    if std::env::args().any(|a| a == "--selftest") {
+        let module = std::env::args()
+            .skip_while(|a| a != "--module")
+            .nth(1)
+            .unwrap_or_else(|| bot_core::catalog::ids::INTL_LEAGUE.to_string());
+
+        let report = selftest::run(&module);
+        selftest::print_report(&report);
+        std::process::exit(if report.all_passed() { 0 } else { 1 });
+    }
+
+    // ---- 单实例 ----
+    //
+    // 自提权已经挪到 `main` 最顶端（见那里的长注释）：放在这里时
+    // `--deploy-proxy` 分支早已 `exit`，命令行投放仍以 asInvoker 跑。
+    //
+    // 放在所有无界面自检分支**之后**：`--selftest` / `--live` / `--padtest` 这些是
+    // 诊断入口，不会占手柄也不会动游戏窗口，不该被正在跑的界面挡住。
+    // 界面本体则必须唯一 —— 两份同时跑会互相覆盖 `pad-restore.txt`，
+    // 先退出的那份只恢复自己记的手柄，另一份记的就永久留在禁用态。
+    let _instance = match bot_sys::acquire(bot_sys::MUTEX_NAME) {
+        Ok(lock) => lock,
+        Err(_) => {
+            // 已经有界面在跑：把它叫到前台，然后本进程安静退出。
+            // 用户双击图标的本意是「我要用这个程序」，已经开着的那个就是他要的。
+            bot_sys::activate_existing(&["挂机助手", "Pitch Console"]);
+            std::process::exit(0);
+        }
+    };
+
+    // ---- 启动清理：上一版留下的孤儿 + 残留手柄接管状态 ----
+    //
+    // 作业对象只能守住「本次运行之后」spawn 的子进程；上一版被任务管理器结束时
+    // 留下的 `vision-svc.exe` 还在后台抓帧（2026-12-01 现场实测：PitchConsole
+    // 已经不在进程列表里，但 vision-svc 还活着、还在往帧环里写）。
+    //
+    // 单实例锁之后做，保证不会误杀另一份正在正常运行的界面所拥有的子进程。
+    {
+        let killed = bot_sys::orphan::kill_orphans_named("vision-svc.exe");
+        for k in &killed {
+            eprintln!("[cleanup] 收掉孤儿视觉服务 pid={}（父进程 {} 已退出）", k.pid, k.ppid);
+        }
+    }
+    // panic / 强杀之后共享内存里 `PAD_FLAG_ACTIVE` 可能还挂着，这里复位一次，
+    // 让「接管中」灯不会在软件已经起来的时候还亮着。
+    let _ = bot_input::proxy::clear_takeover_default();
+
+    let app = gpui::application().with_assets(gpui::assets::AllAssets);
+
+    app.run(move |cx| {
+        gpui::init(cx);
+
+        cx.bind_keys([
+            #[cfg(target_os = "macos")]
+            gpui::KeyBinding::new("cmd-q", Quit, None),
+            #[cfg(not(target_os = "macos"))]
+            gpui::KeyBinding::new("alt-f4", Quit, None),
+        ]);
+        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+
+        let window_options = WindowOptions {
+            // 窗口尺寸是**逻辑像素**。官方正式版 1260×780 逻辑，照抄。
+            window_bounds: Some(WindowBounds::centered(size(px(1260.), px(780.)), cx)),
+            ..TitleBar::window_options()
+        };
+
+        gpui::open_window(window_options, cx, |window, cx| {
+            window.set_window_title(APP_TITLE);
+            let dark = !std::env::args().any(|a| a == "--light");
+            ui::set_dark(dark);
+            Theme::change(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                Some(window),
+                cx,
+            );
+            let entity = cx.new(|cx| ConsoleApp::new(window, cx));
+            spawn_ticker(cx, entity.clone());
+            entity
+        })
+        .expect("Failed to open console window");
+    });
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::plan_io;
+
+    #[test]
+    fn no_window_means_dry_run_with_warnings() {
+        let p = plan_io(None);
+        assert!(!p.real, "没窗口时必须 real=false");
+        assert_eq!(p.hwnd, 0);
+        assert_eq!(p.warnings.len(), 3, "必须给三条告警");
+        assert!(p.warnings[0].contains("演练模式"));
+        assert!(p.warnings[1].contains("不会发送"));
+    }
+
+    #[test]
+    fn zero_hwnd_is_treated_as_missing() {
+        let p = plan_io(Some(0));
+        assert!(!p.real, "hwnd=0 等同没有窗口");
+        assert_eq!(p.warnings.len(), 3);
+    }
+
+    #[test]
+    fn real_window_enables_real_io() {
+        let p = plan_io(Some(123456));
+        assert!(p.real, "有窗口应走真实 IO");
+        assert_eq!(p.hwnd, 123456);
+        assert!(p.warnings.is_empty(), "正常情况不该有告警");
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use crate::nav::{NavMode, TopSection};
+
+    #[test]
+    fn settings_like_pages_share_one_panel() {
+        // 正式版：Settings 与 DevTools 复用同一个面板，只换页签
+        assert_eq!(NavMode::Settings.section(), NavMode::DevTools.section());
+    }
+
+    #[test]
+    fn only_three_top_sections() {
+        assert_eq!(TopSection::ALL.len(), 3);
+    }
+
+    #[test]
+    fn every_mode_has_a_distinct_subtab_slot() {
+        let mut seen = Vec::new();
+        for m in NavMode::ALL {
+            assert!(!seen.contains(&m.index()), "{m:?} 的页签槽位重复");
+            seen.push(m.index());
+        }
+        assert_eq!(seen.len(), 10);
+    }
+}

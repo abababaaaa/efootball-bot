@@ -1,0 +1,5 @@
+# 项目级 cargo 源覆盖：全局 ~/.cargo/config.toml 把 crates-io 指向 rsproxy.cn，
+# 该镜像当前不可用（SSL handshake 失败 / transfer too slow），故本目录改用官方 sparse 索引。
+# 仅影响本目录构建，不改用户全局配置。
+[source.crates-io]
+registry = "sparse+https://index.crates.io/"

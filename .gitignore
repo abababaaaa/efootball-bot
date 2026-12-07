@@ -1,82 +1,20 @@
-bin/
-obj/
-rust/target/
-publish*/
-.vs/
+# Rust build outputs
+/target/
+**/*.rs.bk
 
-# User files
-*.user
-*.suo
+# Archive backup of legacy C# version (local 7z, not tracked in git)
+/_archive/
 
-# Logs & runtime
+# Runtime & release artifacts
+/dist/
+
+# Logs, dumps & scratch
 *.log
-dump/
-debug_frames/
-
-# Reference materials & docs (keep .github/)
-_reference/
-docs/
-.trae/
-
-# Test scripts & junk
-*.reg
-*.zip
-dump_*.png
-dump_crop*.png
-test_*.ps1
-find_*.ps1
-startup-backup-*
-build_result.txt
-slot-poll.txt
-
-# One-off scripts & unrelated extracted data
-cf-morning-scan.ps1
-github-optimize.*
-rpa_*.py
-rpa_out/
-.superpowers/
-survey/
-
-# Tool-local config
-.zcodeignore
-
-# int8 量化工具链与候选模型（本地自建便携 Python,不随仓库分发）
-tools/python/
-tools/python-embed.zip
-tools/get-pip.py
-tools/_prep/
-tools/quantize_run.log
-tools/int8_candidate_v1/
-tools/int8_det_candidate/
-.zcode/
-tools/*.data
-tools/sym_shape_infer_temp.onnx
-
-# Local probe/scratch workspace
-build_local/
-
-# OCR 候选模型权重（调研用，勿入库）
-tools/ocr_candidates_*/
-
-# 校准诊断临时裁图（诊断测试自动生成）
-tests/EfootballBot.Tests/TestData/swap/diag/
-
-# 本地实验/临时目录（不入库、随构建产物清掉）
-_scratch/
-_research/
-etk_work/
-feedback_analysis/
-tools/VisionProbe/bin/
-tools/VisionProbe/obj/
-
-# Rust sidecar 只入库源码，构建产物与本地产物不入库
-rust/bin/
-
-# 编辑器/手工备份
 *.bak
 *.bak[0-9]*
-
-# 便携编译工具链（本机构建用，约 750MB，不入库）
-tools/_toolchain/
-# 代理自测运行产物
-tools/xinput-proxy/tests/run/
+*.zip
+dump/
+debug_frames/
+dump_*.png
+dump_crop*.png
+_scratch/
