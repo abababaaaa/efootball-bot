@@ -690,9 +690,14 @@ impl RealIo {
         let p = bot_sys::gamepath::profile(intl);
         let bin_dir = bot_sys::gamepath::game_bin_dir(p);
         let diag = match bin_dir.as_deref() {
-            Some(dir) if bot_sys::proxy::has_proxy(dir) => format!(
+            Some(dir) if bot_sys::proxy::has_proxy_for(dir, p.game_exe_name) => format!(
                 "代理尚未被游戏读取：{} 里已有 xinput1_3.dll，但游戏没加载它（替换 DLL 后必须重启游戏才会生效）。",
                 dir.display()
+            ),
+            Some(dir) if bot_sys::proxy::has_proxy(dir) => format!(
+                "代理配置不匹配：{} 里的 xinput_proxy.ini 与当前服务器（{}）不一致，导致游戏被判为非目标进程。请在「设置 → 手柄与输入」重新一键投放代理并重启游戏。",
+                dir.display(),
+                bot_sys::proxy::normalize_target_process(p.game_exe_name)
             ),
             Some(dir) => format!(
                 "代理尚未被游戏读取：{} 里缺少 xinput1_3.dll。可在「设置 → 手柄与输入 → 投放代理到游戏目录」一键投放。",
@@ -1318,34 +1323,25 @@ impl EngineIo for RealIo {
         self.click_norm_mode(x, y, hold_ms, false)
     }
 
-    /// 带模式选择的点击实现。
+    /// 带模式选择的点击实现（统一走后台 `PostMessage`，不抢前台窗口与真光标）。
     fn click_norm_mode(
         &mut self,
         x: f64,
         y: f64,
         hold_ms: u32,
-        foreground: bool,
+        _foreground: bool,
     ) -> anyhow::Result<()> {
         let Some(mouse) = self.mouse.as_mut() else {
             anyhow::bail!("没有游戏窗口句柄，无法点击（演练模式只支持手柄动作）");
         };
-        // 后台消息可以 70ms（前端按消息序号排队）；真鼠标要等一帧 + 输入采样窗口。
         let hold = if hold_ms == 0 {
-            if foreground {
-                FOREGROUND_CLICK_HOLD_MS
-            } else {
-                DEFAULT_CLICK_HOLD_MS
-            }
+            DEFAULT_CLICK_HOLD_MS
         } else {
             hold_ms
         };
-        let mode = if foreground {
-            bot_input::MouseMode::Foreground
-        } else {
-            bot_input::MouseMode::Background
-        };
+        // 统一走后台消息，绝不抢前台窗口或移动用户的物理鼠标指针。
         mouse
-            .click_norm_with(x, y, hold, mode)
+            .click_norm_with(x, y, hold, bot_input::MouseMode::Background)
             .map_err(|e| anyhow::anyhow!("发鼠标失败：{e}"))?;
 
         // 不逐次打点：正式版 `BackgroundMouse.ClickAsync` 也是零日志。

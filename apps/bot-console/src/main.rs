@@ -208,6 +208,8 @@ struct ConsoleApp {
     /// 帧流预览要靠它判活：没游戏窗口的时候不能起抓帧线程，否则线程建不起来
     /// 又每拍重建，`[Warn] 未找到游戏窗口` 会照样刷屏。
     game_hwnd: isize,
+    /// 本次预览开启后是否曾探测到存活的游戏窗口（用于区分「游戏关闭」与「尚未启动」）。
+    preview_had_window: bool,
     /// 帧流抓帧线程「起不来」这件事是否已经报过。
     ///
     /// 和 `dwm_lost_logged` 分开记：DWM 那条路只要 `place()` 回 `Ok` 就会把
@@ -440,6 +442,10 @@ struct ConsoleApp {
     proxy_guide_modal: Option<ServerRegion>,
     /// 置顶栏 QQ 群号复制成功后的短暂提示截止时刻。
     qq_copied_until: Option<Instant>,
+    /// 左键单击右栏日志弹出的「完整日志详情」弹窗。
+    log_detail_modal: Option<logview::Line>,
+    /// 右键单击右栏日志弹出的「复制菜单框」：(选中日志, 点击坐标)。
+    log_context_menu: Option<(logview::Line, gpui::Point<gpui::Pixels>)>,
 
     _quit_sub: Subscription,
 }
@@ -642,6 +648,7 @@ impl ConsoleApp {
             preview_last_ms: 0,
             dwm_lost_logged: false,
             game_hwnd: 0,
+            preview_had_window: false,
             preview_err_logged: false,
             right_open: true,
             side_open: false,
@@ -746,6 +753,8 @@ impl ConsoleApp {
             hotkey_capture: None,
             proxy_guide_modal: None,
             qq_copied_until: None,
+            log_detail_modal: None,
+            log_context_menu: None,
             _quit_sub,
         }
     }
@@ -1007,6 +1016,7 @@ impl ConsoleApp {
             }
             Err(err) => self.log(format!("停止失败：{err}")),
         }
+        self.close_preview(None);
         cx.notify();
     }
 
@@ -1232,7 +1242,9 @@ impl ConsoleApp {
         // 这样「还没开始挂机」也能看见游戏画面。
         if self.preview_on {
             self.tick_dwm_preview();
-            if self.dwm_active {
+            if !self.preview_on {
+                changed = true;
+            } else if self.dwm_active {
                 // DWM 接管时不再积压帧流（否则关掉预览时会闪一张旧画面）。
                 let _ = self.engine.take_frame();
                 if let Some(c) = self.preview_cap.as_ref() {
@@ -1337,14 +1349,21 @@ impl ConsoleApp {
                 let _ = self.runtime.stop();
                 self.log("引擎已停止会话");
                 self.engine.shutdown();
+                self.close_preview(None);
             } else if msg.is_ev(ev::EXITED) {
                 let reason = msg.Text.clone().unwrap_or_else(|| "未知原因".into());
                 let _ = self.runtime.stop();
                 self.log(format!("引擎退出：{reason}"));
                 self.engine.shutdown();
+                if reason.contains("游戏窗口已关闭") {
+                    self.env.game_found = false;
+                    self.game_hwnd = 0;
+                }
+                self.close_preview(None);
                 if self.cfg(cx).AutoCloseWhenDone
                     && !reason.contains("失败")
                     && !reason.contains("PAD_TAKEOVER_BLOCKED")
+                    && !reason.contains("游戏窗口已关闭")
                 {
                     self.log("[Info] 已开启「全部流程完毕后自动关闭程序」，即将退出…");
                     self.shutdown_and_exit(cx);
@@ -1412,10 +1431,21 @@ fn check_server_proxy(region: ServerRegion) -> (bool, Option<PathBuf>) {
     });
     match dir {
         Some(d) => {
-            let ok = bot_sys::proxy::has_proxy(&d);
+            let ok = bot_sys::proxy::has_proxy_for(&d, p.game_exe_name);
             (ok, Some(d))
         }
         None => (false, None),
+    }
+}
+
+/// 根据目标目录里实际存在的游戏 exe 决定 `TargetProcess`（杜绝切错服签导致写错 TargetId）。
+fn infer_exe_name_for_dir(dir: &std::path::Path, fallback_region: ServerRegion) -> &'static str {
+    if dir.join("eFootballOnline.exe").is_file() {
+        "eFootballOnline"
+    } else if dir.join("eFootball.exe").is_file() {
+        "eFootball"
+    } else {
+        bot_sys::gamepath::profile(fallback_region != ServerRegion::Cn).game_exe_name
     }
 }
 
@@ -1610,52 +1640,105 @@ impl ConsoleApp {
         }
     }
 
+    /// 左键单击日志行：弹出完整日志详情框。
+    pub fn open_log_detail(&mut self, line: logview::Line, cx: &mut Context<Self>) {
+        self.log_context_menu = None;
+        self.log_detail_modal = Some(line);
+        cx.notify();
+    }
+
+    /// 右键单击日志行：选中该行并弹出复制菜单框。
+    pub fn open_log_context_menu(
+        &mut self,
+        line: logview::Line,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.log_context_menu = Some((line, pos));
+        cx.notify();
+    }
+
+    /// 复制单条完整日志到剪贴板。
+    pub fn copy_single_log(&mut self, line: &logview::Line, cx: &mut Context<Self>) {
+        let full = format!("[{}] {}", line.time, line.text);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(full));
+        self.log_context_menu = None;
+        cx.notify();
+    }
+
     /// 把 `xinput1_3.dll` + `xinput1_4.dll` + `xinput_proxy.ini` 投到游戏 Binaries\Win64。
     ///
-    /// `dir` 为 None 时自动定位（运行中的进程优先，其次 Settings.exe 目录向上找）。
-    /// 正式版行为：先备份已有 DLL 成 `.bak`，游戏占用时改名让位再写。
+    /// - `dir` 为 `Some(d)`（手动选目录）时，按目录内真实 exe 名推断 `TargetProcess`（杜绝跨服写错 ini）。
+    /// - `dir` 为 `None`（一键投放）时，自动扫描国服与国际服目录，为所有已定位的服分别写入正确的 `TargetProcess / TargetId`。
     pub(crate) fn pad_deploy_proxy(
         &mut self,
         dir: Option<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let target = match dir.or_else(|| self.pad_target_dir()) {
-            Some(d) => d,
-            None => {
-                self.set_pad_status(
-                    true,
-                    "未找到游戏目录 —— 先启动一次游戏，或点「手动选择目录...」指定 Binaries\\Win64",
-                    cx,
-                );
-                return;
-            }
-        };
-        let intl = self.region != ServerRegion::Cn;
-        let exe_name = bot_sys::gamepath::profile(intl).game_exe_name;
-        match bot_sys::proxy::deploy(&target, exe_name) {
-            Ok(report) => {
-                for line in &report.lines {
-                    self.log(format!("[Info] {line}"));
+        let mut jobs: Vec<(std::path::PathBuf, &'static str, &'static str)> = Vec::new();
+        if let Some(d) = dir {
+            let exe_name = infer_exe_name_for_dir(&d, self.region);
+            let label = if exe_name == "eFootballOnline" {
+                "国服"
+            } else {
+                "国际服"
+            };
+            jobs.push((d, exe_name, label));
+        } else {
+            for region in [ServerRegion::Cn, ServerRegion::Intl] {
+                let intl = region != ServerRegion::Cn;
+                let p = bot_sys::gamepath::profile(intl);
+                let found = bot_sys::gamepath::game_bin_dir(p).or_else(|| {
+                    bot_sys::gamepath::locate_game_exe(p, None)
+                        .and_then(|e| e.parent().map(|x| x.to_path_buf()))
+                });
+                if let Some(d) = found {
+                    if !jobs.iter().any(|(existing, _, _)| existing == &d) {
+                        jobs.push((d, p.game_exe_name, p.label));
+                    }
                 }
-                self.set_pad_status(
-                    false,
-                    format!(
-                        "代理已投放：{} → TargetProcess={} TargetId={}",
-                        report.dir.display(),
-                        report.exe_name,
-                        report.target_id
-                    ),
-                    cx,
-                );
             }
-            Err(e) if bot_sys::proxy::is_access_denied(&e) => {
-                // 实机踩过（v7.5.4，用户机器）：程序自己所在目录可能被「按镜像路径生效」
-                // 的写隔离限制 —— 镜像在受限目录里的进程只能写回该目录内，写外面一律
-                // `os error 5`，而 PowerShell 在同样目录写普通文件是成功的。
-                //
-                // **提权解决不了这种限制**（提权的还是同一个镜像，实测照样拒绝），
-                // 所以先自举：把自身复制到 %TEMP% 再跑命令行分支，那条路实测能写任何
-                // 目录，包括真实游戏目录。提权退到第二步。
+        }
+
+        if jobs.is_empty() {
+            self.set_pad_status(
+                true,
+                "未找到游戏目录 —— 先启动一次游戏，或点「手动选择目录...」指定 Binaries\\Win64",
+                cx,
+            );
+            return;
+        }
+
+        let mut ok_summaries = Vec::new();
+        let mut first_err: Option<(std::path::PathBuf, String)> = None;
+        for (target, exe_name, label) in jobs {
+            match bot_sys::proxy::deploy(&target, exe_name) {
+                Ok(report) => {
+                    for line in &report.lines {
+                        self.log(format!("[Info] {line}"));
+                    }
+                    let running_note = if bot_sys::gamepath::is_running(
+                        bot_sys::gamepath::profile(exe_name != "eFootballOnline"),
+                    ) {
+                        "（游戏运行中，请重启一次游戏生效）"
+                    } else {
+                        ""
+                    };
+                    ok_summaries.push(format!(
+                        "{label}: TargetProcess={} TargetId={}{running_note}",
+                        report.exe_name, report.target_id
+                    ));
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some((target, e));
+                    }
+                }
+            }
+        }
+
+        if let Some((target, e)) = first_err {
+            if bot_sys::proxy::is_access_denied(&e) {
                 self.log(format!("[Warn] {e}"));
                 self.set_pad_status(
                     false,
@@ -1663,10 +1746,15 @@ impl ConsoleApp {
                     cx,
                 );
                 self.pad_proxy_via_temp_copy(target, "--deploy-proxy", cx);
-            }
-            Err(e) => {
+            } else {
                 self.set_pad_status(true, format!("投放失败：{e}（目录 {}）", target.display()), cx);
             }
+        } else {
+            self.set_pad_status(
+                false,
+                format!("代理已投放 → {}", ok_summaries.join(" · ")),
+                cx,
+            );
         }
     }
 
@@ -2914,6 +3002,20 @@ impl ConsoleApp {
         // WGC，线程建不起来又每拍重建。
         let src = find_game_window_for(Some(self.region)).unwrap_or(0);
         self.game_hwnd = src;
+        if src != 0 {
+            self.preview_had_window = true;
+            self.env.game_found = true;
+        } else {
+            self.env.game_found = false;
+            if self.preview_on
+                && (self.preview_had_window
+                    || self.dwm.is_attached()
+                    || self.preview_cap.is_some())
+            {
+                self.close_preview(Some("检测到游戏窗口已关闭，已自动关闭实时预览"));
+                return;
+            }
+        }
 
         // 是否应该显示：预览开关 + 右栏此刻真的是展开的。
         // 三态各用各的开关（`right_open` 管挂机页，`side_open` 管设置类页面），
@@ -3055,9 +3157,43 @@ impl ConsoleApp {
     ///
     /// 现在另起一条只读抓帧线程：不碰手柄、不碰 OCR、不改引擎状态。
     /// 引擎在跑时仍优先用引擎的帧（那是真正喂给 OCR 的那一张）。
+    /// 关闭实时预览并注销 DWM 缩略图、停止帧流抓帧线程（幂等）。
+    pub(crate) fn close_preview(&mut self, reason: Option<&str>) {
+        if !self.preview_on {
+            return;
+        }
+        self.preview_on = false;
+        self.preview_had_window = false;
+        if let Some(mut cap) = self.preview_cap.take() {
+            cap.stop();
+        }
+        // 关预览就把缩略图**注销**，不是只 hide。
+        //
+        // 只 hide 的话 `PreviewHost` 一直持着 `DwmRegisterThumbnail` 的句柄，
+        // 而 DWM 会继续为这个源维持一份合成表面 —— 预览关着、游戏还在跑，
+        // 照样白占显存。换成新的 `PreviewHost` 让旧的走 `Drop` →
+        // `DwmUnregisterThumbnail`。
+        self.dwm = dwm_preview::PreviewHost::new();
+        self.dwm_active = false;
+        self.dwm_failed = false;
+        self.dwm_retry_ms = 0;
+        self.dwm_lost_logged = false;
+        self.preview_err_logged = false;
+        self.clear_preview_frame();
+        let _ = self.engine.take_frame();
+        if let Some(msg) = reason {
+            self.log(format!("[Info] {msg}"));
+        } else {
+            self.log("[Info] 已关闭实时预览");
+        }
+    }
+
     pub(crate) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_on = !self.preview_on;
         if self.preview_on {
+            self.close_preview(None);
+        } else {
+            self.preview_on = true;
+            self.preview_had_window = false;
             // 重新开预览要重置「DWM 失败过」的标记 —— 用户手动重试就该真的重试一次
             // （比如刚才游戏窗口被停靠着，现在搬回来了）。
             self.dwm_failed = false;
@@ -3066,22 +3202,6 @@ impl ConsoleApp {
             self.preview_err_logged = false;
             self.preview_last_ms = 0;
             self.log("[Info] 已开启实时预览");
-        } else {
-            if let Some(mut cap) = self.preview_cap.take() {
-                cap.stop();
-            }
-            // 关预览就把缩略图**注销**，不是只 hide。
-            //
-            // 只 hide 的话 `PreviewHost` 一直持着 `DwmRegisterThumbnail` 的句柄，
-            // 而 DWM 会继续为这个源维持一份合成表面 —— 预览关着、游戏还在跑，
-            // 照样白占显存。换成新的 `PreviewHost` 让旧的走 `Drop` →
-            // `DwmUnregisterThumbnail`。
-            self.dwm = dwm_preview::PreviewHost::new();
-            self.dwm_active = false;
-            self.dwm_failed = false;
-            self.dwm_retry_ms = 0;
-            self.clear_preview_frame();
-            self.log("[Info] 已关闭实时预览");
         }
         cx.notify();
     }
@@ -4818,8 +4938,10 @@ pub fn default_on(key: &str) -> bool {
         });
         match dir {
             Some(d) => {
-                if bot_sys::proxy::has_proxy(&d) {
+                if bot_sys::proxy::has_proxy_for(&d, p.game_exe_name) {
                     format!("{label}: 已定位 · 代理已投放（{}）", d.display())
+                } else if bot_sys::proxy::has_proxy(&d) {
+                    format!("{label}: 已定位 · 代理配置不匹配，请重新投放（{}）", d.display())
                 } else {
                     format!("{label}: 已定位 · 未投放代理（{}）", d.display())
                 }
@@ -5353,6 +5475,7 @@ impl Render for ConsoleApp {
                         log_scroll: &self.log_scroll,
                         log_filter_ix: self.pick_ix("pick-rp-filter", 0),
                         log_filter_open: self.is_select_open("pick-rp-filter"),
+                        selected_log: self.log_context_menu.as_ref().map(|(l, _)| l),
                     },
                     cx,
                 )
@@ -5445,6 +5568,217 @@ impl Render for ConsoleApp {
                 )
         });
 
+        let log_detail_overlay = self.log_detail_modal.clone().map(|line| {
+            let weak_copy = cx.weak_entity();
+            let weak_close = cx.weak_entity();
+            let weak_bg = cx.weak_entity();
+            let line_for_copy = line.clone();
+            let tone = match line.level {
+                bot_sys::LogLevel::Error => ui::Tone::Danger,
+                bot_sys::LogLevel::Warn => ui::Tone::Warn,
+                bot_sys::LogLevel::Success => ui::Tone::Success,
+                bot_sys::LogLevel::Info | bot_sys::LogLevel::Debug => ui::Tone::Info,
+            };
+            let level_label = match line.level {
+                bot_sys::LogLevel::Error => "ERROR",
+                bot_sys::LogLevel::Warn => "WARN",
+                bot_sys::LogLevel::Success => "SUCCESS",
+                bot_sys::LogLevel::Debug => "DEBUG",
+                bot_sys::LogLevel::Info => "INFO",
+            };
+            div()
+                .id("log-detail-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x000000b0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_bg.update(cx, |me, cx| {
+                        me.log_detail_modal = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    v_flex()
+                        .id("log-detail-card")
+                        .w(px(580.))
+                        .max_w(px(640.))
+                        .p(px(18.))
+                        .gap(px(12.))
+                        .rounded(px(ui::R_LG))
+                        .bg(ui::c(ui::BG_CARD))
+                        .border_1()
+                        .border_color(ui::c(ui::BORDER_CARD))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(ui::tag_pill(level_label, tone))
+                                .child(ui::tag_pill(format!("[{}]", line.time), ui::Tone::Warn))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::c(ui::TEXT_STRONG))
+                                        .child("完整日志内容"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(300.))
+                                .p(px(12.))
+                                .rounded(px(ui::R_MD))
+                                .bg(ui::c(ui::LOG_BOX))
+                                .border_1()
+                                .border_color(ui::c(ui::BORDER_INNER))
+                                .text_size(px(12.5))
+                                .line_height(px(19.5))
+                                .text_color(ui::c(ui::TEXT_STRONG))
+                                .child(line.text.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(10.))
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id("log-detail-copy")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_copy.update(cx, |me, cx| {
+                                                me.copy_single_log(&line_for_copy, cx);
+                                                me.log_detail_modal = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_primary("复制完整日志")),
+                                )
+                                .child(
+                                    div()
+                                        .id("log-detail-close")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_close.update(cx, |me, cx| {
+                                                me.log_detail_modal = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_outline("关闭")),
+                                ),
+                        ),
+                )
+        });
+
+        let log_ctx_overlay = self.log_context_menu.clone().map(|(line, pos)| {
+            let weak_dismiss = cx.weak_entity();
+            let weak_copy_one = cx.weak_entity();
+            let weak_open = cx.weak_entity();
+            let weak_copy_all = cx.weak_entity();
+            let line_copy = line.clone();
+            let line_open = line.clone();
+            let vp = window.viewport_size();
+            let menu_w = px(176.);
+            let menu_h = px(114.);
+            let left = if pos.x + menu_w + px(12.) > vp.width {
+                (vp.width - menu_w - px(12.)).max(px(8.))
+            } else {
+                pos.x
+            };
+            let top = if pos.y + menu_h + px(12.) > vp.height {
+                (vp.height - menu_h - px(12.)).max(px(8.))
+            } else {
+                pos.y
+            };
+            div()
+                .id("log-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_dismiss.update(cx, |me, cx| {
+                        me.log_context_menu = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    v_flex()
+                        .id("log-ctx-menu")
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(menu_w)
+                        .p(px(5.))
+                        .gap(px(2.))
+                        .rounded(px(ui::R_MD))
+                        .bg(ui::c(ui::BG_CARD))
+                        .border_1()
+                        .border_color(ui::c(ui::BTN_BORDER))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id("log-ctx-copy-one")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(ui::R_SM))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::c(ui::TEXT_STRONG))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_copy_one.update(cx, |me, cx| {
+                                        me.copy_single_log(&line_copy, cx);
+                                    });
+                                })
+                                .child("复制选中日志"),
+                        )
+                        .child(
+                            div()
+                                .id("log-ctx-view-full")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(ui::R_SM))
+                                .text_size(px(12.))
+                                .text_color(ui::c(ui::TEXT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_open.update(cx, |me, cx| {
+                                        me.open_log_detail(line_open.clone(), cx);
+                                    });
+                                })
+                                .child("查看完整内容"),
+                        )
+                        .child(
+                            div()
+                                .id("log-ctx-copy-all")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(ui::R_SM))
+                                .text_size(px(12.))
+                                .text_color(ui::c(ui::TEXT_MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_copy_all.update(cx, |me, cx| {
+                                        me.log_context_menu = None;
+                                        me.copy_logs(cx);
+                                    });
+                                })
+                                .child("复制全部日志"),
+                        ),
+                )
+        });
+
         div()
             .relative()
             .w_full()
@@ -5495,6 +5829,8 @@ impl Render for ConsoleApp {
                     ),
             )
             .when_some(modal, |this, m| this.child(m))
+            .when_some(log_detail_overlay, |this, m| this.child(m))
+            .when_some(log_ctx_overlay, |this, m| this.child(m))
     }
 }
 
@@ -6529,6 +6865,7 @@ fn main() {
 
         gpui::open_window(window_options, cx, |window, cx| {
             window.set_window_title(APP_TITLE);
+            apply_taskbar_icon(window);
             let dark = !std::env::args().any(|a| a == "--light");
             ui::set_dark(dark);
             Theme::change(
@@ -6547,6 +6884,61 @@ fn main() {
         .expect("Failed to open console window");
     });
 }
+
+/// 主动把当前 exe 内嵌的 1 号图标资源（`app.ico`）通过 `WM_SETICON` 应用到窗口大/小图标，
+/// 避免 Windows 任务栏沿用旧版图标缓存。
+#[cfg(windows)]
+fn apply_taskbar_icon(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0000_0040;
+    const LR_SHARED: u32 = 0x0000_8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn LoadImageW(
+            hinst: isize,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> isize;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = h.hwnd.get();
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let big = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 48, 48, LR_SHARED);
+        let small = LoadImageW(
+            hinst,
+            1usize as *const u16,
+            IMAGE_ICON,
+            16,
+            16,
+            LR_DEFAULTSIZE | LR_SHARED,
+        );
+        if big != 0 {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+        }
+        if small != 0 {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_taskbar_icon(_window: &Window) {}
 
 #[cfg(test)]
 mod plan_tests {

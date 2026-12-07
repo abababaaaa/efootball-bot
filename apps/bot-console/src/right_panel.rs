@@ -90,6 +90,8 @@ pub struct RightPanelData<'a> {
     pub log_filter_ix: usize,
     /// 日志过滤下拉此刻是否展开。
     pub log_filter_open: bool,
+    /// 右键选中的日志行（高亮显示）。
+    pub selected_log: Option<&'a crate::logview::Line>,
 }
 
 /// 渲染完整右栏（挂机页）。
@@ -108,6 +110,7 @@ pub fn render(data: RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl IntoEl
             data.log_scroll,
             data.log_filter_ix,
             data.log_filter_open,
+            data.selected_log.cloned(),
             cx,
         ))
 }
@@ -461,8 +464,10 @@ fn render_logs(
     scroll: &gpui::UniformListScrollHandle,
     filter_ix: usize,
     filter_open: bool,
+    selected_log: Option<crate::logview::Line>,
     cx: &Context<ConsoleApp>,
 ) -> impl IntoElement {
+    let weak = cx.weak_entity();
     // 过滤档真生效（此前 `filter_ix` 只驱动下拉的选中态，选什么都不改列表）。
     let filter = crate::logview::Filter::from_ix(filter_ix);
     // `uniform_list` 的闭包是 `'static`，只能拿所有权；`Line` 里全是
@@ -537,9 +542,18 @@ fn render_logs(
                     let rows = lines;
                     gpui::uniform_list("right-log-list", rows.len(), {
                         let rows = rows.clone();
+                        let weak = weak.clone();
+                        let selected_log = selected_log.clone();
                         move |range, _window, _cx| {
                             range
-                                .map(|ix| log_row(&rows[ix]))
+                                .map(|ix| {
+                                    let line = &rows[ix];
+                                    let selected = selected_log
+                                        .as_ref()
+                                        .map(|s| s.time == line.time && s.text == line.text)
+                                        .unwrap_or(false);
+                                    log_row(ix, line, selected, weak.clone())
+                                })
                                 .collect::<Vec<gpui::AnyElement>>()
                         }
                     })
@@ -570,21 +584,46 @@ fn render_logs(
         )
 }
 
-/// 单条日志行：还原正式版三段配色（`MainWindow.Logs.cs`）：
-/// 1) 级别色条；
-/// 2) `[HH:mm:ss]` 暖橙色（`#FFB86C`）；
-/// 3) 可选前导 `[模块/标签]` 天蓝色（`#6CB6FF`）；
-/// 4) 正文按真实 `LogLevel` 着色（Info 亮灰 / Success 青蓝 / Warn 亮黄 / Error 亮粉红）。
-fn log_row(line: &crate::logview::Line) -> gpui::AnyElement {
+/// 单条日志行：还原正式版三段配色，并支持：
+/// - **左键单击**：弹窗显示完整日志全文（解决窄栏截断看不全）
+/// - **右键单击**：选中当前行并弹出复制菜单框
+fn log_row(
+    ix: usize,
+    line: &crate::logview::Line,
+    selected: bool,
+    weak: gpui::WeakEntity<ConsoleApp>,
+) -> gpui::AnyElement {
     let color = level_color(line.level);
     let (tag, body) = split_leading_bracket(&line.text);
+    let line_left = line.clone();
+    let line_right = line.clone();
+    let weak_left = weak.clone();
+    let weak_right = weak;
     let mut row = h_flex()
+        .id(SharedString::from(format!("rp-log-row-{ix}")))
         .w_full()
         .h(px(LOG_ROW_H))
+        .px(px(3.))
+        .rounded(px(ui::R_XS))
         .flex_shrink_0()
         .gap(px(5.))
         .items_center()
         .overflow_hidden()
+        .cursor_pointer()
+        .when(selected, |d| {
+            d.bg(ui::ca(ui::WASH_STRONG))
+                .border_1()
+                .border_color(gpui::rgb(ui::LOG_TAG))
+        })
+        .when(!selected, |d| d.hover(|s| s.bg(ui::ca(ui::WASH))))
+        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+            let _ = weak_left.update(cx, |me, cx| me.open_log_detail(line_left.clone(), cx));
+        })
+        .on_mouse_down(gpui::MouseButton::Right, move |ev, _, cx| {
+            let _ = weak_right.update(cx, |me, cx| {
+                me.open_log_context_menu(line_right.clone(), ev.position, cx);
+            });
+        })
         .child(
             div()
                 .flex_shrink_0()

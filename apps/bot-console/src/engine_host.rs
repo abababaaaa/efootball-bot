@@ -31,6 +31,24 @@ use bot_core::config::AppConfig;
 use bot_engine::{Engine, EngineConfig, EngineIo, EngineStats, LoopOutcome};
 use bot_ipc::{ev, Msg};
 
+/// 检查游戏窗口句柄是否依然有效（游戏关闭或崩溃后 `IsWindow` 返回 0）。
+#[cfg(windows)]
+fn is_window_alive(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+    unsafe { IsWindow(hwnd) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_window_alive(_hwnd: isize) -> bool {
+    true
+}
+
 /// 引擎宿主状态（与旧 `WorkerHost` 保持同名同义，UI 不用改）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostState {
@@ -415,13 +433,25 @@ impl LocalEngine {
                         }
                     }
 
+                    // 检测到游戏窗口已关闭时立刻停机并退出循环（交由尾部逻辑释放手柄/音频/停靠资源）
+                    if !should_exit && io.real_capture && io.hwnd != 0 && !is_window_alive(io.hwnd) {
+                        let reason = "检测到游戏窗口已关闭，已自动停止挂机";
+                        let _ = tx_evt.send(Msg::ev_log("Warn", reason));
+                        let _ = engine.stop();
+                        let _ = tx_evt.send(Msg::ev_exited(reason));
+                        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        should_exit = true;
+                    }
+
                     // 推进引擎
-                    match engine.step() {
-                        LoopOutcome::Completed(reason) | LoopOutcome::Failed(reason) => {
-                            let _ = tx_evt.send(Msg::ev_log("Info", reason));
-                            let _ = tx_evt.send(Msg::ev_stopped());
+                    if !should_exit {
+                        match engine.step() {
+                            LoopOutcome::Completed(reason) | LoopOutcome::Failed(reason) => {
+                                let _ = tx_evt.send(Msg::ev_log("Info", reason));
+                                let _ = tx_evt.send(Msg::ev_stopped());
+                            }
+                            LoopOutcome::Continue => {}
                         }
-                        LoopOutcome::Continue => {}
                     }
 
                     // 游戏静音周期重放（音频流可能在游戏首次发声或重启后新建）

@@ -1334,27 +1334,7 @@ impl RewardState {
                     return StepOutcome::Wait;
                 }
                 self.advance_sent = true;
-                // 第 1 轮 RT → 第 2 轮 A → 第 3 轮鼠标后台 → 第 4~6 轮鼠标（第 4/6 轮升前台点击）
-                if self.tries >= 4 && self.tries % 2 == 0 {
-                    let pt = crate::cn_advance::locate_click_point_with_frame(
-                        ctx.ocr,
-                        Some((0.878, 0.936)),
-                        &["下一步", "确定", "确认"],
-                        ctx.frame,
-                        self.tries,
-                    );
-                    effects.push(log_warn(format!(
-                        "{tag}下一步：第{}轮·鼠标前台点击({} {:.3},{:.3})",
-                        self.tries, pt.where_, pt.x, pt.y
-                    )));
-                    effects.push(SideEffect::Click {
-                        x: pt.x,
-                        y: pt.y,
-                        hold_ms: 0,
-                        foreground: true,
-                    });
-                    return StepOutcome::Wait;
-                }
+                // 第 1 轮 RT → 第 2 轮 A → 第 3 轮起后台鼠标兜底（不抢前台鼠标）
                 crate::cn_advance::advance_at(
                     ctx,
                     self.tries,

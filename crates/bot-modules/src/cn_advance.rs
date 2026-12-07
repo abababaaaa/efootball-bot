@@ -81,9 +81,10 @@ pub const FOREGROUND_CLICK_FROM_ATTEMPT: u32 = 8;
 pub const FOREGROUND_CLICK_EVERY: u32 = 6;
 
 /// 这一轮该走后台 `PostMessage` 还是前台真实点击。
-pub fn use_foreground_click(attempt: u32) -> bool {
-    attempt >= FOREGROUND_CLICK_FROM_ATTEMPT
-        && (attempt - FOREGROUND_CLICK_FROM_ATTEMPT) % FOREGROUND_CLICK_EVERY == 0
+///
+/// 鼠标操作一律走后台消息（不抢前台窗口与物理鼠标），始终返回 `false`。
+pub fn use_foreground_click(_attempt: u32) -> bool {
+    false
 }
 
 /// 网页层页面：第几轮按页面上印的键盘键（正式版是第 6 轮，留出 RT/A/鼠标三轮试错）。
@@ -604,15 +605,10 @@ mod tests {
     }
 
     #[test]
-    fn foreground_upgrades_only_after_eight_rounds_and_every_six() {
-        for a in 1..8 {
-            assert!(!use_foreground_click(a), "第 {a} 轮不该升级前台");
+    fn mouse_clicks_never_steal_foreground() {
+        for a in 0..=30 {
+            assert!(!use_foreground_click(a), "第 {a} 轮不应抢前台鼠标");
         }
-        assert!(use_foreground_click(8));
-        assert!(!use_foreground_click(9));
-        assert!(!use_foreground_click(13));
-        assert!(use_foreground_click(14));
-        assert!(use_foreground_click(20));
     }
 
     #[test]

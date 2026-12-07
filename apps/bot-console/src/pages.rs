@@ -626,39 +626,29 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     let cfg = app.cfg(cx);
     let is_cn = app.region() == bot_core::ServerRegion::Cn;
     let module = app.selected();
-    let (mod_role, mod_tip) = match app.selected_module.as_ref() {
-        bot_core::catalog::ids::INTL_LEAGUE => (
-            "自动核对比赛难度、购买经验/教练/状态加成道具并循环开赛；支持按场次自动巡检满级换人。",
-            "启动前请停留在游戏主菜单或「我的联赛」主页，确保国际服进程代理已投放。",
-        ),
-        bot_core::catalog::ids::INTL_WEEKLY => (
-            "自动遍历国际服周活动列表、活动地图与挑战节点，刷满当前活动后自动切换下一个未完成活动。",
-            "保持游戏语言为简体中文，建议在活动列表页或主菜单直接点击「开始挂机」。",
-        ),
-        bot_core::catalog::ids::INTL_LADDER => (
-            "自动循环 AI 天梯组别比赛冲级，可设定目标组别到达后自动停机，避免无意义空转。",
-            "提前配好首发阵容并停留在主菜单或 AI 天梯主页即可一键启动。",
-        ),
-        bot_core::catalog::ids::INTL_STUD_TRAIN | bot_core::catalog::ids::INTL_STUD_BUY => (
-            "支持批量买入 0GP 种马球员，或按筛选条件自动消耗技巧训练卡批量练技能。",
-            "启动前请确认 GP / 技巧卡库存充足，建议在合同页或球员列表页启动。",
-        ),
-        bot_core::catalog::ids::CN_DAILY => (
-            "教练模式 AI 自动单场循环冲分，场次用尽后自动安全停机并弹出汇总。",
-            "本模块采用鼠标点击操作，请勿勾选后台停靠并保持国服游戏窗口可见。",
-        ),
-        bot_core::catalog::ids::CN_WEEKLY => (
-            "自动遍历国服周活动（杯赛 / 巡回 / 晋级之路），支持绿勾完赛过滤、晋级包/增能教练择优与开赛结算。",
-            "可直接从活动列表或晋级之路主页启动，首次运行请确保国服进程代理已投放。",
-        ),
-        bot_core::catalog::ids::CN_MY_LEAGUE => (
-            "自动核对难度、购加成道具、开赛与跳过比赛结算弹窗，整赛季全自动跑完。",
-            "请以管理员身份运行本程序，并确保国服游戏界面为简体中文。",
-        ),
-        _ => (
-            "自动识别当前画面并按所选模块流程推进比赛与结算。",
-            "启动前请确认对应服进程代理已投放，卡住时可随时按全局热键暂停或终止。",
-        ),
+    let mod_role = match app.selected_module.as_ref() {
+        bot_core::catalog::ids::INTL_LEAGUE => {
+            "自动核对比赛难度、购买经验/教练/状态加成道具并循环开赛；支持按场次自动巡检满级换人。"
+        }
+        bot_core::catalog::ids::INTL_WEEKLY => {
+            "自动遍历国际服周活动列表、活动地图与挑战节点，刷满当前活动后自动切换下一个未完成活动。"
+        }
+        bot_core::catalog::ids::INTL_LADDER => {
+            "自动循环 AI 天梯组别比赛冲级，可设定目标组别到达后自动停机，避免无意义空转。"
+        }
+        bot_core::catalog::ids::INTL_STUD_TRAIN | bot_core::catalog::ids::INTL_STUD_BUY => {
+            "支持批量买入 0GP 种马球员，或按筛选条件自动消耗技巧训练卡批量练技能。"
+        }
+        bot_core::catalog::ids::CN_DAILY => {
+            "教练模式 AI 自动单场循环冲分，场次用尽后自动安全停机。"
+        }
+        bot_core::catalog::ids::CN_WEEKLY => {
+            "自动遍历国服周活动（杯赛 / 巡回 / 晋级之路），支持绿勾完赛过滤、晋级包/增能教练择优与开赛结算。"
+        }
+        bot_core::catalog::ids::CN_MY_LEAGUE => {
+            "自动核对难度、购加成道具、开赛与跳过比赛结算弹窗，整赛季全自动跑完。"
+        }
+        _ => "自动识别当前画面并按所选模块流程推进比赛与结算。",
     };
 
     let (state_dot, state_text) = match state {
@@ -737,7 +727,6 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     cx,
                 ))),
         )
-        .child(ui::tip_row("操作提示", ui::Tone::Info, mod_tip))
         .child(
             h_flex()
                 .w_full()

@@ -61,6 +61,24 @@ impl DeployReport {
     }
 }
 
+/// 规范化写进 `xinput_proxy.ini` 的 `TargetProcess`（确保带 `.exe` 后缀）。
+///
+/// 代理 DLL 在游戏进程内用 `GetModuleFileName` 取当前进程文件名（含 `.exe`，
+/// 如 `eFootballOnline.exe` / `eFootball.exe`）与 `TargetProcess` 做精确比对。
+/// 若漏写 `.exe`（写成 `eFootballOnline`），代理会把游戏本体判成「非目标进程」
+/// 并静默透传，导致共享内存握手超时。
+pub fn normalize_target_process(exe_name: &str) -> String {
+    let trimmed = exe_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.exe")
+    }
+}
+
 /// `TargetId` 规则：exe 名含 `Online` → 2（国服），否则 1（国际服）。
 pub fn target_id_for(exe_name: &str) -> i32 {
     if exe_name.to_ascii_lowercase().contains("online") {
@@ -73,6 +91,37 @@ pub fn target_id_for(exe_name: &str) -> i32 {
 /// 该目录里是否已经有代理 DLL。
 pub fn has_proxy(dir: &Path) -> bool {
     dir.join(DLL13).is_file()
+}
+
+/// 严格校验该目录里不仅有代理 DLL，且 `xinput_proxy.ini` 的 `TargetProcess` 与 `TargetId`
+/// 也与目标服（如国服 `eFootballOnline.exe` / `2`、国际服 `eFootball.exe` / `1`）完全一致。
+///
+/// 防止国服目录被误写入国际服 `TargetId=1` 或漏写 `.exe` 后缀导致界面误报「代理已投放」、
+/// 进游戏后被判为「非目标进程」。
+pub fn has_proxy_for(dir: &Path, expected_exe: &str) -> bool {
+    if !dir.join(DLL13).is_file() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(dir.join(INI_NAME)) else {
+        return false;
+    };
+    let want_proc = normalize_target_process(expected_exe).to_ascii_lowercase();
+    let want_id = target_id_for(expected_exe).to_string();
+    let mut got_proc = None;
+    let mut got_id = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("TargetProcess") {
+                got_proc = Some(v.to_ascii_lowercase());
+            } else if k.eq_ignore_ascii_case("TargetId") {
+                got_id = Some(v.to_string());
+            }
+        }
+    }
+    got_proc.as_deref() == Some(want_proc.as_str()) && got_id.as_deref() == Some(want_id.as_str())
 }
 
 /// 这个错误串是不是「权限不够」。
@@ -89,11 +138,13 @@ pub fn is_access_denied(err: &str) -> bool {
 
 /// 把代理 DLL + ini 投放进 `dir`。
 ///
-/// `exe_name` 写进 ini 的 `TargetProcess`（只对该进程生效，其它进程加载只是透传）。
+/// `exe_name` 经 [`normalize_target_process`] 补全 `.exe` 后写进 ini 的 `TargetProcess`
+/// （只对该进程生效，其它进程加载只是透传）。
 pub fn deploy(dir: &Path, exe_name: &str) -> Result<DeployReport, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{} → {e}", dir.display()))?;
 
-    let target_id = target_id_for(exe_name);
+    let target_proc = normalize_target_process(exe_name);
+    let target_id = target_id_for(&target_proc);
     let mut lines = Vec::new();
 
     write_dll(dir, DLL13, EMBEDDED_DLL13, &mut lines)?;
@@ -102,7 +153,7 @@ pub fn deploy(dir: &Path, exe_name: &str) -> Result<DeployReport, String> {
     // ini 内容逐行拼，最后用 CRLF —— 游戏是 Win32 程序，LF 也能读但别冒险
     let ini = [
         "[proxy]".to_string(),
-        format!("TargetProcess={exe_name}"),
+        format!("TargetProcess={target_proc}"),
         format!("TargetId={target_id}"),
         // 只写一个反斜杠：写两个会让映射名对不上（见模块注释）
         format!("SharedName={SHARED_NAME}"),
@@ -120,13 +171,13 @@ pub fn deploy(dir: &Path, exe_name: &str) -> Result<DeployReport, String> {
     lines.push(format!(
         "已写入 {}（{}，TargetId={}）",
         ini_path.display(),
-        exe_name,
+        target_proc,
         target_id
     ));
 
     Ok(DeployReport {
         dir: dir.to_path_buf(),
-        exe_name: exe_name.to_string(),
+        exe_name: target_proc,
         target_id,
         lines,
     })
@@ -415,5 +466,29 @@ mod tests {
         assert!(EMBEDDED_DLL14.starts_with(b"MZ"));
         assert!(EMBEDDED_DLL13.len() > 50_000);
         assert!(EMBEDDED_DLL14.len() > 50_000);
+    }
+
+    #[test]
+    fn deploy_normalizes_exe_suffix_and_has_proxy_for_rejects_missing_exe() {
+        let dir = temp_dir("normalize-exe");
+        // 传入不带 .exe 的进程名也必须写出带 .exe 的 TargetProcess
+        let report = deploy(&dir, "eFootballOnline").unwrap();
+        assert_eq!(report.exe_name, "eFootballOnline.exe");
+        assert_eq!(report.target_id, 2);
+
+        let ini = std::fs::read_to_string(dir.join(INI_NAME)).unwrap();
+        assert!(ini.contains("TargetProcess=eFootballOnline.exe"));
+        assert!(ini.contains("TargetId=2"));
+        assert!(has_proxy_for(&dir, "eFootballOnline"));
+        assert!(has_proxy_for(&dir, "eFootballOnline.exe"));
+        assert!(!has_proxy_for(&dir, "eFootball"));
+
+        // 若目录中残存旧版漏写 .exe 的 ini，has_proxy_for 必须判为不匹配，提醒重新投放
+        let broken_ini = ini.replace("TargetProcess=eFootballOnline.exe", "TargetProcess=eFootballOnline");
+        std::fs::write(dir.join(INI_NAME), broken_ini).unwrap();
+        assert!(has_proxy(&dir));
+        assert!(!has_proxy_for(&dir, "eFootballOnline"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
