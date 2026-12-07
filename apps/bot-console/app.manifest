@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="8.0.0.0" processorArchitecture="*" name="Ebot-r" type="win32"/>
+  <assemblyIdentity version="8.0.1.0" processorArchitecture="*" name="Ebot-r" type="win32"/>
   <description>Ebot-r · eFootball 挂机助手（Rust 正式版）</description>
 
   <!--

@@ -132,7 +132,6 @@ pub fn render_top_bar(
                 .child(
                     gpui::img(app_logo_image())
                         .size(px(28.))
-                        .rounded(px(ui::R_SM))
                         .flex_shrink_0(),
                 )
                 .child(
@@ -162,16 +161,58 @@ pub fn render_top_bar(
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
-        // 右侧 Argus 状态胶囊组（服区 + 运行状态）
-        .child(
+        // 右侧：全局置顶 QQ 群号（点击复制）+ 状态胶囊组（服区 + 运行状态）
+        .child({
+            let weak_qq = cx.weak_entity();
+            let copied = app.qq_just_copied();
             h_flex()
-                .gap(px(6.))
+                .gap(px(8.))
                 .mr(px(8.))
                 .items_center()
                 .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .id("topbar-qq-pill")
+                        .h(px(26.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(ui::R_FULL))
+                        .bg(if copied {
+                            rgb(0x0f2418)
+                        } else {
+                            rgb(0x132030)
+                        })
+                        .border_1()
+                        .border_color(if copied {
+                            ui::c(ui::GREEN)
+                        } else {
+                            rgb(0x284b73)
+                        })
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(ui::LOG_TAG)))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_qq.update(cx, |me, cx| me.copy_qq_group(cx));
+                        })
+                        .child(ui::tag_pill(
+                            if copied { "已复制" } else { "QQ群" },
+                            if copied { ui::Tone::Success } else { ui::Tone::Info },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if copied {
+                                    ui::c(ui::GREEN)
+                                } else {
+                                    rgb(ui::LOG_SUCCESS)
+                                })
+                                .child("1128646247"),
+                        ),
+                )
                 .child(ui::badge(region_label, ui::TEXT_MUTED))
-                .child(ui::status_pill(dot_hex, state_label)),
-        )
+                .child(ui::status_pill(dot_hex, state_label))
+        })
         // 右侧窗控
         .child(window_button(WindowButton::Min))
         .child(window_button(WindowButton::Max))
@@ -457,10 +498,124 @@ fn render_env_panel(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoElem
         }
     }));
 
+    let weak_pad = cx.weak_entity();
+    let proxy_active_ok = if app.region() == ServerRegion::Cn {
+        env.proxy_cn
+    } else {
+        env.proxy_intl
+    };
+    let cn_proxy_tone = if env.proxy_cn {
+        ui::Tone::Success
+    } else if env.proxy_cn_dir_found {
+        ui::Tone::Warn
+    } else {
+        ui::Tone::Danger
+    };
+    let intl_proxy_tone = if env.proxy_intl {
+        ui::Tone::Success
+    } else if env.proxy_intl_dir_found {
+        ui::Tone::Warn
+    } else {
+        ui::Tone::Danger
+    };
+    let proxy_row = v_flex()
+        .id("env-proxy-row")
+        .w_full()
+        .py(px(4.))
+        .px(px(5.))
+        .rounded(px(ui::R_SM))
+        .bg(ui::c(ui::BG_TILE))
+        .border_1()
+        .border_color(if proxy_active_ok {
+            ui::c(ui::BORDER_INNER)
+        } else {
+            ui::c(ui::WARN)
+        })
+        .gap(px(4.))
+        .cursor_pointer()
+        .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+        .on_click(move |_, _, cx| {
+            let _ = weak_pad.update(cx, |me, cx| me.goto_settings_tab(2, cx));
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Shield)
+                                .with_size(px(12.5))
+                                .text_color(if proxy_active_ok {
+                                    ui::c(ui::BLUE_ICON)
+                                } else {
+                                    ui::c(ui::WARN)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::c(ui::TEXT_STRONG))
+                                .child("进程代理"),
+                        ),
+                )
+                .child(ui::dot(proxy_active_ok)),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(4.))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.2))
+                        .text_color(ui::c(ui::TEXT_MUTED))
+                        .child("国服"),
+                )
+                .child(ui::tag_pill(
+                    if env.proxy_cn {
+                        "已投放"
+                    } else if env.proxy_cn_dir_found {
+                        "未投放"
+                    } else {
+                        "未定位"
+                    },
+                    cn_proxy_tone,
+                )),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(4.))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.2))
+                        .text_color(ui::c(ui::TEXT_MUTED))
+                        .child("国际服"),
+                )
+                .child(ui::tag_pill(
+                    if env.proxy_intl {
+                        "已投放"
+                    } else if env.proxy_intl_dir_found {
+                        "未投放"
+                    } else {
+                        "未定位"
+                    },
+                    intl_proxy_tone,
+                )),
+        );
+
     v_flex()
         .w_full()
-        .mt(px(16.))
-        .pt(px(12.))
+        .mt(px(12.))
+        .pt(px(10.))
         .px(px(4.))
         .gap(px(4.))
         .border_t_1()
@@ -468,7 +623,7 @@ fn render_env_panel(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoElem
         .child(
             h_flex()
                 .w_full()
-                .pb(px(6.))
+                .pb(px(4.))
                 .items_center()
                 .justify_between()
                 .child(
@@ -497,7 +652,8 @@ fn render_env_panel(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoElem
                         .child("重测"),
                 ),
         )
-        .child(row(IconName::Gamepad2, env.pad_ready, "虚拟手柄驱动", pad_sub))
+        .child(proxy_row)
+        .child(row(IconName::Gamepad2, env.pad_ready, "ViGEmBus(备选)", pad_sub))
         .child(row(IconName::Frame, true, "后台画面捕获", Some(SharedString::from("WGC 窗口捕获"))))
         .child(row(IconName::Code, env.ocr_ready, "OCR 引擎", ocr_sub))
         .child(row(

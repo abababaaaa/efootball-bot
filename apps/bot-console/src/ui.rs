@@ -491,11 +491,32 @@ pub fn accordion_card(
                 .child(summary.into()),
         )
         .child(
-            div()
+            gpui::base::h_flex()
                 .flex_shrink_0()
-                .text_size(px(11.))
-                .text_color(c(TEXT_MUTED))
-                .child(if expanded { "收起" } else { "展开" }),
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(px(R_SM))
+                .bg(c(BTN_BG))
+                .border_1()
+                .border_color(c(BTN_BORDER))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if expanded { c(TEXT) } else { rgb(LOG_TAG) })
+                        .child(if expanded { "收起" } else { "展开" }),
+                )
+                .child(
+                    Icon::new(if expanded {
+                        gpui::assets::IconName::ChevronUp
+                    } else {
+                        gpui::assets::IconName::ChevronDown
+                    })
+                    .with_size(px(12.))
+                    .text_color(if expanded { c(TEXT_MUTED) } else { rgb(LOG_TAG) }),
+                ),
         );
 
     let mut box_el = gpui::base::v_flex()
@@ -1021,4 +1042,203 @@ pub fn btn_hero_outline(label: &'static str) -> gpui::Div {
         .text_size(px(12.8))
         .text_color(c(TEXT_STRONG))
         .child(label)
+}
+
+// MARK: 对比色语义标签与提示框（对齐日志配色体系：前缀/状态/风险一眼可辨）
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Info,
+    Success,
+    Warn,
+    Danger,
+    Accent,
+}
+
+impl Tone {
+    fn fg(self) -> u32 {
+        match self {
+            Self::Info => LOG_TAG,
+            Self::Success => GREEN,
+            Self::Warn => LOG_TIME,
+            Self::Danger => LOG_ERROR,
+            Self::Accent => LOG_SUCCESS,
+        }
+    }
+
+    fn bg(self) -> u32 {
+        if is_dark() {
+            match self {
+                Self::Info => 0x132030,
+                Self::Success => 0x0f2418,
+                Self::Warn => 0x261c0d,
+                Self::Danger => 0x281318,
+                Self::Accent => 0x10232b,
+            }
+        } else {
+            match self {
+                Self::Info => 0xe6f1fc,
+                Self::Success => 0xe4f7ec,
+                Self::Warn => 0xfdf3df,
+                Self::Danger => 0xfde8ec,
+                Self::Accent => 0xe6f7fb,
+            }
+        }
+    }
+
+    fn border(self) -> u32 {
+        if is_dark() {
+            match self {
+                Self::Info => 0x244266,
+                Self::Success => 0x1d5034,
+                Self::Warn => 0x5c3f14,
+                Self::Danger => 0x622634,
+                Self::Accent => 0x1e4c5e,
+            }
+        } else {
+            match self {
+                Self::Info => 0x9cc5f0,
+                Self::Success => 0x8ad9ab,
+                Self::Warn => 0xe9c47c,
+                Self::Danger => 0xeba1ae,
+                Self::Accent => 0x8ed4e6,
+            }
+        }
+    }
+
+    fn fg_color(self) -> gpui::Rgba {
+        if is_dark() {
+            rgb(self.fg())
+        } else {
+            rgb(match self {
+                Self::Info => 0x1d5fa7,
+                Self::Success => 0x15803d,
+                Self::Warn => 0xb45309,
+                Self::Danger => 0xb91c1c,
+                Self::Accent => 0x0e7490,
+            })
+        }
+    }
+}
+
+/// 紧凑语义徽章（用于前缀、状态、风险、推荐标签）。
+pub fn tag_pill(label: impl Into<gpui::SharedString>, tone: Tone) -> gpui::Div {
+    div()
+        .px(px(6.5))
+        .py(px(1.5))
+        .rounded(px(R_XS))
+        .bg(rgb(tone.bg()))
+        .border_1()
+        .border_color(rgb(tone.border()))
+        .flex_shrink_0()
+        .text_size(px(10.5))
+        .line_height(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(tone.fg_color())
+        .child(label.into())
+}
+
+/// 单行带对比色前缀标签的说明条（`[作用]` / `[操作提示]` / `[注意]`）。
+pub fn tip_row(
+    prefix: &'static str,
+    tone: Tone,
+    text: impl Into<gpui::SharedString>,
+) -> gpui::Div {
+    gpui::base::h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.))
+        .items_start()
+        .child(div().pt(px(1.)).flex_shrink_0().child(tag_pill(prefix, tone)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.8))
+                .line_height(px(17.5))
+                .text_color(c(TEXT))
+                .child(text.into()),
+        )
+}
+
+/// 醒目对比色提示框（左 3px 语义色条 + 标签 + 标题 + 正文）。
+pub fn callout_box(
+    prefix: &'static str,
+    tone: Tone,
+    title: impl Into<gpui::SharedString>,
+    body: impl Into<gpui::SharedString>,
+) -> gpui::Div {
+    gpui::base::v_flex()
+        .w_full()
+        .min_w_0()
+        .px(px(12.))
+        .py(px(9.))
+        .gap(px(4.))
+        .rounded(px(R_MD))
+        .bg(rgb(tone.bg()))
+        .border_1()
+        .border_color(rgb(tone.border()))
+        .border_l_3()
+        .child(
+            gpui::base::h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(7.))
+                .items_center()
+                .flex_wrap()
+                .child(tag_pill(prefix, tone))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tone.fg_color())
+                        .child(title.into()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(11.5))
+                .line_height(px(17.5))
+                .text_color(c(TEXT))
+                .child(body.into()),
+        )
+}
+
+/// 带彩色前缀和彩色状态徽章的结构化状态行（用于手柄后端等状态展示）。
+pub fn status_kv_row(
+    prefix: &'static str,
+    status_label: impl Into<gpui::SharedString>,
+    tone: Tone,
+    detail: impl Into<gpui::SharedString>,
+) -> gpui::Div {
+    gpui::base::h_flex()
+        .w_full()
+        .min_w_0()
+        .py(px(3.))
+        .gap(px(8.))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .w(px(62.))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(TEXT_MUTED))
+                .child(prefix),
+        )
+        .child(tag_pill(status_label, tone))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(120.))
+                .text_size(px(11.2))
+                .line_height(px(16.))
+                .text_color(c(TEXT_DIM))
+                .child(detail.into()),
+        )
 }

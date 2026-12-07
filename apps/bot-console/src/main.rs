@@ -31,7 +31,7 @@ mod text_fields;
 mod logview;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bot_core::catalog::{self, ids};
 use bot_core::config::AppConfig;
@@ -48,8 +48,8 @@ use gpui::InteractiveElement as _;
 use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
 use crate::nav::{NavMode, RailTarget, TopSection};
@@ -58,7 +58,7 @@ gpui::actions!(bot_console, [Quit]);
 
 const APP_TITLE: &str = "Ebot-r";
 const APP_SUBTITLE: &str = "自动化控制台";
-const APP_VERSION: &str = "v8.0";
+const APP_VERSION: &str = "v8.0.1";
 
 // ── 下拉候选 ────────────────────────────────────────────────────────────────
 //
@@ -87,7 +87,10 @@ const SKILL_LABELS: &[&str] = &["0 张", "1 张", "2 张", "3 张", "全部用�
 const SKILL_VALUES: [i32; 5] = [0, 1, 2, 3, 0];
 
 /// 手柄后端（`PadBackendKind::ALL` 的标签，顺序一致）。
-pub(crate) const PAD_LABELS: &[&str] = &["进程内代理", "ViGEmBus 接管"];
+pub(crate) const PAD_LABELS: &[&str] = &[
+    "进程内代理（推荐 · 默认）",
+    "ViGEmBus 虚拟手柄（不推荐）",
+];
 
 /// 「满级换人」每 N 场换一次。
 pub(crate) const SWAP_EVERY_LABELS: &[&str] = &["每 1 场", "每 2 场", "每 3 场", "每 5 场", "每 10 场"];
@@ -98,14 +101,18 @@ fn ix_of<V: PartialEq + Copy>(values: &[V], v: V) -> usize {
     values.iter().position(|x| *x == v).unwrap_or(0)
 }
 
-/// 左栏环境检测的四个状态。
+/// 左栏环境检测的状态（手柄驱动 / 进程代理双服 / OCR / 游戏窗口）。
 ///
-/// 为什么不每帧现算：`enumerate_hid_nodes` 走 SetupAPI，单次几毫秒，
-/// 每帧跑会白白吃掉 UI 线程预算。改成启动算一次 + 点「重新检测」重算。
+/// 为什么不每帧现算：`enumerate_hid_nodes` 与目录扫描涉及文件系统/SetupAPI，
+/// 每帧跑会白白吃掉 UI 线程预算。改成启动算一次 + 点「重测」/投放撤回时重算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvStatus {
     pub pad_ready: bool,
     pub pad_note: Option<&'static str>,
+    pub proxy_cn: bool,
+    pub proxy_cn_dir_found: bool,
+    pub proxy_intl: bool,
+    pub proxy_intl_dir_found: bool,
     pub ocr_ready: bool,
     pub game_found: bool,
 }
@@ -115,6 +122,10 @@ impl Default for EnvStatus {
         Self {
             pad_ready: false,
             pad_note: None,
+            proxy_cn: false,
+            proxy_cn_dir_found: false,
+            proxy_intl: false,
+            proxy_intl_dir_found: false,
             ocr_ready: false,
             game_found: false,
         }
@@ -425,6 +436,10 @@ struct ConsoleApp {
     hotkey: Option<bot_sys::hotkey::HotkeyListener>,
     /// 正在录制哪个热键：`None` = 没在录，`Some(false)` = 主热键，`Some(true)` = 恢复热键。
     hotkey_capture: Option<bool>,
+    /// 首次启动挂机但目标服未投放进程代理时的引导弹窗（自动跳转至「手柄后端」页）。
+    proxy_guide_modal: Option<ServerRegion>,
+    /// 置顶栏 QQ 群号复制成功后的短暂提示截止时刻。
+    qq_copied_until: Option<Instant>,
 
     _quit_sub: Subscription,
 }
@@ -729,6 +744,8 @@ impl ConsoleApp {
             },
             hotkey,
             hotkey_capture: None,
+            proxy_guide_modal: None,
+            qq_copied_until: None,
             _quit_sub,
         }
     }
@@ -825,6 +842,29 @@ impl ConsoleApp {
             cx.notify();
             return;
         };
+
+        // 优先检测对应服的进程内代理是否正确投放（默认/推荐后端为 XInputProxy）：
+        // 若未投放，阻止启动并弹窗「首次运行需添加进程代理文件」，直接跳转至「手柄后端」页。
+        let pre_cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
+        if pre_cfg.Pad.Backend == bot_core::config::PadBackendKind::XInputProxy {
+            let (proxy_ok, _) = check_server_proxy(target_meta.server);
+            if !proxy_ok {
+                self.env = probe_env();
+                let srv = if target_meta.server == ServerRegion::Cn {
+                    "国服"
+                } else {
+                    "国际服"
+                };
+                self.log(format!(
+                    "[Warn] 启动前检测：{srv}尚未投放进程内代理文件（xinput1_3.dll / xinput1_4.dll），已自动跳转至「设置 → 手柄与输入」"
+                ));
+                self.goto_settings_tab(2, cx);
+                self.proxy_guide_modal = Some(target_meta.server);
+                cx.notify();
+                return;
+            }
+        }
+
         if let Err(err) = self.runtime.start(target_id, None) {
             self.log(format!("启动失败：{err}"));
             cx.notify();
@@ -1363,8 +1403,26 @@ pub(crate) fn prematch_module_id(region: ServerRegion) -> &'static str {
     }
 }
 
+fn check_server_proxy(region: ServerRegion) -> (bool, Option<PathBuf>) {
+    let intl = region != ServerRegion::Cn;
+    let p = bot_sys::gamepath::profile(intl);
+    let dir = bot_sys::gamepath::game_bin_dir(p).or_else(|| {
+        bot_sys::gamepath::locate_game_exe(p, None)
+            .and_then(|e| e.parent().map(|x| x.to_path_buf()))
+    });
+    match dir {
+        Some(d) => {
+            let ok = bot_sys::proxy::has_proxy(&d);
+            (ok, Some(d))
+        }
+        None => (false, None),
+    }
+}
+
 fn probe_env() -> EnvStatus {
     let pad_ready = vigem_driver_present();
+    let (proxy_cn, cn_dir) = check_server_proxy(ServerRegion::Cn);
+    let (proxy_intl, intl_dir) = check_server_proxy(ServerRegion::Intl);
     EnvStatus {
         pad_ready,
         pad_note: Some(if pad_ready {
@@ -1372,6 +1430,10 @@ fn probe_env() -> EnvStatus {
         } else {
             "（未安装 ViGEmBus）"
         }),
+        proxy_cn,
+        proxy_cn_dir_found: cn_dir.is_some(),
+        proxy_intl,
+        proxy_intl_dir_found: intl_dir.is_some(),
         ocr_ready: vision_client::find_models_dir().is_some(),
         game_found: find_game_window().is_some(),
     }
@@ -1505,7 +1567,7 @@ impl ConsoleApp {
         self.pad_status_bad
     }
 
-    /// 落一条「按钮结果」到输入页并写日志，顺带刷界面。
+    /// 落一条「按钮结果」到输入页并写日志，顺带刷新环境检测与界面。
     fn set_pad_status(
         &mut self,
         bad: bool,
@@ -1515,8 +1577,37 @@ impl ConsoleApp {
         let text = text.into();
         self.pad_status_bad = bad;
         self.pad_status = text.to_string();
+        self.env = probe_env();
         self.log(text);
         cx.notify();
+    }
+
+    /// 置顶栏点击 QQ 群号：复制到剪贴板并短暂显示「已复制」。
+    pub fn copy_qq_group(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("1128646247".to_string()));
+        self.qq_copied_until = Some(Instant::now() + Duration::from_secs(2));
+        self.log("[Info] 已复制官方 QQ 群号：1128646247");
+        cx.notify();
+    }
+
+    pub fn qq_just_copied(&self) -> bool {
+        self.qq_copied_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
+    }
+
+    /// 返回指定服的代理投放结构化状态：(目录是否找到, 是否已投放, 目录路径)。
+    pub fn pad_dir_status_parts(&self, intl: bool) -> (bool, bool, Option<String>) {
+        let region = if intl {
+            ServerRegion::Intl
+        } else {
+            ServerRegion::Cn
+        };
+        let (ok, dir) = check_server_proxy(region);
+        match dir {
+            Some(d) => (true, ok, Some(d.display().to_string())),
+            None => (false, false, None),
+        }
     }
 
     /// 把 `xinput1_3.dll` + `xinput1_4.dll` + `xinput_proxy.ini` 投到游戏 Binaries\Win64。
@@ -2019,11 +2110,13 @@ impl ConsoleApp {
         );
     }
 
-    /// 左栏「环境检测 → 重新检测」：驱动 / OCR / 游戏窗口。
+    /// 左栏「环境检测 → 重新检测」：进程代理 / 手柄驱动 / OCR / 游戏窗口。
     pub fn recheck_env(&mut self, cx: &mut Context<Self>) {
         self.env = probe_env();
         self.log(format!(
-            "重新检测完成：手柄驱动 {} · OCR {} · 游戏窗口 {}",
+            "重新检测完成：代理(国服{} / 国际服{}) · 手柄驱动 {} · OCR {} · 游戏窗口 {}",
+            if self.env.proxy_cn { "已投放" } else { "未投放" },
+            if self.env.proxy_intl { "已投放" } else { "未投放" },
             if self.env.pad_ready { "就绪" } else { "缺失" },
             if self.env.ocr_ready { "就绪" } else { "缺失" },
             if self.env.game_found { "已找到" } else { "未启动" },
@@ -4525,8 +4618,8 @@ pub fn default_on(key: &str) -> bool {
     /// 手柄后端显示名。
     pub fn pad_backend_label(&self, cx: &App) -> String {
         match self.cfg(cx).Pad.Backend {
-            bot_core::config::PadBackendKind::Vigem => "ViGEmBus 接管".to_string(),
-            bot_core::config::PadBackendKind::XInputProxy => "进程内代理".to_string(),
+            bot_core::config::PadBackendKind::Vigem => "ViGEmBus 虚拟手柄（不推荐）".to_string(),
+            bot_core::config::PadBackendKind::XInputProxy => "进程内代理（推荐 · 默认）".to_string(),
         }
     }
 
@@ -5267,50 +5360,141 @@ impl Render for ConsoleApp {
             ),
         };
 
-        // 外壳：顶栏横跨整个窗口，下面才是三列
-        v_flex()
+        // 外壳：顶栏横跨整个窗口，下面才是三列；外层 relative 承载引导弹窗遮罩
+        let modal = self.proxy_guide_modal.map(|region| {
+            let srv = if region == ServerRegion::Cn {
+                "国服"
+            } else {
+                "国际服"
+            };
+            let weak_deploy = cx.weak_entity();
+            let weak_close = cx.weak_entity();
+            div()
+                .id("proxy-guide-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x000000b8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w(px(480.))
+                        .max_w(px(520.))
+                        .p(px(20.))
+                        .gap(px(12.))
+                        .rounded(px(ui::R_LG))
+                        .bg(ui::c(ui::BG_CARD))
+                        .border_1()
+                        .border_color(ui::c(ui::WARN))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(ui::tag_pill("首次运行引导", ui::Tone::Warn))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::c(ui::TEXT_STRONG))
+                                        .child("首次运行需添加进程代理文件"),
+                                ),
+                        )
+                        .child(ui::callout_box(
+                            "检测结果",
+                            ui::Tone::Danger,
+                            format!("{srv}尚未投放进程内代理（xinput1_3.dll / xinput1_4.dll）"),
+                            "已为你自动跳转至「设置 → 手柄与输入」页面。首次使用时请点击下方「立即投放代理」或页面中的「投放代理到游戏目录」，当状态显示为「代理已投放」即为正常。",
+                        ))
+                        .child(ui::tip_row(
+                            "操作提示",
+                            ui::Tone::Info,
+                            "若游戏已在运行，投放完成后请重启一次游戏让代理 DLL 生效；若未自动定位到游戏目录，可点「手动选择目录...」指定 Binaries\\Win64。",
+                        ))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .mt(px(4.))
+                                .gap(px(10.))
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id("proxy-modal-stay")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_close.update(cx, |me, cx| {
+                                                me.proxy_guide_modal = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_outline("留在手柄后端页")),
+                                )
+                                .child(
+                                    div()
+                                        .id("proxy-modal-deploy")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_deploy.update(cx, |me, cx| {
+                                                me.proxy_guide_modal = None;
+                                                me.pad_deploy_proxy(None, cx);
+                                            });
+                                        })
+                                        .child(ui::btn_primary("立即投放代理到游戏目录")),
+                                ),
+                        ),
+                )
+        });
+
+        div()
+            .relative()
             .w_full()
             .h_full()
-            .bg(ui::c(ui::BG_APP))
-            .text_color(ui::c(ui::TEXT))
-            .child(shell::render_top_bar(self, window, cx))
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .child(shell::render_rail(self, cx))
+                    .h_full()
+                    .bg(ui::c(ui::BG_APP))
+                    .text_color(ui::c(ui::TEXT))
+                    .child(shell::render_top_bar(self, window, cx))
                     .child(
-                        v_flex()
+                        h_flex()
+                            .w_full()
                             .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .when_some(subtabs, |this, tabs| {
-                                this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .h(px(46.))
-                                        .flex_shrink_0()
-                                        .px(px(ui::CONTENT_PAD))
-                                        .border_b_1()
-                                        .border_color(ui::c(ui::BORDER_LINE))
-                                        .items_center()
-                                        .child(tabs),
-                                )
-                            })
+                            .min_h_0()
+                            .child(shell::render_rail(self, cx))
                             .child(
-                                div()
-                                    .id("page-scroll")
+                                v_flex()
                                     .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scrollbar()
-                                    .px(px(ui::CONTENT_PAD))
-                                    .py(px(ui::CONTENT_PAD))
-                                    .child(body),
-                            ),
-                    )
-                    .when_some(right, |this, panel| this.child(panel)),
+                                    .min_w_0()
+                                    .h_full()
+                                    .when_some(subtabs, |this, tabs| {
+                                        this.child(
+                                            h_flex()
+                                                .w_full()
+                                                .h(px(46.))
+                                                .flex_shrink_0()
+                                                .px(px(ui::CONTENT_PAD))
+                                                .border_b_1()
+                                                .border_color(ui::c(ui::BORDER_LINE))
+                                                .items_center()
+                                                .child(tabs),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("page-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scrollbar()
+                                            .px(px(ui::CONTENT_PAD))
+                                            .py(px(ui::CONTENT_PAD))
+                                            .child(body),
+                                    ),
+                            )
+                            .when_some(right, |this, panel| this.child(panel)),
+                    ),
             )
+            .when_some(modal, |this, m| this.child(m))
     }
 }
 
@@ -6337,8 +6521,9 @@ fn main() {
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
         let window_options = WindowOptions {
-            // 窗口尺寸是**逻辑像素**。官方正式版 1260×780 逻辑，照抄。
+            // 窗口尺寸是**逻辑像素**，并锁定最小尺寸防止缩放过窄导致卡片/文案错版。
             window_bounds: Some(WindowBounds::centered(size(px(1260.), px(780.)), cx)),
+            window_min_size: Some(size(px(1060.), px(660.))),
             ..TitleBar::window_options()
         };
 

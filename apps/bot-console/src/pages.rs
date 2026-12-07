@@ -70,65 +70,79 @@ const LOG_PAGE_ROW_H: f32 = 18.;
 
 /// 首页：hero + 双列模块卡 + 页脚。官方 `shot-home.png`。
 pub fn home(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
-    let mut left = v_flex().flex_1().min_w(px(0.)).gap(px(0.));
+    let mut left = v_flex().flex_1().min_w(px(0.)).gap(px(6.));
     for card in INTL_CARDS {
         left = left.child(module_card(app, cx, card));
     }
-    let mut right = v_flex().flex_1().min_w(px(0.)).gap(px(0.));
+    let mut right = v_flex().flex_1().min_w(px(0.)).gap(px(6.));
     for card in CN_CARDS {
         right = right.child(module_card(app, cx, card));
     }
-    // 「工具」是第三组标题，官方在国服 3 张卡之后（tile y 545→629 之间多出 37.6 逻辑）
+    // 「工具」是第三组标题
     right = right
-        .child(div().h(px(18.)).flex_shrink_0())
-        .child(column_title("工具"));
+        .child(div().h(px(10.)).flex_shrink_0())
+        .child(column_title("实用工具"));
     for card in TOOL_CARDS {
         right = right.child(module_card(app, cx, card));
     }
 
     v_flex()
         .w_full()
-        // 首页比其它页多缩进 63（官方内容起点 x=278.4 逻辑，左栏到 195.2）
-        .px(px(ui::HOME_EXTRA_PAD))
+        .min_w_0()
+        .px(px(20.))
         // hero
         .child(
             v_flex()
                 .w_full()
-                .gap(px(2.))
+                .min_w_0()
+                .gap(px(4.))
                 .child(
                     h_flex()
-                        .gap(px(7.))
+                        .gap(px(8.))
                         .items_center()
+                        .flex_wrap()
                         .child(div().size(px(7.)).rounded(px(3.5)).bg(ui::c(ui::BLUE_ICON)))
                         .child(
                             div()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::c(ui::ACCENT))
-                                .child("Ebot-r"),
-                        ),
+                                .child("Ebot-r 正式版"),
+                        )
+                        .child(ui::tag_pill(crate::APP_VERSION, ui::Tone::Info)),
                 )
                 .child(
                     div()
                         .mt(px(2.))
-                        .text_size(px(26.))
+                        .text_size(px(24.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::c(ui::TEXT_STRONG))
                         .child("把比赛跑完，剩下的交给它"),
                 )
                 .child(
                     div()
-                        .mt(px(4.))
-                        .max_w(px(600.))
-                        .text_size(px(13.))
+                        .mt(px(2.))
+                        .max_w(px(660.))
+                        .text_size(px(12.5))
                         .line_height(px(19.))
                         .text_color(ui::c(ui::TEXT_MUTED))
-                        .child("手柄模拟 + 后台挂机：我的联赛、周活动、AI 天梯、种马培训自动跑完，游戏窗口不用置顶。"),
+                        .child("进程内手柄代理 + 离线视觉识别 + 后台自动挂机：我的联赛、周活动、晋级之路、AI 天梯、种马培训全自动跑完，游戏窗口无需置顶。"),
+                )
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .max_w(px(720.))
+                        .child(ui::tip_row(
+                            "首次准备",
+                            ui::Tone::Warn,
+                            "首次运行前请先点左侧「环境检测 → 进程代理」或进入「设置 → 手柄与输入」一键投放代理，状态显示「代理已投放」后即可直接开挂。",
+                        )),
                 )
                 .child(
                     h_flex()
-                        .mt(px(22.))
-                        .gap(px(12.))
+                        .mt(px(12.))
+                        .gap(px(10.))
+                        .flex_wrap()
                         .child(ui::clickable(
                             ui::btn_hero_primary("开始挂机"),
                             "home-start",
@@ -137,6 +151,12 @@ pub fn home(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                                 me.goto(NavMode::Game, cx);
                                 me.start(cx);
                             },
+                        ))
+                        .child(ui::clickable(
+                            ui::btn_hero_outline("手柄代理设置"),
+                            "home-pad-setup",
+                            cx,
+                            |me, cx| me.goto_settings_tab(2, cx),
                         ))
                         .child(ui::clickable(
                             ui::btn_hero_outline("加群与反馈"),
@@ -150,62 +170,25 @@ pub fn home(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .child(
             h_flex()
                 .w_full()
-                .mt(px(32.2))
-                .gap(px(ui::HOME_COL_GAP))
+                .min_w_0()
+                .mt(px(16.))
+                .gap(px(18.))
                 .items_start()
                 .child(
                     v_flex()
                         .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(0.))
-                        .child(column_title("国际服"))
+                        .min_w(px(240.))
+                        .gap(px(6.))
+                        .child(column_title("国际服 · 挂机模块"))
                         .child(left),
                 )
                 .child(
                     v_flex()
                         .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(0.))
-                        .child(column_title("国服"))
+                        .min_w(px(240.))
+                        .gap(px(6.))
+                        .child(column_title("国服 · 挂机模块"))
                         .child(right),
-                ),
-        )
-        // 页脚
-        .child(
-            v_flex()
-                .w_full()
-                .mt(px(30.4))
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(ui::c(ui::BORDER_LINE))
-                .child(
-                    h_flex()
-                        .items_start()
-                        .child(
-                            v_flex()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(ui::c(ui::TEXT))
-                                        .child("QQ 群 1128646247"),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(760.))
-                                        .text_size(px(11.))
-                                        .line_height(px(17.))
-                                        .text_color(ui::c(ui::TEXT_DIM))
-                                        .child("反馈走「工具 → 反馈 → 诊断报告」一键打包；挂机中出问题点「发现问题手动停止」，会自动截取游戏画面一起打包。"),
-                                ),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(ui::c(ui::TEXT_DIM))
-                                .child(crate::APP_VERSION),
-                        ),
                 ),
         )
         .into_any_element()
@@ -318,31 +301,42 @@ fn module_card(
     div()
         .id(SharedString::from(format!("card-{}", card.label)))
         .w_full()
-        .h(px(60.8))
-        .px(px(12.8))
+        .min_h(px(54.))
+        .px(px(12.))
+        .py(px(8.))
         .rounded(px(ui::R_MD))
+        .bg(ui::c(ui::BG_CARD))
+        .border_1()
+        .border_color(if active {
+            ui::c(ui::ACCENT)
+        } else {
+            ui::c(ui::BORDER_CARD)
+        })
+        .overflow_hidden()
         .flex()
         .items_center()
-        .gap(px(14.))
+        .gap(px(12.))
         .cursor_pointer()
-        .when(!active, |d| d.hover(|s| s.bg(ui::ca(ui::WASH))))
+        .when(!active, |d| d.hover(|s| s.bg(ui::c(ui::CARD_HOVER))))
         .when(active, |d| d.bg(ui::c(ui::CARD_ACTIVE)))
         .child(ui::icon_tile(card.icon))
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(0.))
-                .gap(px(0.5))
+                .gap(px(2.))
                 .child(
                     div()
                         .text_size(px(13.))
+                        .line_height(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::c(ui::TEXT_STRONG))
                         .child(card.label),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(11.3))
+                        .line_height(px(16.))
                         .text_color(ui::c(ui::TEXT_MUTED))
                         .child(card.desc),
                 ),
@@ -350,6 +344,7 @@ fn module_card(
         .child(
             Icon::new(IconName::ChevronRight)
                 .with_size(px(14.))
+                .flex_shrink_0()
                 .text_color(ui::c(ui::TEXT_DIM)),
         )
         .on_click(move |_, _, cx| {
@@ -491,15 +486,18 @@ pub fn prematch(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 .child(ui::bullet("一键启动游戏本体，或直接打开游戏自带的设置工具")),
         )
         .child(
-            div()
-                .mt(px(4.))
-                .child(ui::bullet("支持自动定位安装目录；若未找到请先启动一次游戏再试")),
+            div().mt(px(8.)).child(ui::tip_row(
+                "操作提示",
+                ui::Tone::Info,
+                "先一键启动游戏本体或打开游戏自带 Settings 工具调好画质/无边框窗口与键位；支持自动定位安装目录，未找到时先启动一次游戏再试。",
+            )),
         )
         .child(
-            div()
-                .mt(px(8.))
-                .child(ui::note(format!("{label} · {launch_tip}")))
-                .max_w(px(560.)),
+            div().mt(px(6.)).child(ui::tip_row(
+                "启动方式",
+                ui::Tone::Accent,
+                format!("{label} · {launch_tip}"),
+            )),
         );
 
     let ultrawide_card = ui::card()
@@ -511,13 +509,20 @@ pub fn prematch(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 .gap(px(8.))
                 .flex_wrap()
                 .child(ui::card_title("超宽屏模拟与画面优化"))
-                .child(ui::badge(
+                .child(ui::tag_pill(
                     if app.mpo_disabled { "MPO 已禁用" } else { "MPO 默认" },
-                    if app.mpo_disabled { ui::GREEN } else { ui::TEXT_MUTED },
+                    if app.mpo_disabled { ui::Tone::Success } else { ui::Tone::Info },
                 )),
         )
-        .child(ui::note(
-            "对应 ETK 超宽屏工具：在普通 16:9 屏上模拟 21:9 / 32:9 超宽球场视野（自动去边框并居中），同时将游戏进程优先级提升为高；可按需禁用 Windows MPO 减少掉帧。",
+        .child(ui::tip_row(
+            "组件含义",
+            ui::Tone::Info,
+            "对应 ETK 超宽屏工具：在普通 16:9 显示器上模拟 21:9 / 32:9 超宽球场视野（自动去边框并居中），同时将游戏进程优先级提升为高。",
+        ))
+        .child(ui::tip_row(
+            "优化提示",
+            ui::Tone::Warn,
+            "如窗口化比赛有掉帧/微卡顿，可点击「禁用 Windows MPO」减少桌面合成器干扰（生效需重启系统）。",
         ))
         .child(
             h_flex()
@@ -621,10 +626,39 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     let cfg = app.cfg(cx);
     let is_cn = app.region() == bot_core::ServerRegion::Cn;
     let module = app.selected();
-    let subtitle = if is_cn {
-        "教练模式 AI 自动踢，场次用尽自动停止"
-    } else {
-        "自动核对难度、买加成道具，打完整个赛季"
+    let (mod_role, mod_tip) = match app.selected_module.as_ref() {
+        bot_core::catalog::ids::INTL_LEAGUE => (
+            "自动核对比赛难度、购买经验/教练/状态加成道具并循环开赛；支持按场次自动巡检满级换人。",
+            "启动前请停留在游戏主菜单或「我的联赛」主页，确保国际服进程代理已投放。",
+        ),
+        bot_core::catalog::ids::INTL_WEEKLY => (
+            "自动遍历国际服周活动列表、活动地图与挑战节点，刷满当前活动后自动切换下一个未完成活动。",
+            "保持游戏语言为简体中文，建议在活动列表页或主菜单直接点击「开始挂机」。",
+        ),
+        bot_core::catalog::ids::INTL_LADDER => (
+            "自动循环 AI 天梯组别比赛冲级，可设定目标组别到达后自动停机，避免无意义空转。",
+            "提前配好首发阵容并停留在主菜单或 AI 天梯主页即可一键启动。",
+        ),
+        bot_core::catalog::ids::INTL_STUD_TRAIN | bot_core::catalog::ids::INTL_STUD_BUY => (
+            "支持批量买入 0GP 种马球员，或按筛选条件自动消耗技巧训练卡批量练技能。",
+            "启动前请确认 GP / 技巧卡库存充足，建议在合同页或球员列表页启动。",
+        ),
+        bot_core::catalog::ids::CN_DAILY => (
+            "教练模式 AI 自动单场循环冲分，场次用尽后自动安全停机并弹出汇总。",
+            "本模块采用鼠标点击操作，请勿勾选后台停靠并保持国服游戏窗口可见。",
+        ),
+        bot_core::catalog::ids::CN_WEEKLY => (
+            "自动遍历国服周活动（杯赛 / 巡回 / 晋级之路），支持绿勾完赛过滤、晋级包/增能教练择优与开赛结算。",
+            "可直接从活动列表或晋级之路主页启动，首次运行请确保国服进程代理已投放。",
+        ),
+        bot_core::catalog::ids::CN_MY_LEAGUE => (
+            "自动核对难度、购加成道具、开赛与跳过比赛结算弹窗，整赛季全自动跑完。",
+            "请以管理员身份运行本程序，并确保国服游戏界面为简体中文。",
+        ),
+        _ => (
+            "自动识别当前画面并按所选模块流程推进比赛与结算。",
+            "启动前请确认对应服进程代理已投放，卡住时可随时按全局热键暂停或终止。",
+        ),
     };
 
     let (state_dot, state_text) = match state {
@@ -694,7 +728,7 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                                 .text_size(px(12.))
                                 .line_height(px(17.))
                                 .text_color(ui::c(ui::TEXT_MUTED))
-                                .child(subtitle),
+                                .child(mod_role),
                         ),
                 )
                 .child(div().flex_shrink_0().child(app.switch_pill(
@@ -703,6 +737,7 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     cx,
                 ))),
         )
+        .child(ui::tip_row("操作提示", ui::Tone::Info, mod_tip))
         .child(
             h_flex()
                 .w_full()
@@ -838,12 +873,12 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
 fn cn_hints_body() -> AnyElement {
     v_flex()
         .w_full()
-        .gap(px(4.))
-        .child(ui::note("1. 先启动国服「实况足球在线」并进入游戏主界面，再点开始"))
-        .child(ui::note("2. 推荐使用「进程内代理」手柄后端，完全后台且不影响真实手柄"))
-        .child(ui::note("3. 本程序需以管理员身份运行：国服为提权进程，普通权限操作会被拦截"))
-        .child(ui::note("4. 每场场次用尽时自动停止，场次刷新后再跑即可"))
-        .child(ui::note("5. 游戏语言需为简体中文；卡住时把日志与预览截图发到群里以便排查"))
+        .gap(px(6.))
+        .child(ui::tip_row("启动顺序", ui::Tone::Info, "先启动国服「实况足球在线」进入主界面或活动页，再点击「开始挂机」。"))
+        .child(ui::tip_row("推荐后端", ui::Tone::Success, "默认使用「进程内代理」，完全后台运行、不占真实手柄槽位、不串流前台应用。"))
+        .child(ui::tip_row("管理员权限", ui::Tone::Warn, "国服客户端为提权进程，必须以管理员身份运行本软件，否则抓帧与投放会被系统拦截。"))
+        .child(ui::tip_row("自动停机", ui::Tone::Accent, "每日场次或活动进度用尽时会自动停止，刷新后直接再次启动即可。"))
+        .child(ui::tip_row("排查反馈", ui::Tone::Info, "游戏语言需为简体中文；异常卡住时点「发现问题手动停止」，一键打包后发到置顶栏 QQ 群。"))
         .into_any_element()
 }
 
@@ -871,27 +906,38 @@ fn detect_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
 
 fn detect_protect_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     ui::card()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(ui::card_title("防检测保护"))
-        .child(ui::bullet_info(
-            "封号风险来自服务端行为检测（7×24 在线、恒定节奏），与窗口摆放无关；三项保护建议保持开启",
+        .child(ui::callout_box(
+            "安全说明",
+            ui::Tone::Info,
+            "服务端行为检测防护",
+            "封号风险主要源于 7×24 恒定机械节奏等行为特征，与窗口摆放无关；建议保持以下保护项全部开启。",
         ))
         .child(app.switch_row_with(
             "后台停靠：挂机时把游戏窗口移出屏幕",
             "BackgroundParking.Enabled",
             cx,
         ))
-        .child(ui::note(
-            "挂机时窗口整体移出屏幕，停止时自动还原（异常退出下次启动也会还原）",
+        .child(ui::tip_row(
+            "组件含义",
+            ui::Tone::Accent,
+            "挂机开始时自动将游戏窗口停靠到同 DPI 屏外区域，停止或异常崩溃重启时自动拉回原位，桌面无遮挡。",
         ))
-        .child(ui::warn("全屏模式无法移出，请用无边框窗口"))
+        .child(ui::tip_row(
+            "注意",
+            ui::Tone::Warn,
+            "独占全屏模式无法移出屏幕，请先在游戏设置中切换为「无边框窗口」；国服天梯巅峰赛走鼠标点击会自动跳过停靠。",
+        ))
         .child(app.switch_row_with(
-            "拟人节奏：按键时长/间隔对数正态随机化",
+            "拟人节奏：按键时长与间隔对数正态随机化",
             "Timing.HumanPacingEnabled",
             cx,
         ))
-        .child(ui::note(
-            "按键时长/间隔按真人节奏随机化，并随机插入「犹豫」停顿，消除恒定节奏这一机器签名",
+        .child(ui::tip_row(
+            "组件含义",
+            ui::Tone::Success,
+            "按真人操作分布随机抖动按键按下时长与间隔，并偶发插入微停顿，消除固定毫秒周期的机器特征。",
         ))
         .into_any_element()
 }
@@ -909,47 +955,37 @@ fn hotkey_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         cfg.Hotkey.display_string()
     };
     ui::card()
-        .gap(px(0.))
-        // 官方卡2 底边 y=952，末行墨迹到 951 → 底部几乎没有内边距；
-        // 默认 p(16) 会让卡片撑到窗口底（974），这里单独收掉。
-        .pb(px(0.6))
-        .child(div().mt(px(-3.2)).child(ui::card_title("全局热键")))
-        .child(div().mt(px(-4.8)).child(ui::note("单热键：第一次暂停，第二次终止；游戏全屏时也能响应")))
-        .child(div().mt(px(16.8)).child(app.switch_row_with("启用全局热键", "Hotkey.Enabled", cx)))
+        .gap(px(10.))
+        .child(ui::card_title("全局热键"))
+        .child(ui::tip_row(
+            "组件含义",
+            ui::Tone::Info,
+            "单热键控制挂机启停：运行中第一次按下暂停，第二次按下彻底终止；游戏全屏或前台切到其他软件时同样响应。",
+        ))
+        .child(app.switch_row_with("启用全局热键", "Hotkey.Enabled", cx))
         .child(
-            div()
-                .mt(px(17.2))
-                .child(
-                    h_flex()
-                        .gap(px(10.))
-                        .items_center()
-                        .child(ui::note("暂停/终止"))
-                        .child(ui::clickable(
-                            ui::btn_outline(if recording == Some(false) {
-                                "按下目标键…"
-                            } else {
-                                "点击记录按键"
-                            }),
-                            "hotkey-record",
-                            cx,
-                            |me, cx| me.hotkey_record(false, cx),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(ui::c(ui::TEXT_STRONG))
-                                .child(shown),
-                        ),
-                ),
+            h_flex()
+                .gap(px(10.))
+                .items_center()
+                .flex_wrap()
+                .child(ui::note("暂停/终止"))
+                .child(ui::clickable(
+                    ui::btn_outline(if recording == Some(false) {
+                        "按下目标键…"
+                    } else {
+                        "点击记录按键"
+                    }),
+                    "hotkey-record",
+                    cx,
+                    |me, cx| me.hotkey_record(false, cx),
+                ))
+                .child(ui::tag_pill(shown, ui::Tone::Accent)),
         )
-        .child(
-            div().mt(px(3.0)).child(
-                ui::note(
-                    "运行中第一次按 = 暂停，第二次按 = 终止；恢复挂机请点界面「继续」。支持键盘任意键与鼠标键，全屏也能响应",
-                )
-                .max_w(px(510.4)),
-            ),
-        )
+        .child(ui::tip_row(
+            "操作提示",
+            ui::Tone::Accent,
+            "支持键盘任意键与鼠标侧键；暂停后如需恢复挂机，请点击主界面「继续」按钮。",
+        ))
         .into_any_element()
 }
 
@@ -973,24 +1009,33 @@ fn display_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     };
 
     ui::card()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(ui::card_title("捕获与识别"))
-        .child(ui::bullet_info(
-            "画面捕获固定走 WGC 后台窗口捕获（游戏被遮挡或移出屏幕时照常抓帧），建议游戏设为无边框窗口。",
+        .child(ui::tip_row(
+            "画面捕获",
+            ui::Tone::Info,
+            "固定采用 Windows WGC 后台窗口捕获，游戏被其他窗口遮挡或移出屏幕时仍可稳定抓帧；建议设为无边框窗口。",
         ))
-        .child(ui::bullet(
+        .child(ui::tip_row(
+            "视觉引擎",
             if crate::vision_client::find_vision_svc().is_some() {
-                "视觉引擎：离线 PP-OCRv6 + YOLO26n（vision-svc.exe 已内嵌就绪，不联网、不装第三方软件）"
+                ui::Tone::Success
             } else {
-                "视觉引擎：离线 PP-OCRv6 + YOLO26n（未找到 vision-svc.exe，请重新构建）"
+                ui::Tone::Danger
+            },
+            if crate::vision_client::find_vision_svc().is_some() {
+                "离线 PP-OCRv6 + YOLO26n（vision-svc.exe 已内嵌就绪，纯本地推理不联网、无需安装第三方依赖）。"
+            } else {
+                "未找到 vision-svc.exe，视觉识别将不可用，请重新下载或构建完整版。"
             },
         ))
         .child(
             h_flex()
-                .mt(px(6.0))
+                .mt(px(4.0))
                 .w_full()
-                .gap(px(17.6))
+                .gap(px(16.))
                 .items_center()
+                .flex_wrap()
                 .child(label_of("OCR 识别档"))
                 .child(app.picker(
                     "pick-ocr-tier",
@@ -1009,124 +1054,192 @@ fn display_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     },
                 )),
         )
-        .child(ui::bullet(
-            "tiny 与 small 都是 PP-OCRv6，只是模型尺寸不同；tiny 单帧约 96ms、small 约 241ms，也可在各挂机模块的「通用设置」中直接切换",
+        .child(ui::tip_row(
+            "档位说明",
+            ui::Tone::Accent,
+            "tiny 单帧约 96ms（默认推荐，CPU 占用低）；small 单帧约 241ms（低分辨率或频繁漏字时可切换），也可在各挂机页「通用设置」快捷切换。",
         ))
         .into_any_element()
 }
 
-/// 手柄与输入。
+/// 手柄与输入（默认/推荐进程内代理 + 首次使用引导 + 对比色风险与状态框）。
 fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     let pad = app.pad_backend_label(cx);
-    // 官方 ink 行（x=270..1500, thr 90）：
-    //   170 标题 / 200+221 蓝字说明两行 / 260 后端行 / 302·322·344·365 四行状态 /
-    //   402 按钮行 / 482 卡2 标题 / 511 开关 / 548+569 第一条 bullet 两行 / 598 / 627
-    // 四行状态的墨迹间距是 20/22/21 物理 = 16~17.6 逻辑，正好等于 note 行高 17 →
-    // 说明这四行彼此 gap = 0，卡片级 gap 必须为 0，逐行用 mt 摆。
-    let notes = gpui::base::v_flex()
-        .gap(px(0.))
-        .child(ui::note(SharedString::from(format!(
-            "当前后端: {pad}（切换后下次开始挂机生效）"
-        ))))
-        .child(ui::note(SharedString::from(app.exe_dir_proxy_status())))
-        .child(ui::note(SharedString::from(app.pad_dir_status(cx, true))))
-        .child(ui::note(SharedString::from(app.pad_dir_status(cx, false))));
+    let is_proxy = app.cfg(cx).Pad.Backend == bot_core::config::PadBackendKind::XInputProxy;
+
+    let (intl_found, intl_ok, intl_path) = app.pad_dir_status_parts(true);
+    let (cn_found, cn_ok, cn_path) = app.pad_dir_status_parts(false);
+    let exe_status = app.exe_dir_proxy_status();
+    let exe_ok = !exe_status.contains("缺失");
+
+    let status_panel = v_flex()
+        .w_full()
+        .p(px(10.))
+        .gap(px(3.))
+        .rounded(px(ui::R_MD))
+        .bg(ui::c(ui::BG_CODE))
+        .border_1()
+        .border_color(ui::c(ui::BORDER_INNER))
+        .child(ui::status_kv_row(
+            "当前后端",
+            if is_proxy { "进程内代理" } else { "ViGEmBus" },
+            if is_proxy { ui::Tone::Success } else { ui::Tone::Warn },
+            "切换后下次开始挂机生效（优先推荐使用进程内代理）",
+        ))
+        .child(ui::status_kv_row(
+            "代理组件",
+            if exe_ok { "已就绪" } else { "缺失" },
+            if exe_ok { ui::Tone::Success } else { ui::Tone::Danger },
+            exe_status.trim_start_matches("代理组件: ").to_string(),
+        ))
+        .child(ui::status_kv_row(
+            "国际服",
+            if intl_ok {
+                "代理已投放"
+            } else if intl_found {
+                "未投放代理"
+            } else {
+                "未定位目录"
+            },
+            if intl_ok {
+                ui::Tone::Success
+            } else if intl_found {
+                ui::Tone::Warn
+            } else {
+                ui::Tone::Danger
+            },
+            intl_path.unwrap_or_else(|| "未自动找到目录，可先启动一次游戏或点「手动选择目录...」".to_string()),
+        ))
+        .child(ui::status_kv_row(
+            "国服",
+            if cn_ok {
+                "代理已投放"
+            } else if cn_found {
+                "未投放代理"
+            } else {
+                "未定位目录"
+            },
+            if cn_ok {
+                ui::Tone::Success
+            } else if cn_found {
+                ui::Tone::Warn
+            } else {
+                ui::Tone::Danger
+            },
+            cn_path.unwrap_or_else(|| "未自动找到目录，可先启动一次游戏或点「手动选择目录...」".to_string()),
+        ));
 
     v_flex()
         .w_full()
-        .gap(px(5.8))
+        .gap(px(10.))
         .child(
             ui::card()
-                .gap(px(0.))
-                .child(ui::card_title("手柄后端"))
-                .child(div().mt(px(2.)).child(ui::bullet_info(
-                    "进程内代理：不创建设备、不占 XInput 槽位，按键只出现在目标游戏进程里，前台其他应用收不到；需要把 xinput1_3.dll 放到游戏 Binaries\\Win64（下面按钮可直接投放）。ViGEmBus 接管：传统方式，会占用玩家 1，真实手柄需要让位。切换后下次开始挂机生效。",
-                )))
+                .gap(px(10.))
                 .child(
-                    div()
-                        .mt(px(9.6))
-                        .child(
-                            h_flex()
-                                .gap(px(12.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .text_size(px(12.))
-                                        .text_color(ui::c(ui::TEXT_MUTED))
-                                        .child("后端"),
-                                )
-                                .child(app.picker(
-                                    "pick-pad-page",
-                                    pad.clone(),
-                                    crate::PAD_LABELS,
-                                    match app.cfg(cx).Pad.Backend {
-                                        bot_core::config::PadBackendKind::XInputProxy => 0,
-                                        bot_core::config::PadBackendKind::Vigem => 1,
-                                    },
-                                    280.,
-                                    cx,
-                                    |me, ix, cx| {
-                                        let b = if ix == 0 {
-                                            bot_core::config::PadBackendKind::XInputProxy
-                                        } else {
-                                            bot_core::config::PadBackendKind::Vigem
-                                        };
-                                        me.set_cfg(cx, |c| c.Pad.Backend = b)
-                                    },
-                                )),
-                        ),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(ui::card_title("手柄后端"))
+                        .child(ui::tag_pill("默认 · 进程内代理", ui::Tone::Success)),
                 )
-                .child(div().mt(px(9.8)).child(notes))
+                .child(ui::callout_box(
+                    "首次使用必看",
+                    ui::Tone::Success,
+                    "点击下方「投放代理到游戏目录」，状态显示「代理已投放」即为正常",
+                    "首次使用时请先点击「投放代理到游戏目录」按钮，程序会自动定位国服/国际服 Binaries\\Win64 并写入代理文件；当下方对应服显示绿色「代理已投放」即可正常挂机（如游戏已开，请重启一次游戏生效）。",
+                ))
+                .child(ui::callout_box(
+                    "推荐 · 默认",
+                    ui::Tone::Info,
+                    "进程内代理（DLL 文件投放方案 · 请知悉并自愿承担风险）",
+                    "实现方式为向游戏目录投放 xinput1_3.dll / xinput1_4.dll 代理文件：不创建系统虚拟设备、不占 XInput 槽位、按键仅在目标游戏进程内生效，前台办公/玩其他游戏完全互不干扰。因涉及游戏目录 DLL 文件投放，请知悉原理并自愿承担相关风险；不用时可随时点「撤回代理」一键清除。",
+                ))
+                .child(ui::callout_box(
+                    "不推荐 · 仅备选",
+                    ui::Tone::Danger,
+                    "ViGEmBus 虚拟手柄（无法挤掉真实手柄 · 按键会串流前台）",
+                    "传统虚拟手柄驱动无法挤掉电脑已连接的物理真实手柄，插着真实手柄时极易抢占 1P 槽位导致挂机运行失败；且即使侥幸启动成功，虚拟手柄按键也会全局串流至前台正在使用的应用或游戏，严重影响正常操作。",
+                ))
                 .child(
-                    div()
-                        .mt(px(3.2))
+                    h_flex()
+                        .gap(px(12.))
+                        .items_center()
+                        .flex_wrap()
                         .child(
-                            h_flex()
-                                .gap(px(10.))
-                                .child(ui::clickable(
-                                    ui::btn_outline("投放代理到游戏目录"),
-                                    "pad-ghost-deploy",
-                                    cx,
-                                    |me, cx| me.pad_deploy_proxy(None, cx),
-                                ))
-                                .child(ui::clickable(
-                                    ui::btn_outline("撤回代理"),
-                                    "pad-ghost-remove",
-                                    cx,
-                                    |me, cx| me.pad_remove_proxy(cx),
-                                ))
-                                .child(ui::clickable(
-                                    ui::btn_outline("重新检测"),
-                                    "pad-redetect",
-                                    cx,
-                                    |me, cx| me.recheck_pad_dir(cx),
-                                ))
-                                .child(ui::clickable(
-                                    ui::btn_outline("手动选择目录..."),
-                                    "pad-pick-dir",
-                                    cx,
-                                    |me, cx| me.pad_pick_dir(cx),
-                                )),
-                        ),
+                            div()
+                                .w(px(58.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::c(ui::TEXT_MUTED))
+                                .child("手柄后端"),
+                        )
+                        .child(app.picker(
+                            "pick-pad-page",
+                            pad.clone(),
+                            crate::PAD_LABELS,
+                            match app.cfg(cx).Pad.Backend {
+                                bot_core::config::PadBackendKind::XInputProxy => 0,
+                                bot_core::config::PadBackendKind::Vigem => 1,
+                            },
+                            280.,
+                            cx,
+                            |me, ix, cx| {
+                                let b = if ix == 0 {
+                                    bot_core::config::PadBackendKind::XInputProxy
+                                } else {
+                                    bot_core::config::PadBackendKind::Vigem
+                                };
+                                me.set_cfg(cx, |c| c.Pad.Backend = b)
+                            },
+                        )),
                 )
-                // 按钮的结论必须留在页面上。
-                //
-                // 实机反馈（v7.5.4）：这四个按钮的成败以前只进 200 行滚动日志，
-                // 用户点完在输入页上什么都看不到，只能自己翻日志文件。这里把最近一次
-                // 结论原样摊在按钮下面 —— 失败用黄色警示色，成功用蓝色信息色。
-                .child(div().mt(px(8.)).child(if app.pad_status_text().is_empty() {
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
-                        .text_color(ui::c(ui::TEXT_DIM))
-                        .child("点上面的按钮，结果会显示在这一行。")
-                        .into_any_element()
+                .child(status_panel)
+                .child(
+                    h_flex()
+                        .gap(px(10.))
+                        .flex_wrap()
+                        .items_center()
+                        .child(ui::clickable(
+                            ui::btn_primary("投放代理到游戏目录"),
+                            "pad-ghost-deploy",
+                            cx,
+                            |me, cx| me.pad_deploy_proxy(None, cx),
+                        ))
+                        .child(ui::clickable(
+                            ui::btn_outline("撤回代理"),
+                            "pad-ghost-remove",
+                            cx,
+                            |me, cx| me.pad_remove_proxy(cx),
+                        ))
+                        .child(ui::clickable(
+                            ui::btn_outline("重新检测"),
+                            "pad-redetect",
+                            cx,
+                            |me, cx| me.recheck_pad_dir(cx),
+                        ))
+                        .child(ui::clickable(
+                            ui::btn_outline("手动选择目录..."),
+                            "pad-pick-dir",
+                            cx,
+                            |me, cx| me.pad_pick_dir(cx),
+                        )),
+                )
+                .child(if app.pad_status_text().is_empty() {
+                    ui::tip_row(
+                        "操作反馈",
+                        ui::Tone::Accent,
+                        "点击上方按钮后，投放/撤回/检测结果会实时显示在这里，同时同步刷新左栏「环境检测」。",
+                    )
+                    .into_any_element()
                 } else if app.pad_status_is_bad() {
-                    ui::warn(SharedString::from(app.pad_status_text())).into_any_element()
+                    ui::tip_row("执行异常", ui::Tone::Danger, SharedString::from(app.pad_status_text()))
+                        .into_any_element()
                 } else {
-                    ui::bullet_info(SharedString::from(app.pad_status_text())).into_any_element()
-                })),
+                    ui::tip_row("执行结果", ui::Tone::Success, SharedString::from(app.pad_status_text()))
+                        .into_any_element()
+                }),
         )
         .into_any_element()
 }
@@ -1183,26 +1296,21 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
             ui::card()
                 .gap(px(0.))
                 .child(ui::card_title("消息通知"))
-                .child(
-                    div().mt(px(1.4)).child(ui::note(
-                        "挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信或群机器人；留空不发送，改动下次开始挂机生效。",
-                    )),
-                )
-                .child(
-                    div().mt(px(6.6)).max_w(px(600.)).child(ui::bullet(
-                        "支持 GET 占位（如 {msg} 或 {title}/{body}/{instance}，适配 Server酱/PushPlus），\n无占位符时默认 POST JSON（飞书/钉钉）",
-                    )),
-                )
-                .child(
-                    div().mt(px(7.0)).child(ui::bullet(
-                        "填写企微机器人地址（qyapi.weixin.qq.com）自动转为企微格式；微信免安装可在个人微信绑企微消息",
-                    )),
-                )
-                .child(
-                    div().mt(px(5.0)).child(ui::bullet(
-                        "免费通道有条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」控量",
-                    )),
-                )
+                .child(ui::tip_row(
+                    "组件含义",
+                    ui::Tone::Info,
+                    "挂机事件（完赛 / 满级 / 异常 / 警告 / 摘要）可实时推送到微信、企微、飞书或钉钉；留空不发送，改动下次开始挂机生效。",
+                ))
+                .child(div().mt(px(6.)).child(ui::tip_row(
+                    "格式适配",
+                    ui::Tone::Accent,
+                    "支持 GET 占位（{msg} 或 {title}/{body}/{instance}，适配 Server酱 / PushPlus）；无占位符默认 POST JSON（飞书 / 钉钉）；企微地址自动转企微格式。",
+                )))
+                .child(div().mt(px(6.)).child(ui::tip_row(
+                    "额度控制",
+                    ui::Tone::Warn,
+                    "免费推送通道通常有每日条数上限（如 Server酱免费版 5 条/天），可通过下方「合并分钟」与「每日上限」避免配额耗尽。",
+                )))
                 .child(
                     h_flex()
                         .w_full()

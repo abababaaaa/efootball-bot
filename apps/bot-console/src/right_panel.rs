@@ -118,25 +118,49 @@ pub fn render(data: RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl IntoEl
 pub fn render_collapsed(cx: &Context<ConsoleApp>) -> impl IntoElement {
     let weak = cx.weak_entity();
     v_flex()
-        .w(px(RIGHT_COLLAPSED_W))
+        .w(px(26.))
         .h_full()
         .flex_shrink_0()
         .bg(ui::c(ui::BG_RIGHT))
         .border_l_1()
-        .border_color(ui::c(ui::BORDER_LINE))
+        .border_color(ui::c(ui::BORDER_CARD))
         .items_center()
         .justify_center()
-        // 窄条本身必须能点 —— 否则折叠之后再没有入口把它展开回来
-        // （之前这里没有 id / cursor / on_click，折叠等于单向操作）。
         .id("rp-expand")
         .cursor_pointer()
+        .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
         .on_click(move |_, _, cx| {
             let _ = weak.update(cx, |me, cx| me.toggle_right_panel(cx));
         })
         .child(
-            Icon::new(IconName::ChevronLeft)
-                .with_size(px(14.))
-                .text_color(ui::c(ui::TEXT_MUTED)),
+            v_flex()
+                .py(px(10.))
+                .px(px(3.))
+                .gap(px(4.))
+                .rounded(px(ui::R_SM))
+                .bg(ui::c(ui::BTN_BG))
+                .border_1()
+                .border_color(ui::c(ui::BTN_BORDER))
+                .items_center()
+                .child(
+                    Icon::new(IconName::ChevronLeft)
+                        .with_size(px(13.))
+                        .text_color(gpui::rgb(ui::LOG_TAG)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::c(ui::TEXT))
+                        .child("展"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::c(ui::TEXT))
+                        .child("开"),
+                ),
         )
 }
 
@@ -185,14 +209,19 @@ fn render_preview(data: &RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl I
                     |me, cx| me.toggle_preview(cx),
                 ))
                 .child(
-                    div()
-                        .size(px(24.))
+                    h_flex()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(3.))
                         .rounded(px(ui::R_SM))
-                        .flex()
+                        .bg(ui::c(ui::BTN_BG))
+                        .border_1()
+                        .border_color(ui::c(ui::BTN_BORDER))
                         .items_center()
                         .justify_center()
                         .id("rp-collapse")
                         .cursor_pointer()
+                        .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)).border_color(gpui::rgb(ui::LOG_TAG)))
                         .on_click({
                             let me = cx.weak_entity();
                             move |_, _, cx| {
@@ -200,8 +229,15 @@ fn render_preview(data: &RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl I
                             }
                         })
                         .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::c(ui::TEXT))
+                                .child("收起"),
+                        )
+                        .child(
                             Icon::new(IconName::ChevronRight)
-                                .with_size(px(14.))
+                                .with_size(px(12.))
                                 .text_color(ui::c(ui::TEXT_MUTED)),
                         ),
                 ),
