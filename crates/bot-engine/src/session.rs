@@ -43,7 +43,7 @@ pub struct EngineConfig {
     pub capture: String,
     pub pad_backend: String,
     /// 同一界面同一动作的重发窗口（毫秒）。按键被吞时靠它补救，
-    /// 又不能小到变成连点。默认 1500ms：比一帧长很多，比页面超时短很多。
+    /// 又不能小到变成连点或把网络/系统卡顿误判为无动作。默认 2800ms。
     pub retap_after_ms: u64,
     /// 比赛内挂机节奏的下限（毫秒）。对应 `Timing.IdleTapMinMs`。
     ///
@@ -76,7 +76,7 @@ impl Default for EngineConfig {
             stop_after_key_matches: 0,
             capture: "Wgc".into(),
             pad_backend: "XInputProxy".into(),
-            retap_after_ms: 1500,
+            retap_after_ms: 2800,
             idle_tap_min_ms: 1000,
             idle_tap_max_ms: 4000,
             idle_use_trigger: false,

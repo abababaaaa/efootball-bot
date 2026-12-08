@@ -20,6 +20,7 @@ bot-input = { path = "../../crates/bot-input" }
 gpui_ce_kit.workspace = true
 image = { version = "0.25", default-features = false }
 png = "0.17"
+flate2 = "1.1"
 # 取本程序主窗口的 HWND，交给 DWM 缩略图当目标窗口。
 # gpui 自己实现了 `HasWindowHandle`，但没 re-export 这个 trait，
 # 所以这里要显式依赖它再 `use raw_window_handle::HasWindowHandle`。
@@ -30,3 +31,4 @@ raw-window-handle = "0.6"
 # 把 app.rc 编成 .res 塞进 exe（数值类型 24 = RT_MANIFEST）。
 # 版本与 Cargo.lock 里已有的 3.0.12 对齐（gpui-ce 的 windows-manifest 特性也在用它）。
 embed-resource = "3.0.12"
+flate2 = "1.1"

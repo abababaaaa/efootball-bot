@@ -164,6 +164,8 @@ pub struct RealIo {
     /// 这几项只有抓帧侧知道：引擎看不到 `capturer.next_frame` 等了多久、
     /// 也看不到指纹哈希与 OCR 收割各花了多少，所以由这里测完报上去。
     last_timing: bot_engine::IoTiming,
+    /// 上一次向 vision-svc 提交 OCR/YOLO 的单调毫秒（比赛内节流用）。
+    last_vision_submit_ms: Option<u64>,
 }
 
 /// 探针阈值。全部来自 `AppConfig` / 实测经验值。
@@ -403,6 +405,7 @@ impl RealIo {
             cold_start_ticks: 0,
             last_det_at_ms: 0,
             last_timing: bot_engine::IoTiming::default(),
+            last_vision_submit_ms: None,
         }
     }
 
@@ -1032,6 +1035,9 @@ fn fingerprint(bgra: &[u8]) -> u64 {
         return 0;
     }
     const BLOCKS: usize = 512;
+    // 步长 64 字节（每 16 个 BGRA 像素抽 1 字节）：3.7MB 帧仅读 ~57KB，
+    // 落在 L1/L2 缓存内、带宽降 64 倍，同时保持 512 块 4 级量化的抗噪与变化灵敏度。
+    const STRIDE: usize = 64;
     let block_len = (bgra.len() / BLOCKS).max(1);
 
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1040,10 +1046,14 @@ fn fingerprint(bgra: &[u8]) -> u64 {
     while block < BLOCKS && i < bgra.len() {
         let end = (i + block_len).min(bgra.len());
         let mut sum: u64 = 0;
-        for &b in &bgra[i..end] {
-            sum += b as u64;
+        let mut count: u64 = 0;
+        let mut j = i;
+        while j < end {
+            sum += bgra[j] as u64;
+            count += 1;
+            j += STRIDE;
         }
-        let mean = (sum / (end - i) as u64) as u8;
+        let mean = if count > 0 { (sum / count) as u8 } else { 0 };
         // 量化到 4 级，进一步抗噪
         let q = mean >> 6;
         h ^= q as u64;
@@ -1122,9 +1132,29 @@ impl EngineIo for RealIo {
                 self.last_dets = bot_engine::classify::DetCounts::default();
                 self.last_det_total = 0;
             }
-            if should_ocr {
-                vision.submit_ocr();
-                vision.submit_detect();
+            // 比赛内（稳定草地画面、无暗遮罩弹窗、无右下推进蓝键）：
+            // - OCR 节流至 4000ms，跳过 YOLO 检测（稳定球场不需要图标检测）；
+            // - 一旦像素探针发现弹窗遮罩、草地消失或右下推进蓝键，立刻恢复全速 OCR + YOLO。
+            let in_steady_match = self.last_screen == Screen::InMatch
+                && self.last_probe.pitch_ratio >= 0.08
+                && self.last_probe.mask_dark_ratio <= 0.15
+                && self.last_probe.blue_advance_ratio <= 0.015;
+            let vision_due = if in_steady_match {
+                self.last_vision_submit_ms
+                    .map_or(true, |t| now_det.saturating_sub(t) >= 4_000)
+            } else {
+                true
+            };
+            if should_ocr && vision_due {
+                self.last_vision_submit_ms = Some(now_det);
+                let up_seq = self
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| vision.upload_frame(&f.bgra, f.w, f.h));
+                vision.submit_ocr_seq(up_seq);
+                if !in_steady_match {
+                    vision.submit_detect_seq(up_seq);
+                }
             }
             for line in vision.drain_log() {
                 if let Some(sink) = self.log_sink.as_mut() {
@@ -1795,11 +1825,53 @@ impl RealIo {
         let Some(frame) = self.last_frame.clone() else {
             return;
         };
-        match write_tagged_frame(&dir, sub, tag, reason, &frame.bgra, frame.w, frame.h) {
-            Some(p) => self.log("Debug", &format!("已存{reason}：{}", p.display())),
-            None => {}
-        }
+        // 异步落盘：避免 1280×720 PNG 编码（60~120ms）阻塞引擎主循环；
+        // 有界队列容量 2，磁盘繁忙时丢弃多余转储帧而不堆积内存。
+        let job = DumpJob {
+            root: dir,
+            sub: sub.to_string(),
+            tag: tag.to_string(),
+            reason: reason.to_string(),
+            bgra: frame.bgra,
+            w: frame.w,
+            h: frame.h,
+        };
+        let _ = dump_worker_tx().try_send(job);
     }
+}
+
+struct DumpJob {
+    root: std::path::PathBuf,
+    sub: String,
+    tag: String,
+    reason: String,
+    bgra: Vec<u8>,
+    w: u32,
+    h: u32,
+}
+
+fn dump_worker_tx() -> &'static std::sync::mpsc::SyncSender<DumpJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<DumpJob>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DumpJob>(2);
+        let _ = std::thread::Builder::new()
+            .name("frame-dump-writer".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = write_tagged_frame(
+                        &job.root,
+                        &job.sub,
+                        &job.tag,
+                        &job.reason,
+                        &job.bgra,
+                        job.w,
+                        job.h,
+                    );
+                }
+            });
+        tx
+    })
 }
 
 /// 把一帧写到 `<root>/<sub>/<yyyyMMdd>/<HHmmss>_<tag>.png` + 同名 `.txt`。

@@ -39,8 +39,8 @@ use raw_window_handle::HasWindowHandle as _;
 /// 11px 字号 + 16px 行高与正式版日志栏一致，`LOG_ROW_H` 留 2px 行距。
 const LOG_ROW_H: f32 = 18.;
 
-/// 右栏日志过滤候选（正式版也是纯前端筛选，不写进配置）。
-const FILTERS: &[&str] = &["全部", "Info", "Warn", "Error"];
+/// 右栏日志显示模式（有且仅有三档，按钮切换）：调试 / 正常 / 静默。
+const LOG_MODES: &[&str] = &["调试", "正常", "静默"];
 
 /// 右栏宽度（官方实测 319.2 逻辑）。
 pub const RIGHT_PANEL_W: f32 = ui::RIGHT_W;
@@ -463,24 +463,54 @@ fn render_logs(
     logs: &[crate::logview::Line],
     scroll: &gpui::UniformListScrollHandle,
     filter_ix: usize,
-    filter_open: bool,
+    _filter_open: bool,
     selected_log: Option<crate::logview::Line>,
     cx: &Context<ConsoleApp>,
 ) -> impl IntoElement {
     let weak = cx.weak_entity();
-    // 过滤档真生效（此前 `filter_ix` 只驱动下拉的选中态，选什么都不改列表）。
-    let filter = crate::logview::Filter::from_ix(filter_ix);
-    // `uniform_list` 的闭包是 `'static`，只能拿所有权；`Line` 里全是
-    // `SharedString`（Arc），200 行 clone 是 200 次引用计数，可以忽略。
+    let mode = crate::logview::LogMode::from_ix(filter_ix);
     let lines: std::rc::Rc<Vec<crate::logview::Line>> = std::rc::Rc::new(
         logs.iter()
             .rev()
-            .filter(|l| filter.accepts(l.level))
-            .take(300)
+            .filter(|l| mode.accepts(l))
+            .take(400)
             .cloned()
             .collect(),
     );
     let empty = lines.is_empty();
+
+    let mode_switcher = h_flex()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(ui::R_SM))
+        .bg(ui::c(ui::BG_CARD))
+        .border_1()
+        .border_color(ui::c(ui::BORDER_CARD))
+        .children(LOG_MODES.iter().enumerate().map(|(ix, label)| {
+            let active = ix == filter_ix;
+            let btn = div()
+                .px(px(6.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(ui::R_XS))
+                .text_size(px(10.5))
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(if active {
+                    ui::c(ui::TEXT_STRONG)
+                } else {
+                    ui::c(ui::TEXT_MUTED)
+                })
+                .when(active, |d| d.bg(ui::ca(ui::WASH_STRONG)))
+                .when(!active, |d| d.hover(|s| s.bg(ui::ca(ui::WASH))));
+            ui::clickable(
+                btn.child(*label),
+                SharedString::from(format!("rp-log-mode-{ix}")),
+                cx,
+                move |me, cx| me.set_pick("pick-rp-filter", ix, cx),
+            )
+        }));
 
     v_flex()
         .flex_1()
@@ -494,16 +524,7 @@ fn render_logs(
                 .items_center()
                 .child(section_title("运行日志"))
                 .child(div().flex_1())
-                .child(ui::select(
-                    "pick-rp-filter",
-                    FILTERS[filter_ix],
-                    FILTERS,
-                    filter_ix,
-                    84.,
-                    filter_open,
-                    cx,
-                    |me, ix, cx| me.set_pick("pick-rp-filter", ix, cx),
-                ))
+                .child(mode_switcher)
                 .child(ui::clickable(
                     ui::btn_small("复制"),
                     "rp-copy-log",

@@ -79,71 +79,113 @@ pub fn short_tag(level: LogLevel) -> &'static str {
     }
 }
 
-/// 右栏过滤档（下标与 `right_panel::FILTERS` 一一对应）。
+/// 右栏日志显示模式（有且仅有三档，按钮切换）：
+/// - `0 = 调试`：显示所有正常信息、检测/鉴测信息、输出动作（手柄 `🎮` / 键盘 `⌨` 区分）以及警告与错误；
+/// - `1 = 正常`（默认）：显示非系统与内部结构的业务信息，不提示警告，只提示错误；
+/// - `2 = 静默`：只显示开始比赛、结束比赛、会话启停/完成等重要节点信息和报错信息。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Filter {
-    /// 全部（Debug 本来就不上屏，这一档等于 Info 以上）。
-    All,
-    /// 只要 Info 与 Success。
-    Info,
-    /// Warn + Error。
-    Warn,
-    /// 只要 Error。
-    Error,
+pub enum LogMode {
+    Debug,
+    Normal,
+    Silent,
 }
 
-impl Filter {
-    pub fn from_ix(ix: usize) -> Filter {
+impl LogMode {
+    pub const DEFAULT_IX: usize = 1;
+
+    pub fn from_ix(ix: usize) -> Self {
         match ix {
-            1 => Filter::Info,
-            2 => Filter::Warn,
-            3 => Filter::Error,
-            _ => Filter::All,
+            0 => Self::Debug,
+            2 => Self::Silent,
+            _ => Self::Normal,
         }
     }
 
-    pub fn accepts(self, level: LogLevel) -> bool {
-        let sev = bot_sys::filelog::severity(level);
+    pub fn accepts(self, line: &Line) -> bool {
         match self {
-            Filter::All => sev >= 1,
-            Filter::Info => sev == 1,
-            Filter::Warn => sev >= 2,
-            Filter::Error => sev >= 3,
+            Self::Debug => true,
+            Self::Normal => match line.level {
+                LogLevel::Error | LogLevel::Success => true,
+                LogLevel::Warn | LogLevel::Debug => false,
+                LogLevel::Info => {
+                    is_important_milestone(&line.text) || !is_system_or_structural(&line.text)
+                }
+            },
+            Self::Silent => match line.level {
+                LogLevel::Error | LogLevel::Success => true,
+                LogLevel::Warn | LogLevel::Debug => false,
+                LogLevel::Info => is_important_milestone(&line.text),
+            },
         }
     }
 }
 
-/// 是否属于低价值的内部流水/启动杂项（只落盘到 `.yml`，不上右栏界面刷屏）。
-pub fn is_ui_noise(level: LogLevel, text: &str) -> bool {
-    if level == LogLevel::Debug {
+/// 是否为「静默模式」也必须展示的重要业务节点（开始比赛、结束比赛、会话启停、完成/接力）。
+pub fn is_important_milestone(text: &str) -> bool {
+    const MILESTONES: &[&str] = &[
+        "开始比赛",
+        "进入比赛",
+        "一场比赛结束",
+        "比赛结束",
+        "会话启动",
+        "会话已停止",
+        "已停止挂机",
+        "挂机已停止",
+        "模块完成",
+        "全部完成",
+        "接力「",
+        "自动停止挂机",
+        "已用尽",
+        "已达目标",
+    ];
+    MILESTONES.iter().any(|k| text.contains(k))
+}
+
+/// 是否属于系统/内部结构日志（正常模式下隐藏，调试模式下完整展示）。
+pub fn is_system_or_structural(text: &str) -> bool {
+    let t = text.trim();
+    const SYS_TAGS: &[&str] = &[
+        "[系统]",
+        "[引擎]",
+        "[视觉]",
+        "[停靠]",
+        "[预览]",
+        "[手柄]",
+        "[检测]",
+        "[动作]",
+        "[网络]",
+        "[赛前]",
+    ];
+    if SYS_TAGS.iter().any(|tag| t.starts_with(tag)) {
         return true;
     }
-    if matches!(level, LogLevel::Warn | LogLevel::Error) {
-        return false;
-    }
-    let t = text.trim();
+    let body = match t.strip_prefix('[').and_then(|s| s.find(']').map(|i| s[i + 1..].trim())) {
+        Some(rest) => rest,
+        None => t,
+    };
     const NOISE_PREFIXES: &[&str] = &[
+        "启动 ",
         "引擎已就绪",
         "引擎 PID ",
         "引擎已停止会话",
         "模型齐全",
-        "视觉服务：vision-svc",
-        "视觉服务已启动",
-        "已启动视觉服务抓帧线程",
-        "视觉服务就绪",
+        "视觉服务",
+        "已启动视觉服务",
         "已开启实时预览",
+        "已关闭实时预览",
+        "实时画面",
         "模块状态机：",
         "已下发启动：",
-        "后台停靠：开",
-        "后台停靠：关",
+        "后台停靠",
         "配置文件：",
         "日志文件：",
-        "已按配置静音游戏音频会话",
+        "已按配置静音",
         "界面：国服周活动.None",
         "界面：周活动.None",
         "弹窗：不动",
+        "性能：",
     ];
-    NOISE_PREFIXES.iter().any(|p| t.starts_with(p))
+    NOISE_PREFIXES.iter().any(|p| body.starts_with(p))
 }
 
 /// 确保日志正文以 `[模块/分类]` 开头（若已有 `[...]` 前缀则原样保留）。
@@ -246,14 +288,35 @@ mod tests {
     }
 
     #[test]
-    fn 过滤档按严重度真过滤() {
-        assert!(Filter::Warn.accepts(LogLevel::Warn));
-        assert!(Filter::Warn.accepts(LogLevel::Error));
-        assert!(!Filter::Warn.accepts(LogLevel::Info));
-        assert!(!Filter::All.accepts(LogLevel::Debug));
-        // 「Info」这一档是「常规流水」，Success（打完整场那种）与它同级。
-        assert!(Filter::Info.accepts(LogLevel::Success));
-        assert!(Filter::Error.accepts(LogLevel::Error));
+    fn 三档日志模式按规则过滤() {
+        let dbg = Line::new(LogLevel::Debug, "[检测] 画面「确认弹窗」，动作：🎮↑↑A");
+        let sys = Line::new(LogLevel::Info, "[系统] 配置文件：data-beta/config.json");
+        let biz = Line::new(LogLevel::Info, "[教练天梯] 检测到教练主页「前往比赛」，动作：🎮A");
+        let warn = Line::new(LogLevel::Warn, "[根因告警] 输入无响应");
+        let err = Line::new(LogLevel::Error, "[引擎] 发手柄失败");
+        let start = Line::new(LogLevel::Info, "[引擎] 开始比赛（已进入比赛画面）");
+        let end = Line::new(LogLevel::Success, "[引擎] 一场比赛结束（用时 08:12，累计 1 场）");
+
+        // 调试模式：全部展示
+        for l in [&dbg, &sys, &biz, &warn, &err, &start, &end] {
+            assert!(LogMode::Debug.accepts(l));
+        }
+        // 正常模式：不显示调试、系统/结构、警告；显示业务信息、重要节点与错误
+        assert!(!LogMode::Normal.accepts(&dbg));
+        assert!(!LogMode::Normal.accepts(&sys));
+        assert!(!LogMode::Normal.accepts(&warn));
+        assert!(LogMode::Normal.accepts(&biz));
+        assert!(LogMode::Normal.accepts(&start));
+        assert!(LogMode::Normal.accepts(&end));
+        assert!(LogMode::Normal.accepts(&err));
+        // 静默模式：只显示开始/结束比赛等重要节点与错误
+        assert!(!LogMode::Silent.accepts(&dbg));
+        assert!(!LogMode::Silent.accepts(&sys));
+        assert!(!LogMode::Silent.accepts(&biz));
+        assert!(!LogMode::Silent.accepts(&warn));
+        assert!(LogMode::Silent.accepts(&start));
+        assert!(LogMode::Silent.accepts(&end));
+        assert!(LogMode::Silent.accepts(&err));
     }
 
     #[test]

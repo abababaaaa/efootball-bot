@@ -26,11 +26,108 @@
 //! 运行期 `bot_sys::shell::ensure_elevated_or_relaunch`（main 第一段）保留作兜底：
 //! 清单被剥离或以 `PITCH_NO_ELEVATE=1` 跑时它接管。
 
+fn compress_embedded_assets() {
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let assets_root = manifest_dir.join("../../assets");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let out_emb = out_dir.join("embedded");
+    std::fs::create_dir_all(&out_emb).expect("create OUT_DIR/embedded");
+
+    let models: &[(&str, &str)] = &[
+        ("v6-tiny/PP-OCRv6_det_small.onnx", "models/v6-tiny/PP-OCRv6_det_small.onnx"),
+        ("v6-tiny/PP-OCRv6_rec_small.onnx", "models/v6-tiny/PP-OCRv6_rec_small.onnx"),
+        ("v6-tiny/ppocrv6_small_dict.txt", "models/v6-tiny/ppocrv6_small_dict.txt"),
+        ("v6/PP-OCRv6_det_small.onnx", "models/v6/PP-OCRv6_det_small.onnx"),
+        ("v6/PP-OCRv6_rec_small.onnx", "models/v6/PP-OCRv6_rec_small.onnx"),
+        ("v6/ppocrv6_small_dict.txt", "models/v6/ppocrv6_small_dict.txt"),
+        (
+            "v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+            "models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+        ),
+        ("yolo/yolo26n.onnx", "models/yolo/yolo26n.onnx"),
+        ("yolo/classes.txt", "models/yolo/classes.txt"),
+    ];
+
+    let pack = |src_rel: &str, out_name: &str| -> (u64, String) {
+        let src_path = assets_root.join(src_rel);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let dst_path = out_emb.join(format!("{out_name}.deflate"));
+        let stamp_path = out_emb.join(format!("{out_name}.stamp"));
+
+        let meta = std::fs::metadata(&src_path)
+            .unwrap_or_else(|e| panic!("missing embedded asset {}: {e}", src_path.display()));
+        let raw_len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let want_stamp = format!("{raw_len}:{mtime}");
+
+        let up_to_date = dst_path.is_file()
+            && std::fs::read_to_string(&stamp_path)
+                .map(|s| s.trim() == want_stamp)
+                .unwrap_or(false);
+
+        if !up_to_date {
+            let raw = std::fs::read(&src_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw).expect("deflate write");
+            let compressed = enc.finish().expect("deflate finish");
+            std::fs::write(&dst_path, &compressed).expect("write compressed asset");
+            std::fs::write(&stamp_path, &want_stamp).expect("write asset stamp");
+        }
+        (raw_len, format!("{out_name}.deflate"))
+    };
+
+    let mut code = String::new();
+    code.push_str("pub struct EmbeddedAsset {\n");
+    code.push_str("    pub rel: &'static str,\n");
+    code.push_str("    pub raw_len: u64,\n");
+    code.push_str("    pub compressed: &'static [u8],\n");
+    code.push_str("}\n\n");
+
+    code.push_str("pub const EMBEDDED_MODELS: &[EmbeddedAsset] = &[\n");
+    for (idx, (rel, src_rel)) in models.iter().enumerate() {
+        let (raw_len, file) = pack(src_rel, &format!("model_{idx}"));
+        code.push_str(&format!(
+            "    EmbeddedAsset {{ rel: {rel:?}, raw_len: {raw_len}u64, compressed: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded/{file}\")) }},\n"
+        ));
+    }
+    code.push_str("];\n\n");
+
+    let (vision_len, vision_file) = pack("vision-svc.exe", "vision_svc");
+    code.push_str(&format!(
+        "pub const EMBEDDED_VISION_EXE: EmbeddedAsset = EmbeddedAsset {{ rel: \"vision-svc.exe\", raw_len: {vision_len}u64, compressed: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded/{vision_file}\")) }};\n\n"
+    ));
+
+    let (ort_len, ort_file) = pack("onnxruntime.dll", "onnxruntime_dll");
+    code.push_str(&format!(
+        "pub const EMBEDDED_ORT_DLL: EmbeddedAsset = EmbeddedAsset {{ rel: \"onnxruntime.dll\", raw_len: {ort_len}u64, compressed: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded/{ort_file}\")) }};\n"
+    ));
+
+    let manifest_path = out_dir.join("embedded_manifest.rs");
+    if !Path::new(&manifest_path).is_file()
+        || std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(code.as_str())
+    {
+        std::fs::write(&manifest_path, code).expect("write embedded_manifest.rs");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=app.ico");
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app_msvc.rc");
+
+    compress_embedded_assets();
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {

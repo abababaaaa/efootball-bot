@@ -28,9 +28,182 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bot_ipc::PipeClient;
+
+// ── 共享内存上传帧环（与 vision-svc/src/shm.rs FrameRing ABI 逐字节一致）────
+const RING_MAGIC: u32 = 0x5649_534E; // "VISN"
+const RING_VERSION: u32 = 1;
+const RING_HEADER_BYTES: usize = 64;
+const RING_OFF_WIDTH: usize = 8;
+const RING_OFF_HEIGHT: usize = 12;
+const RING_OFF_STRIDE: usize = 16;
+const RING_OFF_SLOTS: usize = 20;
+const RING_OFF_SLOT_BYTES: usize = 24;
+const RING_OFF_FLAGS: usize = 28;
+const RING_OFF_SEQ: usize = 32;
+const RING_OFF_TS: usize = 40;
+const RING_OFF_CAPTURES: usize = 48;
+/// 单槽容量：覆盖 720p / 1080p / 1440p（2560×1440×4 ≈ 14.06 MB；仅写入的页占物理内存）。
+const UPLOAD_SLOT_BYTES: usize = 2560 * 1440 * 4;
+
+#[cfg(windows)]
+mod shm_win {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateFileMappingW(
+            file: isize,
+            attrs: *const std::ffi::c_void,
+            protect: u32,
+            high: u32,
+            low: u32,
+            name: *const u16,
+        ) -> isize;
+        pub fn MapViewOfFile(
+            mapping: isize,
+            access: u32,
+            high: u32,
+            low: u32,
+            bytes: usize,
+        ) -> *mut std::ffi::c_void;
+        pub fn UnmapViewOfFile(base: *const std::ffi::c_void) -> i32;
+        pub fn CloseHandle(h: isize) -> i32;
+    }
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    pub const INVALID_HANDLE_VALUE: isize = -1;
+}
+
+/// 主进程 → `vision-svc` 的无锁双缓冲共享内存帧环。
+///
+/// 由 `RealIo` 把已经抓好的单路 WGC 帧直接写入共享内存，再发 `ocr/detect { up_seq }`，
+/// 从而**完全不启动 `vision-svc` 内部的捕获线程与第二路 WGC/D3D11 设备**。
+struct UploadRing {
+    #[cfg(windows)]
+    handle: isize,
+    base: *mut u8,
+    slots: u32,
+    slot_bytes: usize,
+    captures: u64,
+}
+
+unsafe impl Send for UploadRing {}
+
+impl UploadRing {
+    fn create(name: &str, slot_bytes: usize, slots: u32) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            let total = RING_HEADER_BYTES + slot_bytes * (slots as usize);
+            let wide: Vec<u16> = OsStr::new(name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe {
+                shm_win::CreateFileMappingW(
+                    shm_win::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    shm_win::PAGE_READWRITE,
+                    (total as u64 >> 32) as u32,
+                    (total as u64 & 0xFFFF_FFFF) as u32,
+                    wide.as_ptr(),
+                )
+            };
+            if handle == 0 {
+                return Err(format!(
+                    "CreateFileMappingW({name}) 失败（{}）",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let base = unsafe {
+                shm_win::MapViewOfFile(handle, shm_win::FILE_MAP_ALL_ACCESS, 0, 0, total)
+            } as *mut u8;
+            if base.is_null() {
+                unsafe {
+                    shm_win::CloseHandle(handle);
+                }
+                return Err(format!(
+                    "MapViewOfFile({name}) 失败（{}）",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            unsafe {
+                std::ptr::write_volatile(base.add(0) as *mut u32, RING_MAGIC);
+                std::ptr::write_volatile(base.add(4) as *mut u32, RING_VERSION);
+                std::ptr::write_volatile(base.add(RING_OFF_SLOTS) as *mut u32, slots);
+                std::ptr::write_volatile(
+                    base.add(RING_OFF_SLOT_BYTES) as *mut u32,
+                    slot_bytes as u32,
+                );
+                std::ptr::write_volatile(base.add(RING_OFF_FLAGS) as *mut u32, 1);
+                (&*(base.add(RING_OFF_SEQ) as *const AtomicU64)).store(0, Ordering::Release);
+            }
+            Ok(Self {
+                handle,
+                base,
+                slots,
+                slot_bytes,
+                captures: 0,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, slot_bytes, slots);
+            Err("共享内存上传环仅支持 Windows".into())
+        }
+    }
+
+    fn publish(&mut self, w: u32, h: u32, bgra: &[u8]) -> Option<u64> {
+        let stride = w.checked_mul(4)?;
+        let need = (stride as usize).checked_mul(h as usize)?;
+        if need == 0 || need > self.slot_bytes || bgra.len() < need {
+            return None;
+        }
+        self.captures = self.captures.wrapping_add(1);
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        unsafe {
+            let seq_at = &*(self.base.add(RING_OFF_SEQ) as *const AtomicU64);
+            let prev = seq_at.load(Ordering::Acquire);
+            let odd = if prev % 2 == 0 { prev + 1 } else { prev };
+            seq_at.store(odd, Ordering::Release);
+
+            let slot = ((odd + 1) / 2) as usize % (self.slots as usize);
+            let dst = self.base.add(RING_HEADER_BYTES + slot * self.slot_bytes);
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, need);
+
+            std::ptr::write_volatile(self.base.add(RING_OFF_WIDTH) as *mut u32, w);
+            std::ptr::write_volatile(self.base.add(RING_OFF_HEIGHT) as *mut u32, h);
+            std::ptr::write_volatile(self.base.add(RING_OFF_STRIDE) as *mut u32, stride);
+            (&*(self.base.add(RING_OFF_TS) as *const AtomicU64)).store(ts_ms, Ordering::Release);
+            (&*(self.base.add(RING_OFF_CAPTURES) as *const AtomicU64))
+                .store(self.captures, Ordering::Release);
+
+            let even = odd + 1;
+            seq_at.store(even, Ordering::Release);
+            Some(even)
+        }
+    }
+}
+
+impl Drop for UploadRing {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.base.is_null() {
+                shm_win::UnmapViewOfFile(self.base as *const std::ffi::c_void);
+            }
+            if self.handle != 0 {
+                shm_win::CloseHandle(self.handle);
+            }
+        }
+    }
+}
 
 /// vision-svc 的一条消息（与 `proto.rs` 的 Msg 对齐，只保留用到的字段）。
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -147,6 +320,8 @@ pub struct VisionClient {
     restart_args: Option<(Option<std::path::PathBuf>, isize, i32, String)>,
     /// 已经重启过几次（超上限就彻底放弃，避免崩-重启死循环）。
     restarts: u32,
+    /// 共享内存上传帧环（存在时走单路直传，不再让 vision-svc 另起 WGC 抓帧线程）。
+    upload_ring: Option<UploadRing>,
     log: Vec<String>,
 }
 
@@ -173,6 +348,7 @@ impl VisionClient {
             yolo_disabled: false,
             restart_args: None,
             restarts: 0,
+            upload_ring: None,
             log: Vec::new(),
         }
     }
@@ -310,35 +486,58 @@ impl VisionClient {
             }
         };
 
-        // init：告诉它模型在哪、用哪个后端
-        let init = serde_json::json!({
-            "cmd": "init",
-            "models": models_dir.map(|p| p.to_string_lossy().to_string()),
-            "backend": if hwnd == 0 { "dxgi" } else { "wgc" },
-            "hwnd": hwnd,
-        });
+        // 优先建立共享内存上传环：由主进程 RealIo 把已抓好的单路 WGC 帧直传给 vision-svc，
+        // 不再向 vision-svc 发送 `start`，从而彻底消除其内部 60fps 空转捕获线程与第二路 WGC/D3D11 设备。
+        let up_name = format!("Local\\EfootballVision-up-{pipe_name}");
+        let use_upload = match UploadRing::create(&up_name, UPLOAD_SLOT_BYTES, 2) {
+            Ok(ring) => {
+                self.upload_ring = Some(ring);
+                true
+            }
+            Err(e) => {
+                self.upload_ring = None;
+                self.push_log(format!("共享内存上传环不可用（{e}），回退侧车捕获线程"));
+                false
+            }
+        };
+
+        // init：告诉它模型在哪、用哪个后端（直传模式附带 up 帧环名且缩小侧车空帧环尺寸）
+        let init = if use_upload {
+            serde_json::json!({
+                "cmd": "init",
+                "models": models_dir.map(|p| p.to_string_lossy().to_string()),
+                "up": up_name,
+                "w": 64,
+                "h": 64,
+            })
+        } else {
+            serde_json::json!({
+                "cmd": "init",
+                "models": models_dir.map(|p| p.to_string_lossy().to_string()),
+                "backend": if hwnd == 0 { "dxgi" } else { "wgc" },
+                "hwnd": hwnd,
+            })
+        };
         if let Err(e) = writer.send_raw(&init.to_string()) {
             self.kill();
             return self.fail(format!("发送 init 失败：{e}"));
         }
 
-        // 发 start 启动 sidecar 自己的抓帧线程。
-        //
-        // 为什么必须发：ocr --src capture 读的是 sidecar 的**帧环**，
-        // 而帧环只有 start 里的 spawn_capture_thread 才会写入。
-        // 不发 start → 帧环永远空 → OCR 每次返回 0 词。
-        // 实测（第 23 轮 --smoke）：9 次 OCR 调用全是 0 词，就是这个原因。
-        let start_req = serde_json::json!({
-            "cmd": "start",
-            "hwnd": hwnd,
-            "fps": 30,
-            "backend": if hwnd == 0 { "dxgi" } else { "wgc" },
-        });
-        if let Err(e) = writer.send_raw(&start_req.to_string()) {
-            self.kill();
-            return self.fail(format!("发送 start 失败：{e}"));
+        if use_upload {
+            self.push_log("视觉服务：共享内存直传模式（单路抓帧，零后台捕获线程）".into());
+        } else {
+            let start_req = serde_json::json!({
+                "cmd": "start",
+                "hwnd": hwnd,
+                "fps": 4,
+                "backend": if hwnd == 0 { "dxgi" } else { "wgc" },
+            });
+            if let Err(e) = writer.send_raw(&start_req.to_string()) {
+                self.kill();
+                return self.fail(format!("发送 start 失败：{e}"));
+            }
+            self.push_log("已启动视觉服务抓帧线程".into());
         }
-        self.push_log("已启动视觉服务抓帧线程".into());
 
         // 等 ready（最多 30 秒：模型加载 + 预热）
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -390,20 +589,18 @@ impl VisionClient {
         true
     }
 
+    /// 把主进程已经抓到的 BGRA 帧写入共享内存上传环，返回本次发布序号 `up_seq`。
+    pub fn upload_frame(&mut self, bgra: &[u8], w: u32, h: u32) -> Option<u64> {
+        self.upload_ring.as_mut()?.publish(w, h, bgra)
+    }
+
     /// 把一次 OCR 请求发出去，**立刻返回，不等结果**。
-    ///
-    /// ## 为什么要异步
-    ///
-    /// 正式版日志里 `OCR 61ms` 是主循环「读最近一次结果」的等待时间，
-    /// 推理跑在独立线程；而旧实现是同步阻塞 `ocr()`，一帧就是 200~450ms
-    /// 卡在引擎循环里，同期「开赛/终场判定」全部被推迟。
-    ///
-    /// 改成 submit / drain 两段之后，引擎每帧只做 `try_recv`，
-    /// 有结果就用、没有就沿用上一轮感知——与正式版同构。
-    ///
-    /// 返回 `false` 表示上一发还没回来（或没就绪），本次不重复发。
-    /// 重复发只会让 sidecar 排队，延迟越拖越长。
     pub fn submit_ocr(&mut self) -> bool {
+        self.submit_ocr_seq(None)
+    }
+
+    /// 异步提交 OCR：有 `up_seq` 时让 sidecar 直接读共享内存上传帧，否则回退 `src=capture`。
+    pub fn submit_ocr_seq(&mut self, up_seq: Option<u64>) -> bool {
         if !self.is_ready() {
             return false;
         }
@@ -419,7 +616,10 @@ impl VisionClient {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let req = format!(r#"{{"cmd":"ocr","id":{id},"src":"capture"}}"#);
+        let req = match up_seq {
+            Some(seq) => format!(r#"{{"cmd":"ocr","id":{id},"up_seq":{seq}}}"#),
+            None => format!(r#"{{"cmd":"ocr","id":{id},"src":"capture"}}"#),
+        };
 
         let Some(writer) = self.writer.as_mut() else {
             return false;
@@ -435,8 +635,13 @@ impl VisionClient {
         true
     }
 
-    /// 异步提交一次 YOLO 目标检测请求（`src=capture`，与 OCR 共用同一帧环）。
+    /// 异步提交一次 YOLO 目标检测请求。
     pub fn submit_detect(&mut self) -> bool {
+        self.submit_detect_seq(None)
+    }
+
+    /// 异步提交 YOLO：有 `up_seq` 时与 OCR 共用同一帧共享内存快照，否则回退 `src=capture`。
+    pub fn submit_detect_seq(&mut self, up_seq: Option<u64>) -> bool {
         if !self.is_ready() || self.yolo_disabled {
             return false;
         }
@@ -453,7 +658,10 @@ impl VisionClient {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let req = format!(r#"{{"cmd":"detect","id":{id},"src":"capture"}}"#);
+        let req = match up_seq {
+            Some(seq) => format!(r#"{{"cmd":"detect","id":{id},"up_seq":{seq}}}"#),
+            None => format!(r#"{{"cmd":"detect","id":{id},"src":"capture"}}"#),
+        };
 
         let Some(writer) = self.writer.as_mut() else {
             return false;
@@ -708,6 +916,7 @@ impl VisionClient {
         }
         self.writer = None;
         self.reader = None;
+        self.upload_ring = None;
     }
 
     /// 记录一条日志，**保持上限**避免长挂机内存增长。

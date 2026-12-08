@@ -171,7 +171,7 @@ impl LocalEngine {
                     } else {
                         "DryRun".to_string()
                     },
-                    retap_after_ms: 1500,
+                    retap_after_ms: 2800,
                     idle_tap_min_ms: io.idle_tap_min_ms,
                     idle_tap_max_ms: io.idle_tap_max_ms,
                     idle_use_trigger: io.idle_use_trigger,

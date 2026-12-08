@@ -167,6 +167,8 @@ impl WgcCapturer {
                 .CreateCaptureSession(&item)
                 .map_err(|e| io::Error::other(format!("CreateCaptureSession 失败: {e}")))?;
             let _ = session.SetIsCursorCaptureEnabled(false);
+            // Windows 11 支持关闭 WGC 黄色采集提示框：避免后台透明穿透停靠时在桌面原位残留黄框。
+            let _ = session.SetIsBorderRequired(false);
             session
                 .StartCapture()
                 .map_err(|e| io::Error::other(format!("StartCapture 失败: {e}")))?;

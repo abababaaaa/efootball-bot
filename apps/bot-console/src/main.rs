@@ -58,7 +58,7 @@ gpui::actions!(bot_console, [Quit]);
 
 const APP_TITLE: &str = "Ebot-r";
 const APP_SUBTITLE: &str = "自动化控制台";
-const APP_VERSION: &str = "v8.0.1";
+const APP_VERSION: &str = "v8.0.2";
 
 // ── 下拉候选 ────────────────────────────────────────────────────────────────
 //
@@ -805,17 +805,15 @@ impl ConsoleApp {
         if let Some(lg) = self.filelog.as_mut() {
             lg.write(level, &formatted);
         }
-        if logview::is_ui_noise(level, text) {
-            return;
-        }
-        // 连续完全相同的界面日志自动折叠去重，避免刷屏。
+        // 连续完全相同的日志自动折叠去重，避免刷屏；全部级别均保留在环形缓冲中，
+        // 供右栏「调试 / 正常 / 静默」按钮实时切换筛选。
         if let Some(last) = self.logs.last() {
             if last.level == level && last.text.as_ref() == formatted.as_str() {
                 return;
             }
         }
         self.logs.push(logview::Line::new(level, formatted));
-        if self.logs.len() > 200 {
+        if self.logs.len() > 500 {
             self.logs.remove(0);
         }
     }
@@ -826,10 +824,12 @@ impl ConsoleApp {
         cx.notify();
     }
 
-    /// 当前日志全文（右栏「复制」写剪贴板用）。
+    /// 当前日志全文（右栏「复制」写剪贴板用，按当前「调试 / 正常 / 静默」模式筛选）。
     pub(crate) fn logs_joined(&self) -> String {
+        let mode = logview::LogMode::from_ix(self.pick_ix("pick-rp-filter", logview::LogMode::DEFAULT_IX));
         self.logs
             .iter()
+            .filter(|l| mode.accepts(l))
             .map(logview::Line::plain)
             .collect::<Vec<_>>()
             .join("\n")
@@ -1232,58 +1232,20 @@ impl ConsoleApp {
             self.log_loaded = false;
         }
 
-        // 实时画面的两套来源（照正式版 `MainWindow.Preview.cs` 的顺序）：
-        //   1. DWM 缩略图 —— 由合成器直接搬表面，零拷贝、帧率=刷新率；
-        //   2. 帧流 —— WGC 取帧 → BGRA → 贴图，只有几帧/秒，作为兜底。
-        // 先试 DWM，不可用（没合成 / 没窗口 / 被停靠到屏外）才落回帧流。
-        //
-        // 帧流本身也有两个来源，优先级：引擎帧 > 独立预览线程帧。
-        // 引擎帧是真正喂给 OCR 的那一张，最可信；引擎没跑时用预览线程的，
-        // 这样「还没开始挂机」也能看见游戏画面。
+        // 实时预览统一走系统原生 DWM 缩略图（与 Windows 任务栏悬停预览同一套 API）：
+        // 由 DWM 在 GPU 合成阶段直接显示游戏画面，零抓帧、零 CPU 拷贝、零 GPUI 纹理重绘。
+        // 不再落回 WGC 帧流，彻底杜绝闪烁与卡顿。
         if self.preview_on {
+            let prev_active = self.dwm_active;
             self.tick_dwm_preview();
-            if !self.preview_on {
-                changed = true;
-            } else if self.dwm_active {
-                // DWM 接管时不再积压帧流（否则关掉预览时会闪一张旧画面）。
-                let _ = self.engine.take_frame();
-                if let Some(c) = self.preview_cap.as_ref() {
-                    let _ = c.take();
-                }
+            if !self.preview_on || self.dwm_active != prev_active {
                 changed = true;
             }
         }
-
-        if self.preview_on && !self.dwm_active {
-            // DWM 没接管 → 走帧流；帧流线程没起过就起（DWM 成功时不必浪费一份 WGC）。
-            self.ensure_preview_capture(cx);
-            // UI 侧再节一道拍：ticker 是 250ms，而 `PreviewIntervalMs` 默认 300ms，
-            // 拍频错相时会变成「每拍都换图」= 每拍一次 RenderImage + 一次整帧转换。
-            // 按配置间隔自己计时，错相就自然对齐成配置值。
-            let interval: u64 = 300;
-            let now = self.self_hwnd_ms();
-            let due = self.preview_last_ms == 0 || now.saturating_sub(self.preview_last_ms) >= interval;
-            if due {
-                let from_engine = self.engine.take_frame();
-                let frame = from_engine.or_else(|| self.preview_cap.as_ref().and_then(|c| c.take()));
-                if let Some((bgra, w, h)) = frame {
-                    self.set_preview_frame(bgra, w, h);
-                    self.preview_last_ms = now;
-                    changed = true;
-                }
-            } else {
-                // 没到点就别让槽位攒着旧帧（攒着等于白占一块整帧内存）。
-                let _ = self.engine.take_frame();
-                if let Some(c) = self.preview_cap.as_ref() {
-                    let _ = c.take();
-                }
-            }
-        } else if !self.preview_on {
-            // 关着的时候也要把积压的帧取走，否则一开启就会闪一张很旧的画面
-            let _ = self.engine.take_frame();
-            if let Some(c) = self.preview_cap.as_ref() {
-                let _ = c.take();
-            }
+        // 排空引擎帧槽位，避免积压帧内存。
+        let _ = self.engine.take_frame();
+        if let Some(c) = self.preview_cap.as_ref() {
+            let _ = c.take();
         }
 
         while let Some(msg) = self.engine.try_recv() {
@@ -1395,6 +1357,24 @@ impl ConsoleApp {
             cx.notify();
         });
     }
+}
+
+/// 检查缓存的窗口句柄是否仍然有效，避免每 250ms 调 `EnumWindows`。
+#[cfg(windows)]
+fn is_window_alive(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+    unsafe { IsWindow(hwnd) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_window_alive(_hwnd: isize) -> bool {
+    false
 }
 
 /// 解析 `--page` 深链：支持 `page` 与 `page:sub` 两段，返回（页面, 二级页签索引）。
@@ -2103,6 +2083,9 @@ impl ConsoleApp {
             RailTarget::Mode(m) => self.goto(m, cx),
             RailTarget::Region(region) => {
                 let region_changed = self.region != region || self.selected().server != region;
+                if self.region != region {
+                    self.game_hwnd = 0;
+                }
                 self.region = region;
                 self.mode = NavMode::Game;
                 if region_changed {
@@ -2155,6 +2138,9 @@ impl ConsoleApp {
     pub fn select_module(&mut self, id: &str) {
         if let Some(module) = catalog::find(id) {
             self.selected_module = module.id.into();
+            if self.region != module.server {
+                self.game_hwnd = 0;
+            }
             self.region = module.server;
             if let Some(ix) = nav::game_subtab_of(module.server, module.id) {
                 self.sub_tabs[NavMode::Game.index()] = ix;
@@ -3000,7 +2986,13 @@ impl ConsoleApp {
         // 那两道在页面切走、右栏折叠时会命中，而 `ensure_preview_capture()`
         // 要用这个值起帧流抓帧线程 —— 停在旧值上就会拿一个已经失效的句柄去建
         // WGC，线程建不起来又每拍重建。
-        let src = find_game_window_for(Some(self.region)).unwrap_or(0);
+        // 仅在尚未缓存句柄或旧句柄失效时才枚举系统顶层窗口（EnumWindows），
+        // 避免每 250ms 全桌面扫描一次。
+        let src = if self.game_hwnd != 0 && is_window_alive(self.game_hwnd) {
+            self.game_hwnd
+        } else {
+            find_game_window_for(Some(self.region)).unwrap_or(0)
+        };
         self.game_hwnd = src;
         if src != 0 {
             self.preview_had_window = true;
@@ -3116,25 +3108,14 @@ impl ConsoleApp {
                 self.dwm_active = true;
                 self.dwm_lost_logged = false;
             }
-            // 源表面暂时查不到尺寸：这一拍先保持现状（可能只是窗口正在被搬动）。
-            dwm_preview::Placement::Unhealthy(_) => {}
             dwm_preview::Placement::Lost => {
-                // 连续 8 拍（≈2 秒）都拿不到源尺寸 —— 典型是停靠到屏外。
-                // 此时必须把画面交回帧流，否则用户只看到一块黑。
-                self.dwm.hide();
+                self.dwm.detach();
                 self.dwm_active = false;
-                // 退避，别再每拍重走一遍：`unhealthy` 只增不减，之后每一拍都会
-                // 立刻判 Lost，于是 250ms 一条日志刷屏（实测 70 秒 268 条），
-                // 每条还要落盘 + `cx.notify()` 触发一次整窗重绘。
                 self.dwm_failed = true;
                 self.dwm_retry_ms = self.self_hwnd_ms().saturating_add(3000);
-                // 日志只打一次：退避到期后会重试一次，重试仍失败就是同一条 Lost，
-                // 不该再写一遍（否则 3 秒一条，挂一晚又是上万行）。
                 if !self.dwm_lost_logged {
                     self.dwm_lost_logged = true;
-                    self.log(
-                        "[Info] DWM 缩略图不可用（游戏窗口可能已停靠到屏幕外），实时画面回退为帧流预览",
-                    );
+                    self.log("[Info] 系统 DWM 缩略图暂时不可用，等待游戏窗口恢复后自动重连");
                 }
             }
         }
@@ -5473,7 +5454,7 @@ impl Render for ConsoleApp {
                         elapsed_s: self.engine_elapsed,
                         logs: &self.logs,
                         log_scroll: &self.log_scroll,
-                        log_filter_ix: self.pick_ix("pick-rp-filter", 0),
+                        log_filter_ix: self.pick_ix("pick-rp-filter", logview::LogMode::DEFAULT_IX),
                         log_filter_open: self.is_select_open("pick-rp-filter"),
                         selected_log: self.log_context_menu.as_ref().map(|(l, _)| l),
                     },

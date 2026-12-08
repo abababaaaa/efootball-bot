@@ -19,16 +19,16 @@
 //! 识别与指纹计算在 `bot_vision::liveness`（要读 OCR 结果），这里只留纯判定。
 
 /// 同屏文字保持不变多久才值得探测（毫秒）。
-pub const STUCK_MS: u64 = 45_000;
+/// 扩大到 60 秒，避免网络波动或系统卡顿导致的慢切页被过早判成无响应。
+pub const STUCK_MS: u64 = 60_000;
 
 /// 这期间至少要按下这么多次键，才说明「我们确实在操作但它没反应」。
 pub const MIN_ACTIONS_DURING_STUCK: u32 = 3;
 
 /// 每次探测按键之后等多久再重读页面（毫秒）。
 ///
-/// 700ms 是正式版 `InputLivenessProbe.ProbeAsync` 里的 `Task.Delay(700, ct)`：
-/// 太短会读到按键前的缓存帧，太长会让一次判死多花好几秒。
-pub const PROBE_STEP_DELAY_MS: u64 = 700;
+/// 从 700ms 放宽到 1200ms：网络或系统瞬时卡顿时画面刷新偏慢，避免读到按键前的缓存帧。
+pub const PROBE_STEP_DELAY_MS: u64 = 1200;
 
 /// 首次探测无响应后的安静冷却时长（毫秒）：3 分钟（对齐正式版 `v7.3.2` `LivenessRetryCooldownMs`）。
 ///
@@ -38,9 +38,9 @@ pub const RETRY_COOLDOWN_MS: u64 = 180_000;
 
 /// 判死时给用户的提示（与正式版同一口径：说清楚「下一步做什么」，不打堆栈）。
 pub const DEAD_MESSAGE: &str =
-    "游戏没有收到任何手柄输入：同一页面文字卡住超过 45 秒，期间按了方向键 / A / B 都没有任何反应。\
+    "游戏没有收到任何手柄输入：同一页面文字卡住超过 60 秒，期间按了方向键 / A / B 都没有任何反应。\
      挂机已停止，避免继续盲按。\n\
-     常见原因：掌机 / 笔记本睡眠唤醒后 Steam Input 转发层卡死。\n\
+     常见原因：掌机 / 笔记本睡眠唤醒后 Steam Input 转发层卡死，或 XInputProxy 代理未生效。\n\
      处理办法：完全退出 Steam（托盘右键→退出）后重新打开游戏再试，必要时重启电脑；\
      也可在 Steam 库右键 eFootball → 属性 → 控制器，停用 Steam Input。";
 

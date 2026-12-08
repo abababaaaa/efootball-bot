@@ -43,10 +43,16 @@ pub const FIRST_CHECK_DELAY_MS: u64 = 600;
 const ERROR_ACCESS_DENIED: i32 = 5;
 
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
-const SWP_FRAMECHANGED: u32 = 0x0020;
-const WM_EXITSIZEMOVE: u32 = 0x0232;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const HWND_TOP: isize = 0;
+const HWND_BOTTOM: isize = 1;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+const WS_EX_LAYERED: isize = 0x0008_0000;
+const LWA_ALPHA: u32 = 0x0000_0002;
 
 const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -298,7 +304,9 @@ mod win {
             callback: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
             data: isize,
         ) -> i32;
-        pub fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        pub fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        pub fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, alpha: u8, flags: u32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -487,24 +495,83 @@ fn set_pos_nosize(hwnd: isize, x: i32, y: i32) -> Result<(), i32> {
     }
 }
 
-/// 移动 + 改尺寸（还原用），附带 `SWP_FRAMECHANGED` 与 `WM_EXITSIZEMOVE` 通知，
-/// 让 Unreal/DXGI 游戏立刻刷新交换链尺寸，不再需要用户手动拖拽窗口才能消黑边。
+/// 零位移幽灵隐藏：不移动、不缩放游戏窗口，仅叠加 `WS_EX_LAYERED | WS_EX_TRANSPARENT`
+/// 并置 `LWA_ALPHA = 0` + `HWND_BOTTOM`。
+///
+/// 为什么彻底放弃「移出屏幕外」：Windows 11 + Unreal/DXGI 窗口移出物理屏外后，
+/// DWM 会裁剪/重建重定向表面，还原时必然出现白边、黑边或杂色边；而零位移透明穿透
+/// 让窗口始终留在原位、尺寸像素零变化，WGC 照常抓 100% 不透明帧、后台 `PostMessage`
+/// 与 `XInputProxy` 照常输入、用户鼠标完全穿透桌面且还原瞬间 0 瑕疵。
+fn ghost_hide(hwnd: isize) -> Result<isize, i32> {
+    #[cfg(windows)]
+    unsafe {
+        win::SetLastError(0);
+        let orig_ex = win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = orig_ex | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        win::SetLastError(0);
+        let prev = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        if prev == 0 {
+            let err = win::GetLastError() as i32;
+            if err != 0 {
+                return Err(err);
+            }
+        }
+        if win::SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0 {
+            let err = win::GetLastError() as i32;
+            let _ = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
+            return Err(err);
+        }
+        let _ = win::SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        Ok(orig_ex)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err(0)
+    }
+}
+
+/// 零位移幽灵还原：恢复 `LWA_ALPHA = 255`、还原原 `GWL_EXSTYLE` 并置回顶层 Z 序。
+/// 全程不改坐标、不改尺寸、不发 `SWP_FRAMECHANGED`，杜绝任何白边/黑边/杂色边。
+fn ghost_restore(hwnd: isize, orig_ex: Option<isize>) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let _ = win::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        let target_ex = match orig_ex {
+            Some(ex) => ex,
+            None => win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !(WS_EX_LAYERED | WS_EX_TRANSPARENT),
+        };
+        let _ = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
+        win::SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, orig_ex);
+        false
+    }
+}
+
+/// 移动 + 改尺寸（仅兼容旧版移出屏外记录的崩溃恢复）。
 fn set_pos_size(hwnd: isize, x: i32, y: i32, w: i32, h: i32) -> bool {
     #[cfg(windows)]
     unsafe {
-        let ok = win::SetWindowPos(
-            hwnd,
-            0,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) != 0;
-        if ok {
-            let _ = win::PostMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
-        }
-        ok
+        win::SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) != 0
     }
     #[cfg(not(windows))]
     {
@@ -545,7 +612,7 @@ pub struct BackgroundParker {
 struct Inner {
     hwnd: isize,
     original: (i32, i32, i32, i32),
-    park_pos: (i32, i32),
+    orig_exstyle: Option<isize>,
     had_original: bool,
     parked: bool,
     corrections: u32,
@@ -562,7 +629,7 @@ impl BackgroundParker {
             inner: Arc::new(Mutex::new(Inner {
                 hwnd: 0,
                 original: (0, 0, 0, 0),
-                park_pos: (0, 0),
+                orig_exstyle: None,
                 had_original: false,
                 parked: false,
                 corrections: 0,
@@ -690,9 +757,8 @@ impl BackgroundParker {
             }
             g.parked = false;
             let corrections = g.corrections;
-            if g.had_original && g.hwnd != 0 {
-                let (x, y, w, h) = g.original;
-                set_pos_size(g.hwnd, x, y, w, h);
+            if g.hwnd != 0 {
+                ghost_restore(g.hwnd, g.orig_exstyle.take());
             }
             delete_record(&g);
             done = Some((corrections, g.log.clone()));
@@ -724,36 +790,19 @@ fn sleep_interruptible(stop: &AtomicBool, ms: u64) {
 }
 
 fn success_message() -> String {
-    // 一句话说完：右栏一行放得下的长度。原来的括号里那段解释
-    //（「主屏幕不可见，点击其他软件不会跳出；停止挂机后自动还原位置」）
-    // 折成三行把日志区撑爆，信息本身对现场排障没有增量 —— 停靠是个开关，
-    // 用户点开就知道它做什么。
-    "后台停靠已开启（窗口移出主屏，停止后自动还原）".to_string()
+    "后台停靠已开启（窗口透明穿透置底，停止后无损还原）".to_string()
 }
 
-/// 执行停靠（调用方已持锁）。失败返回 Win32 错误码（0 = 位置被强制还原）。
+/// 执行零位移幽灵停靠（调用方已持锁）。失败返回 Win32 错误码。
 fn park_locked(g: &mut Inner) -> Result<(), i32> {
-    let monitors = all_monitor_rects();
-    let fallback_x = compute_safe_park_x();
-    let (x, y) = choose_same_dpi_park_pos(g.original, &monitors, fallback_x);
-    g.park_pos = (x, y);
-    set_pos_nosize(g.hwnd, x, y)?;
-    // API 成功不等于到位：独占全屏会立刻把窗口搬回去；同时防混合 DPI 瞬间改写尺寸。
-    match window_rect(g.hwnd) {
-        Some((left, top, w, h)) if is_at_park_position(left, top, x, y, false) => {
-            if window_resized(g.original.2, g.original.3, w, h) {
-                set_pos_size(g.hwnd, x, y, g.original.2, g.original.3);
-            }
-            Ok(())
-        }
-        _ => Err(0),
-    }
+    let orig_ex = ghost_hide(g.hwnd)?;
+    g.orig_exstyle = Some(orig_ex);
+    Ok(())
 }
 
-/// 看门狗一拍。返回 `false` 表示应当退出看门狗。
-fn check_and_correct(inner: &Arc<Mutex<Inner>>, check_drift: bool) -> bool {
+/// 看门狗一拍：仅检查游戏是否自行清掉了透明穿透样式，绝不挪动或缩放窗口。
+fn check_and_correct(inner: &Arc<Mutex<Inner>>, _check_drift: bool) -> bool {
     let mut info: Option<String> = None;
-    let mut warn: Option<String> = None;
     let log: LogFn;
     {
         let Ok(mut g) = inner.lock() else {
@@ -763,60 +812,35 @@ fn check_and_correct(inner: &Arc<Mutex<Inner>>, check_drift: bool) -> bool {
         if !g.parked || !is_window(g.hwnd) {
             return false;
         }
-        // 用户手动最小化：不与用户对抗。
         if is_iconic(g.hwnd) {
             return true;
         }
-        let Some((mut left, mut top, mut width, mut height)) = window_rect(g.hwnd) else {
-            return true;
-        };
-
-        let (park_x, park_top) = g.park_pos;
-
-        if check_drift && !is_at_park_position(left, top, park_x, park_top, true) {
-            if set_pos_nosize(g.hwnd, park_x, park_top).is_ok() {
+        #[cfg(windows)]
+        unsafe {
+            let cur_ex = win::GetWindowLongPtrW(g.hwnd, GWL_EXSTYLE);
+            let want = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            if (cur_ex & want) != want {
+                let _ = win::SetWindowLongPtrW(g.hwnd, GWL_EXSTYLE, cur_ex | want);
+                let _ = win::SetLayeredWindowAttributes(g.hwnd, 0, 0, LWA_ALPHA);
+                let _ = win::SetWindowPos(
+                    g.hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
                 g.corrections += 1;
                 info = Some(format!(
-                    "看门狗：游戏窗口被挪回屏幕（{left},{top}），已重新停靠（第 {} 次）",
+                    "看门狗：游戏重置了窗口样式，已恢复后台透明穿透（第 {} 次）",
                     g.corrections
-                ));
-            }
-            match window_rect(g.hwnd) {
-                Some(r) => {
-                    left = r.0;
-                    top = r.1;
-                    width = r.2;
-                    height = r.3;
-                }
-                None => return true,
-            }
-            let _ = (left, top);
-        }
-
-        let (original_width, original_height) = (g.original.2, g.original.3);
-        if window_shrunk(original_width, width)
-            || window_resized(original_width, original_height, width, height)
-        {
-            set_pos_size(g.hwnd, park_x, park_top, original_width, original_height);
-            if check_drift {
-                g.corrections += 1;
-                warn = Some(format!(
-                    "看门狗：游戏窗口尺寸变化为 {width}x{height}，已恢复至 {original_width}x{original_height}（第 {} 次）",
-                    g.corrections
-                ));
-            } else {
-                warn = Some(format!(
-                    "后台停靠：游戏窗口尺寸被改写为 {width}x{height}，已恢复原尺寸 {original_width}x{original_height}"
                 ));
             }
         }
     }
-
-    if let Some(msg) = info {
-        log("Info", &msg);
-    }
-    if let Some(msg) = warn {
-        log("Warn", &msg);
+    if let Some(m) = info {
+        log("Info", &m);
     }
     true
 }
@@ -881,12 +905,15 @@ pub fn try_restore_from_record(data_dir: &std::path::Path) -> Option<String> {
         return Some("上次停靠的游戏窗口已关闭，无需还原".to_string());
     }
 
-    set_pos_size(hwnd, rec.left, rec.top, rec.width, rec.height);
+    // 先恢复透明穿透样式；若窗口仍来自旧版停靠留在屏幕外，再挪回原位。
+    ghost_restore(hwnd, None);
+    if let Some((cur_x, cur_y, cur_w, cur_h)) = window_rect(hwnd) {
+        if !intersects_any_monitor(cur_x, cur_y, cur_w, cur_h) {
+            set_pos_size(hwnd, rec.left, rec.top, rec.width, rec.height);
+        }
+    }
     let _ = std::fs::remove_file(&path);
-    Some(format!(
-        "已按上次的停靠记录把游戏窗口还原到 ({}, {}) {}x{}",
-        rec.left, rec.top, rec.width, rec.height
-    ))
+    Some("已按上次的停靠记录恢复游戏窗口可见".to_string())
 }
 
 fn find_main_window_by_process(exe_name: &str) -> Option<isize> {

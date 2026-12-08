@@ -33,6 +33,7 @@ pub use reconnect::{ReconnectAction, ReconnectProbe, ReconnectVerdict, Reconnect
 pub use session::{EngineConfig, EngineStats, Session, SessionPhase, TimeoutKind};
 pub use tracker::{MatchEndReason, MatchTick, MatchTracker};
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::reconnect::{RECONNECT_ACT_COOLDOWN_MS, RECONNECT_PENDING_LOG_MS};
@@ -426,6 +427,202 @@ pub enum LoopOutcome {
     Failed(String),
 }
 
+/// 将手柄动作格式化为带图标的直观简写（与键盘 `⌨` 明确区分）。
+fn format_gamepad_action(action: ActionKind) -> &'static str {
+    match action {
+        ActionKind::Confirm | ActionKind::StartMatch | ActionKind::AdvanceResult => "🎮A",
+        ActionKind::Back => "🎮B",
+        ActionKind::Next => "🎮RT",
+        ActionKind::X => "🎮X",
+        ActionKind::Y => "🎮Y",
+        ActionKind::LB => "🎮LB",
+        ActionKind::RB => "🎮RB",
+        ActionKind::L3 => "🎮L3",
+        ActionKind::R3 => "🎮R3",
+        ActionKind::Start => "🎮Start",
+        ActionKind::Up => "🎮↑",
+        ActionKind::Down => "🎮↓",
+        ActionKind::Left => "🎮←",
+        ActionKind::Right => "🎮→",
+        ActionKind::UpConfirm => "🎮↑A",
+        ActionKind::DownConfirm => "🎮↓A",
+        ActionKind::LoginNav => "🎮↓→A",
+        ActionKind::BackAfterConfirm => "🎮↑AB",
+        ActionKind::RsUp => "🎮RS↑",
+        ActionKind::RsDown => "🎮RS↓",
+        ActionKind::RsLeft => "🎮RS←",
+        ActionKind::RsRight => "🎮RS→",
+        ActionKind::None => "🎮无",
+    }
+}
+
+/// 将虚拟键码格式化为带键盘图标的直观简写（与手柄 `🎮` 明确区分）。
+fn format_keyboard_vk(vk: i32) -> String {
+    match vk {
+        0x41..=0x5A => format!("⌨{}", (vk as u8) as char),
+        0x30..=0x39 => format!("⌨{}", (vk as u8) as char),
+        0x0D => "⌨Enter".to_string(),
+        0x1B => "⌨Esc".to_string(),
+        0x20 => "⌨Space".to_string(),
+        0x25 => "⌨←".to_string(),
+        0x26 => "⌨↑".to_string(),
+        0x27 => "⌨→".to_string(),
+        0x28 => "⌨↓".to_string(),
+        other => format!("⌨0x{other:02X}"),
+    }
+}
+
+/// 输入通道类型（用于操作无推进时给出精准根因告警，不必翻 log 猜原因）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputChannel {
+    Gamepad,
+    BackgroundClick,
+    Keyboard,
+}
+
+/// 流程追根溯源诊断器：
+/// 1) 同页连续操作多次且超过 9 秒画面仍未推进 → 直接报具体输入通道异常告警；
+/// 2) 60 秒内同一菜单/弹窗反复出现 ≥ 3 次仍未进比赛 → 直接报流程循环告警。
+#[derive(Debug, Default)]
+struct FlowDiag {
+    current_page: Option<(Screen, String)>,
+    page_since_ms: u64,
+    ops_on_page: u32,
+    last_stall_warn_ms: Option<u64>,
+    recent_visits: VecDeque<(u64, Screen, String)>,
+    last_loop_warn_ms: Option<u64>,
+}
+
+impl FlowDiag {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn short_key(s: &str, max_chars: usize) -> String {
+        s.trim().chars().take(max_chars).collect()
+    }
+
+    fn observe_page(
+        &mut self,
+        screen: Screen,
+        sig: Option<&str>,
+        evidence: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        if matches!(screen, Screen::InMatch | Screen::FullTime) {
+            self.current_page = None;
+            self.ops_on_page = 0;
+            self.last_stall_warn_ms = None;
+            self.recent_visits.clear();
+            return None;
+        }
+        if screen == Screen::Loading {
+            self.current_page = None;
+            self.ops_on_page = 0;
+            self.last_stall_warn_ms = None;
+            return None;
+        }
+
+        let raw = sig.filter(|s| !s.trim().is_empty()).unwrap_or(evidence);
+        let key = Self::short_key(raw, 36);
+        if self
+            .current_page
+            .as_ref()
+            .is_some_and(|(s, k)| *s == screen && *k == key)
+        {
+            return None;
+        }
+
+        self.current_page = Some((screen, key.clone()));
+        self.page_since_ms = now_ms;
+        self.ops_on_page = 0;
+        self.last_stall_warn_ms = None;
+
+        if key.is_empty() {
+            return None;
+        }
+        while let Some((ts, _, _)) = self.recent_visits.front() {
+            if now_ms.saturating_sub(*ts) > 60_000 {
+                self.recent_visits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent_visits.len() >= 24 {
+            self.recent_visits.pop_front();
+        }
+        self.recent_visits.push_back((now_ms, screen, key.clone()));
+        let count = self
+            .recent_visits
+            .iter()
+            .filter(|(_, s, k)| *s == screen && *k == key)
+            .count();
+        if count >= 3
+            && self
+                .last_loop_warn_ms
+                .map_or(true, |t| now_ms.saturating_sub(t) >= 20_000)
+        {
+            self.last_loop_warn_ms = Some(now_ms);
+            return Some(format!(
+                "[流程循环告警] 「{}」在近 60 秒内已反复出现 {} 次仍未进入比赛（{}），疑似上一步操作未真正推进（如弹窗误选取消、点击未触发加载或输入通道异常）",
+                screen.label(),
+                count,
+                key
+            ));
+        }
+        None
+    }
+
+    fn note_input(
+        &mut self,
+        channel: InputChannel,
+        detail: &str,
+        screen: Screen,
+        evidence: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        if matches!(screen, Screen::InMatch | Screen::Loading) {
+            return None;
+        }
+        if self.current_page.is_none() {
+            self.current_page = Some((screen, Self::short_key(evidence, 36)));
+            self.page_since_ms = now_ms;
+        }
+        self.ops_on_page = self.ops_on_page.saturating_add(1);
+        let elapsed_ms = now_ms.saturating_sub(self.page_since_ms);
+        if self.ops_on_page < 3 || elapsed_ms < 9_000 {
+            return None;
+        }
+        if self
+            .last_stall_warn_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < 18_000)
+        {
+            return None;
+        }
+        self.last_stall_warn_ms = Some(now_ms);
+        let hint = match channel {
+            InputChannel::Gamepad => {
+                "疑似手柄输入未生效（请检查 XInputProxy 代理是否已注入、Steam Input 是否抢占，或当前页面不支持手柄）"
+            }
+            InputChannel::BackgroundClick => {
+                "疑似后台鼠标点击未生效（请检查游戏是否以管理员权限运行导致消息被拦截，或按钮坐标偏移/未响应）"
+            }
+            InputChannel::Keyboard => {
+                "疑似后台键盘输入未生效（请检查窗口权限或网页层焦点状态）"
+            }
+        };
+        Some(format!(
+            "[输入无响应告警] 在「{}」已连续执行 {} 次「{}」，{} 秒画面仍未推进 → {}（画面依据：{}）",
+            screen.label(),
+            self.ops_on_page,
+            detail,
+            elapsed_ms / 1000,
+            hint,
+            Self::short_key(evidence, 40)
+        ))
+    }
+}
+
 /// 引擎本体：持有会话与 IO，驱动主循环。
 pub struct Engine<I: EngineIo> {
     io: I,
@@ -519,6 +716,8 @@ pub struct Engine<I: EngineIo> {
     /// 事件走 [`EngineIo`]，但 IO 不知道界面长什么样，所以引擎把最后一帧留在
     /// 这里，由 GUI 线程每拍读一次 —— 与 `stats()` 是同一套做法。
     last_observation: Option<Observation>,
+    /// 操作无推进 / 流程循环的根因诊断器。
+    flow_diag: FlowDiag,
 }
 
 impl<I: EngineIo> Engine<I> {
@@ -554,6 +753,7 @@ impl<I: EngineIo> Engine<I> {
             last_perf_log_ms: None,
             action_ms: 0.0,
             last_observation: None,
+            flow_diag: FlowDiag::default(),
         }
     }
 
@@ -615,6 +815,7 @@ impl<I: EngineIo> Engine<I> {
         self.perf.reset();
         self.last_perf_log_ms = None;
         self.action_ms = 0.0;
+        self.flow_diag.reset();
         self.io.log(
             "Info",
             &format!("会话启动：{} · {} · {:?}", module_id, self.config.capture, self.config.pad_backend),
@@ -659,6 +860,7 @@ impl<I: EngineIo> Engine<I> {
             self.perf.reset();
             self.last_perf_log_ms = None;
             self.action_ms = 0.0;
+            self.flow_diag.reset();
             self.io.log("Info", "会话已停止");
         }
         result
@@ -792,6 +994,14 @@ impl<I: EngineIo> Engine<I> {
         // 页面超时只会给一句「页面超时：xx」，而这里的提示能告诉用户
         // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
         let signature = self.io.liveness_signature();
+        if let Some(loop_warn) = self.flow_diag.observe_page(
+            observation.screen,
+            signature.as_deref(),
+            &observation.evidence,
+            now,
+        ) {
+            self.io.log("Warn", &loop_warn);
+        }
         match self.liveness.observe(signature.as_deref(), now) {
             LivenessVerdict::Idle | LivenessVerdict::Watching => {}
             LivenessVerdict::Probe => {
@@ -892,6 +1102,9 @@ impl<I: EngineIo> Engine<I> {
         // 比赛吗」必须基于**同一帧**判断。分成两次调用后，中间任何一处早退（比如
         // 页面超时）都会让两者看到不同的画面，场次就会漏计或虚高。
         let match_tick = self.session.observe_at(&observation, now);
+        if match_tick.started {
+            self.io.log("Info", "开始比赛（已进入比赛画面）");
+        }
 
         // 判到「回到菜单」但本场还不到 1 分钟 —— 一律按识别误判处理，先打日志。
         //
@@ -1055,6 +1268,29 @@ impl<I: EngineIo> Engine<I> {
                                     .log("Warn", &format!("点击 ({x:.3},{y:.3}) 失败：{e}"));
                             } else {
                                 self.last_click_ms = now;
+                                let ev_short = FlowDiag::short_key(&observation.evidence, 32);
+                                self.io.log(
+                                    "Debug",
+                                    &format!(
+                                        "[检测] 画面「{}」{}，动作：🖱点击({x:.3},{y:.3})",
+                                        observation.screen.label(),
+                                        if ev_short.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("({ev_short})")
+                                        }
+                                    ),
+                                );
+                                let detail = format!("后台点击({x:.3},{y:.3})");
+                                if let Some(warn) = self.flow_diag.note_input(
+                                    InputChannel::BackgroundClick,
+                                    &detail,
+                                    observation.screen,
+                                    &observation.evidence,
+                                    now,
+                                ) {
+                                    self.io.log("Warn", &warn);
+                                }
                             }
                             self.last_click_x = x;
                             self.last_click_y = y;
@@ -1068,6 +1304,30 @@ impl<I: EngineIo> Engine<I> {
                                 .log("Warn", &format!("后台键盘 vk=0x{vk:02X} 失败：{e}"));
                         } else {
                             self.liveness.note_action();
+                            let key_icon = format_keyboard_vk(vk);
+                            let ev_short = FlowDiag::short_key(&observation.evidence, 32);
+                            self.io.log(
+                                "Debug",
+                                &format!(
+                                    "[检测] 画面「{}」{}，动作：{key_icon}",
+                                    observation.screen.label(),
+                                    if ev_short.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("({ev_short})")
+                                    }
+                                ),
+                            );
+                            let detail = format!("后台键盘 {key_icon}");
+                            if let Some(warn) = self.flow_diag.note_input(
+                                InputChannel::Keyboard,
+                                &detail,
+                                observation.screen,
+                                &observation.evidence,
+                                now,
+                            ) {
+                                self.io.log("Warn", &warn);
+                            }
                         }
                     }
                     SideEffect::RestartGame => {
@@ -1134,6 +1394,7 @@ impl<I: EngineIo> Engine<I> {
         self.popup_last_note = None;
         self.popup_last_log_streak = 0;
                                         self.liveness.reset();
+                                        self.flow_diag.reset();
                                         self.io.log(
                                             "Success",
                                             &format!(
@@ -1258,6 +1519,32 @@ impl<I: EngineIo> Engine<I> {
                 self.session.note_action(decision.action);
                 self.liveness.note_action();
                 self.last_action_ms = now;
+                let pad_icon = format_gamepad_action(decision.action);
+                let ev_short = FlowDiag::short_key(&observation.evidence, 32);
+                self.io.log(
+                    "Debug",
+                    &format!(
+                        "[检测] 画面「{}」{}，动作：{pad_icon}",
+                        observation.screen.label(),
+                        if ev_short.is_empty() {
+                            String::new()
+                        } else {
+                            format!("({ev_short})")
+                        }
+                    ),
+                );
+                if !decision.action.is_direction() {
+                    let detail = format!("手柄 {pad_icon}");
+                    if let Some(warn) = self.flow_diag.note_input(
+                        InputChannel::Gamepad,
+                        &detail,
+                        observation.screen,
+                        &observation.evidence,
+                        now,
+                    ) {
+                        self.io.log("Warn", &warn);
+                    }
+                }
             }
 
             self.last_action = decision.action;
@@ -1352,7 +1639,12 @@ impl<I: EngineIo> Engine<I> {
     /// `MatchBrain.Decide` 的 `case Popup:` 里调一次 `PopupBrain.Decide`，改的只是
     /// 那一句「按 A」的细节，不改「要不要按」。
     fn refine_popup(&mut self, decision: &mut Decision, screen: Screen) {
-        if !screen.is_popup_like() || decision.action != ActionKind::Confirm {
+        // 若上一拍刚由模块显式发出方向键定位（如「上×2 → A」），不再用通用弹窗高光探针
+        // 改写模块紧跟的 `Confirm`，避免把已经移到目标项的焦点重新挪回「取消」。
+        if !screen.is_popup_like()
+            || decision.action != ActionKind::Confirm
+            || self.last_action.is_direction()
+        {
             self.popup_reposition = 0;
             self.popup_last_note = None;
             self.popup_last_log_streak = 0;
@@ -2853,8 +3145,8 @@ mod tests {
         let mut e = Engine::new(io, c);
         e.start("intl", None).unwrap();
 
-        // 前 60 拍：触发首轮探测，只打 3 分钟冷却告警，不能提前停会话。
-        for _ in 0..60 {
+        // 前 65 拍：触发首轮探测（STUCK_MS=60s），只打 3 分钟冷却告警，不能提前停会话。
+        for _ in 0..65 {
             assert!(
                 matches!(e.step(), LoopOutcome::Continue),
                 "首轮探测无响应应进入 3 分钟冷却，不能直接停会话"
@@ -2868,9 +3160,9 @@ mod tests {
             "首轮无响应必须打冷却告警"
         );
 
-        // 继续推进跨过 180 秒冷却 + 45 秒二次驻留，触发第二轮判死停会话。
+        // 继续推进跨过 180 秒冷却 + 60 秒二次驻留，触发第二轮判死停会话。
         let mut ended = false;
-        for _ in 0..240 {
+        for _ in 0..260 {
             match e.step() {
                 LoopOutcome::Completed(reason) => {
                     assert!(reason.contains("Steam Input"), "提示要给可操作信息：{reason}");
@@ -2933,7 +3225,7 @@ mod tests {
             !e.io_mut()
                 .logs
                 .iter()
-                .any(|(_, t)| t.contains("Steam Input")),
+                .any(|(lvl, t)| lvl == "Error" && t.contains("Steam Input")),
             "不支持探测时不该判死"
         );
     }
@@ -3016,5 +3308,59 @@ mod tests {
             "卡住 30 轮后必须停手，实际连发了 {presses} 拍"
         );
         assert!(presses >= 1, "前 30 拍应当有按键，实际 {presses}");
+    }
+
+    #[test]
+    fn flow_diag_warns_on_repeated_stall_after_widened_window() {
+        let mut diag = FlowDiag::default();
+        assert!(diag
+            .observe_page(Screen::HasConfirm, Some("请选择参赛模式 单场比赛"), "", 0)
+            .is_none());
+        // 前两次操作或未满 9 秒不告警（给网络/系统卡顿留足窗口）
+        assert!(diag
+            .note_input(InputChannel::Gamepad, "手柄 Confirm", Screen::HasConfirm, "", 3_000)
+            .is_none());
+        assert!(diag
+            .note_input(InputChannel::Gamepad, "手柄 Confirm", Screen::HasConfirm, "", 6_000)
+            .is_none());
+        // 第 3 次且满 9 秒 → 明确报输入无响应根因告警
+        let warn = diag.note_input(
+            InputChannel::Gamepad,
+            "手柄 Confirm",
+            Screen::HasConfirm,
+            "请选择参赛模式",
+            9_500,
+        );
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("[输入无响应告警]") && w.contains("疑似手柄输入未生效")),
+            "应产出手柄根因告警，实际：{warn:?}"
+        );
+    }
+
+    #[test]
+    fn flow_diag_warns_on_cross_page_ping_pong_loop() {
+        let mut diag = FlowDiag::default();
+        let mut warn = None;
+        for i in 0..3u64 {
+            let t = i * 10_000;
+            if let Some(w) =
+                diag.observe_page(Screen::MainMenu, Some("教练天梯巅峰赛 前往比赛"), "", t)
+            {
+                warn = Some(w);
+            }
+            if let Some(w) = diag.observe_page(
+                Screen::HasConfirm,
+                Some("请选择参赛模式 单场比赛"),
+                "",
+                t + 4_000,
+            ) {
+                warn = Some(w);
+            }
+        }
+        assert!(
+            warn.as_deref().is_some_and(|w| w.contains("[流程循环告警]")),
+            "来回循环 3 次应产出流程循环告警，实际：{warn:?}"
+        );
     }
 }

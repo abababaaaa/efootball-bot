@@ -1,93 +1,41 @@
-//! 内嵌资源：把模型文件编译进 exe，首次运行时解压到缓存目录。
-//!
-//! ## 为什么这么做
-//!
-//! 你的要求是「单个 exe 运行，像正式版一样」。而正式版的做法（实测
-//! `publish/EfootballBot.exe` 125 MB）是**把模型内嵌进 exe**，
-//! 所以拷走一个文件就能用。
-//!
-//! 我之前把模型放在 `dist/vision/models/` 外面，变成 93 MB / 13 个文件。
-//! 那不是正式版的样子。
+//! 内嵌资源：把模型与视觉服务文件在编译期 deflate 压缩打进 exe，首次运行时解压到缓存目录。
 //!
 //! ## 设计
 //!
 //! ```text
-//!   编译期：include_bytes! 把 .onnx 打进 exe
+//!   编译期（build.rs）：deflate 压缩 .onnx / vision-svc.exe / onnxruntime.dll → include_bytes!
 //!      ↓
-//!   首次启动：检测缓存目录有没有解压过（用版本号做标记）
+//!   首次启动：检测缓存目录有没有解压过（按版本号与解压后字节数校验）
 //!      ↓ 没有
-//!   解压到 %LOCALAPPDATA%\PitchConsole\models-v1\
+//!   解压到 %LOCALAPPDATA%\PitchConsole\models-v3\
 //!      ↓
-//!   之后直接用缓存（不重复解压）
+//!   之后直接命中磁盘缓存（0ms，不重复解压）
 //! ```
-//!
-//! ## 为什么不直接内嵌到内存里喂给 onnxruntime
-//!
-//! onnxruntime 的 C API 要**文件路径**（或内存 buffer 的特定形式）。
-//! 用文件路径最稳，也便于 vision-svc 独立进程读取。
-//!
-//! ## 只内嵌**必需**的模型
-//!
-//! v6 三件套（det 9.5MB + rec 20.3MB + dict 0.1MB）就够了，共 30 MB。
-//! v5 的方向分类模型和 yolo 检测模型当前流程没用到，不内嵌——
-//! 内嵌它们会让 exe 白长 18 MB。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// 内嵌模型：(相对路径, 字节内容)。
-///
-/// 路径与 `bot_sys::REQUIRED_MODELS` 保持一致，`find_models_dir` 才能识别。
-pub const EMBEDDED_MODELS: &[(&str, &[u8])] = &[
-    // ---- 默认档 tiny：6.1 MB；49 张真实帧单帧 95.5ms；180 张业务词命中 202/273 ----
-    (
-        "v6-tiny/PP-OCRv6_det_small.onnx",
-        include_bytes!("../../../assets/models/v6-tiny/PP-OCRv6_det_small.onnx"),
-    ),
-    (
-        "v6-tiny/PP-OCRv6_rec_small.onnx",
-        include_bytes!("../../../assets/models/v6-tiny/PP-OCRv6_rec_small.onnx"),
-    ),
-    (
-        "v6-tiny/ppocrv6_small_dict.txt",
-        include_bytes!("../../../assets/models/v6-tiny/ppocrv6_small_dict.txt"),
-    ),
-    // ---- 备选档 small：30 MB；单帧 241.1ms；命中 201/273（遇到漏读切回它）----
-    (
-        "v6/PP-OCRv6_det_small.onnx",
-        include_bytes!("../../../assets/models/v6/PP-OCRv6_det_small.onnx"),
-    ),
-    (
-        "v6/PP-OCRv6_rec_small.onnx",
-        include_bytes!("../../../assets/models/v6/PP-OCRv6_rec_small.onnx"),
-    ),
-    (
-        "v6/ppocrv6_small_dict.txt",
-        include_bytes!("../../../assets/models/v6/ppocrv6_small_dict.txt"),
-    ),
-    // 方向分类模型：虽然当前流程不直接用它，但它在
-    // ot_sys::REQUIRED_MODELS 里是**必需**项，缺了会导致
-    // models_present() 返回 false，整个模型目录被判为不完整。
-    (
-        "v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
-        include_bytes!("../../../assets/models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"),
-    ),
-    // ---- YOLO26n 界面元素检测（main_menu / item_row / btn_confirm / btn_back 等 6 类）----
-    (
-        "yolo/yolo26n.onnx",
-        include_bytes!("../../../assets/models/yolo/yolo26n.onnx"),
-    ),
-    (
-        "yolo/classes.txt",
-        include_bytes!("../../../assets/models/yolo/classes.txt"),
-    ),
-];
+// 由 build.rs 在编译期对模型 / vision-svc.exe / onnxruntime.dll 做 deflate 压缩后生成，
+// 显著减小单文件 exe 体积，首次启动时按需解压到缓存目录。
+include!(concat!(env!("OUT_DIR"), "/embedded_manifest.rs"));
 
-/// 内嵌的视觉服务可执行文件。
-pub const EMBEDDED_VISION_EXE: &[u8] =
-    include_bytes!("../../../assets/vision-svc.exe");
-
-/// 内嵌的 onnxruntime 动态库（vision-svc 依赖它）。
-pub const EMBEDDED_ORT_DLL: &[u8] = include_bytes!("../../../assets/onnxruntime.dll");
+/// 解压编译期 deflate 压缩的内嵌资源。
+fn inflate_asset(asset: &EmbeddedAsset) -> Result<Vec<u8>, String> {
+    let mut decoder = flate2::read::DeflateDecoder::new(asset.compressed);
+    let mut out = Vec::with_capacity(asset.raw_len as usize);
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("解压内嵌资源 {} 失败：{e}", asset.rel))?;
+    if out.len() as u64 != asset.raw_len {
+        return Err(format!(
+            "解压内嵌资源 {} 大小不匹配：期望 {} 字节，实际 {} 字节",
+            asset.rel,
+            asset.raw_len,
+            out.len()
+        ));
+    }
+    Ok(out)
+}
 
 /// 版本标记：模型内容变了就改这个，触发重新解压。
 ///
@@ -108,17 +56,11 @@ pub fn ensure_vision_binaries(exe_dir: &Path) -> Result<PathBuf, String> {
     let dll_path = cache.join("onnxruntime.dll");
     let stamp_path = cache.join("vision-svc.stamp");
 
-    // 缓存命中要看「内容戳」而不是「文件在不在」。
-    //
-    // 之前只判存在：换新版 vision-svc.exe 后老用户磁盘上的旧 exe 永远不被覆盖，
-    // 推理层的所有改动对他们等于没做（实测在开发机上卡了两轮）。
-    // 戳里放 exe+dll 的字节数，两个都对上才算命中。字节数撞车概率可以忽略；
-    // 真要更严可以换 FNV 哈希，但这里只要「换二进制就会失效」就够。
     let want_stamp = format!(
         "{}:{}:{}",
         CACHE_VERSION,
-        EMBEDDED_VISION_EXE.len(),
-        EMBEDDED_ORT_DLL.len()
+        EMBEDDED_VISION_EXE.raw_len,
+        EMBEDDED_ORT_DLL.raw_len
     );
     let stamp_ok = std::fs::read_to_string(&stamp_path)
         .map(|got| got.trim() == want_stamp)
@@ -129,9 +71,11 @@ pub fn ensure_vision_binaries(exe_dir: &Path) -> Result<PathBuf, String> {
     }
 
     std::fs::create_dir_all(&cache).map_err(|e| format!("创建视觉服务目录失败：{e}"))?;
-    std::fs::write(&exe_path, EMBEDDED_VISION_EXE)
+    let exe_bytes = inflate_asset(&EMBEDDED_VISION_EXE)?;
+    std::fs::write(&exe_path, &exe_bytes)
         .map_err(|e| format!("写出 vision-svc.exe 失败：{e}"))?;
-    std::fs::write(&dll_path, EMBEDDED_ORT_DLL)
+    let dll_bytes = inflate_asset(&EMBEDDED_ORT_DLL)?;
+    std::fs::write(&dll_path, &dll_bytes)
         .map_err(|e| format!("写出 onnxruntime.dll 失败：{e}"))?;
     // 戳最后写：中途失败时戳对不上，下次会重写一遍，不会留下半套文件。
     std::fs::write(&stamp_path, &want_stamp)
@@ -140,15 +84,12 @@ pub fn ensure_vision_binaries(exe_dir: &Path) -> Result<PathBuf, String> {
     Ok(cache)
 }
 
-/// 内嵌资源总大小。
+/// 内嵌资源总大小（解压后原始字节数）。
 pub fn embedded_total_size() -> u64 {
-    embedded_size() + EMBEDDED_VISION_EXE.len() as u64 + EMBEDDED_ORT_DLL.len() as u64
+    embedded_size() + EMBEDDED_VISION_EXE.raw_len + EMBEDDED_ORT_DLL.raw_len
 }
 
 /// 缓存目录的**候选列表**，按优先级排列。
-///
-/// 为什么不只用 `%LOCALAPPDATA%`：实测某些环境该目录创建会被拒（os error 5），
-/// 那会让模型解压失败 → OCR 完全不可用。多给几个候选，逐个尝试。
 pub fn cache_candidates(exe_dir: &Path) -> Vec<PathBuf> {
     let suffix = format!("models-{CACHE_VERSION}");
     let mut out: Vec<PathBuf> = Vec::new();
@@ -169,16 +110,12 @@ pub fn cache_candidates(exe_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// 选一个**可写**的缓存目录。
-///
-/// 会实际尝试创建目录来验证可写性——只检查路径存在是不够的，
-/// 「能创建但写不进去」的情况同样致命。
 pub fn pick_cache_dir(exe_dir: &Path) -> Result<PathBuf, String> {
     let mut failures: Vec<String> = Vec::new();
 
     for cand in cache_candidates(exe_dir) {
         match std::fs::create_dir_all(&cand) {
             Ok(()) => {
-                // 再验证真能写（create_dir_all 成功但文件写不进去是可能的）
                 let probe = cand.join(".write-probe");
                 match std::fs::write(&probe, b"ok") {
                     Ok(()) => {
@@ -208,13 +145,8 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 /// 确保模型已解压，返回模型目录。
-///
-/// `exe_dir` 用于优先检查 exe 旁边的 `vision/models`（开发期/完整包情形）；
-/// 那里有就直接用，不浪费磁盘解压一份。
 pub fn ensure_models(exe_dir: &Path) -> Result<PathBuf, String> {
     // 1) exe 旁边就有（完整包 / 开发期）→ 直接用
-    //    但「齐全」要按内嵌清单算，不只看 v6/：tiny 档在 v6-tiny/ 下，
-    //    只判 REQUIRED_MODELS 会让旧布局被误判成齐全，tiny 永远不解压。
     let local = exe_dir.join("vision").join("models");
     if embedded_models_present(&local) {
         return Ok(local);
@@ -227,23 +159,23 @@ pub fn ensure_models(exe_dir: &Path) -> Result<PathBuf, String> {
     }
 
     // 3) 逐个补齐缺的文件（不整包重写：已有文件不动，只填缺的）
-    for (rel, bytes) in EMBEDDED_MODELS {
-        let out = cache.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if out.is_file() && std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) == bytes.len() as u64
-        {
+    for asset in EMBEDDED_MODELS {
+        let out = cache.join(asset.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if out.is_file() && std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) == asset.raw_len {
             continue;
         }
         if let Some(dir) = out.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
         }
-        std::fs::write(&out, bytes).map_err(|e| format!("写出模型 {rel} 失败：{e}"))?;
+        let raw = inflate_asset(asset)?;
+        std::fs::write(&out, &raw).map_err(|e| format!("写出模型 {} 失败：{e}", asset.rel))?;
     }
 
     // 4) 校验：内嵌清单全部到位 + REQUIRED_MODELS 齐全
     let mut missing: Vec<String> = EMBEDDED_MODELS
         .iter()
-        .filter(|(rel, _)| !cache.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)).is_file())
-        .map(|(rel, _)| (*rel).to_string())
+        .filter(|a| !cache.join(a.rel.replace('/', std::path::MAIN_SEPARATOR_STR)).is_file())
+        .map(|a| a.rel.to_string())
         .collect();
     for (label, rel) in bot_sys::missing_models(&cache) {
         missing.push(format!("{label}({rel})"));
@@ -255,22 +187,19 @@ pub fn ensure_models(exe_dir: &Path) -> Result<PathBuf, String> {
     Ok(cache)
 }
 
-/// 内嵌清单里的文件是否全部存在（按字节数校验）。
-///
-/// 只判存在不够：换档位后旧目录里可能留着上一次的残留，
-/// 字节数对上才算这次真的解压过。
+/// 内嵌清单里的文件是否全部存在（按解压后字节数校验）。
 pub fn embedded_models_present(dir: &Path) -> bool {
-    EMBEDDED_MODELS.iter().all(|(rel, bytes)| {
-        let p = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    EMBEDDED_MODELS.iter().all(|asset| {
+        let p = dir.join(asset.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         std::fs::metadata(&p)
-            .map(|m| m.len() == bytes.len() as u64)
+            .map(|m| m.len() == asset.raw_len)
             .unwrap_or(false)
     })
 }
 
-/// 内嵌模型占用的字节数（用于日志/诊断）。
+/// 内嵌模型占用的字节数（解压后原始字节数，用于日志/诊断）。
 pub fn embedded_size() -> u64 {
-    EMBEDDED_MODELS.iter().map(|(_, b)| b.len() as u64).sum()
+    EMBEDDED_MODELS.iter().map(|a| a.raw_len).sum()
 }
 
 #[cfg(test)]
@@ -284,41 +213,43 @@ mod tests {
 
     #[test]
     fn all_embedded_files_are_non_trivial() {
-        for (rel, bytes) in EMBEDDED_MODELS {
-            let min_len = if rel.ends_with("classes.txt") { 32 } else { 1024 };
+        for asset in EMBEDDED_MODELS {
+            let min_len = if asset.rel.ends_with("classes.txt") { 32 } else { 1024 };
             assert!(
-                bytes.len() > min_len,
-                "{rel} 只有 {} 字节，太小了——可能 include_bytes 路径错了",
-                bytes.len()
+                asset.raw_len > min_len,
+                "{} 只有 {} 字节，太小了——可能资源路径错了",
+                asset.rel,
+                asset.raw_len
             );
+            assert!(!asset.compressed.is_empty(), "{} 压缩字节为空", asset.rel);
         }
     }
 
     #[test]
     fn onnx_files_have_onnx_magic() {
-        // ONNX 是 protobuf，开头通常是 0x08（field 1 varint）
-        // 这里只验证「不是空文件」且「不是文本」
-        for (rel, bytes) in EMBEDDED_MODELS {
-            if rel.ends_with(".onnx") {
-                assert!(bytes.len() > 1_000_000, "{rel} 应该有 MB 级大小");
-                // 前 16 字节应该包含非 ASCII 字节
-                let head = &bytes[..16.min(bytes.len())];
+        for asset in EMBEDDED_MODELS {
+            if asset.rel.ends_with(".onnx") {
+                assert!(asset.raw_len > 1_000_000, "{} 应该有 MB 级大小", asset.rel);
+                let raw = inflate_asset(asset).expect("deflate 解压应成功");
+                let head = &raw[..16.min(raw.len())];
                 let has_non_ascii = head.iter().any(|b| *b > 127 || *b < 9);
-                assert!(has_non_ascii, "{rel} 看起来不像二进制模型");
+                assert!(has_non_ascii, "{} 看起来不像二进制模型", asset.rel);
             }
         }
     }
 
     #[test]
     fn dict_is_utf8_text() {
-        for (rel, bytes) in EMBEDDED_MODELS {
-            if rel.ends_with(".txt") {
+        for asset in EMBEDDED_MODELS {
+            if asset.rel.ends_with(".txt") {
+                let raw = inflate_asset(asset).expect("deflate 解压应成功");
                 assert!(
-                    std::str::from_utf8(bytes).is_ok(),
-                    "{rel} 应该是 UTF-8 文本"
+                    std::str::from_utf8(&raw).is_ok(),
+                    "{} 应该是 UTF-8 文本",
+                    asset.rel
                 );
-                let min_len = if rel.ends_with("dict.txt") { 100 } else { 10 };
-                assert!(bytes.len() > min_len, "{rel} 文本文件不该这么小");
+                let min_len = if asset.rel.ends_with("dict.txt") { 100 } else { 10 };
+                assert!(raw.len() > min_len, "{} 文本文件不该这么小", asset.rel);
             }
         }
     }
@@ -326,7 +257,6 @@ mod tests {
     #[test]
     fn embedded_size_is_reasonable() {
         let sz = embedded_size();
-        // 三个模型合计应在 20~50 MB
         assert!(sz > 20 * 1024 * 1024, "内嵌资源应 >20MB，实际 {sz}");
         assert!(sz < 60 * 1024 * 1024, "内嵌资源应 <60MB，实际 {sz}");
     }
