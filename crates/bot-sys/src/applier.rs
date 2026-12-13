@@ -72,10 +72,18 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// 连回滚都失败时返回错误并说明「原路径已缺失」—— 那种情况只能靠下次启动的
 /// `RestoreOld` 分支救命。
 pub fn swap_exe(exe_path: &Path, new_exe: &Path) -> Result<(), String> {
-    let old = old_path_for(exe_path);
-    // 上一轮的备份若还在（新版本启动即崩没删掉），先清；被占用就留着，Move 会覆盖不了
-    // 但那也只影响备份本身，不影响本次交换。
-    let _ = std::fs::remove_file(&old);
+    let default_old = old_path_for(exe_path);
+    // 上一轮的备份若还在（新版本启动即崩没删掉、或正被旧进程/杀软短暂占用），先尝试清理；
+    // 若默认 `.old` 无法删除，则顺延使用带 PID 的备份名，避免 `rename` 因目标被占而报 os error 5。
+    let old = if default_old.exists() && std::fs::remove_file(&default_old).is_err() {
+        let mut s = exe_path.as_os_str().to_os_string();
+        s.push(format!(".{}{OLD_SUFFIX}", std::process::id()));
+        let alt = PathBuf::from(s);
+        let _ = std::fs::remove_file(&alt);
+        alt
+    } else {
+        default_old
+    };
 
     std::fs::rename(exe_path, &old)
         .map_err(|e| format!("把当前版本改名为备份失败：{e}"))?;

@@ -169,15 +169,18 @@ jobs:
           }
           Push-Object $exe $file 'application/octet-stream' 'public, max-age=31536000, immutable'
           $deltas = @()
+          $prevSha = if (Test-Path 'prev/Ebot-r.exe') { (Get-FileHash -Algorithm SHA256 'prev/Ebot-r.exe').Hash.ToLower() } else { $null }
           foreach ($p in (Get-ChildItem 'release-artifact/Ebot-r-*.ebdp' -ErrorAction SilentlyContinue)) {
             Push-Object $p.FullName $p.Name 'application/octet-stream' 'public, max-age=31536000, immutable'
             if ($p.Name -match '^Ebot-r-(.+)-to-.+\.ebdp$') {
-              $deltas += [ordered]@{
+              $entry = [ordered]@{
                 fromVersion = $Matches[1]
                 file        = $p.Name
                 sha256      = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
                 size        = $p.Length
               }
+              if ($prevSha) { $entry.fromSha256 = $prevSha }
+              $deltas += $entry
             }
           }
           $manifestObj = [ordered]@{ version = $ver; file = $file; sha256 = $sha; size = $size }
