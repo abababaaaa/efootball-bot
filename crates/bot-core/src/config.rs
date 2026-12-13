@@ -610,6 +610,8 @@ pub struct AppConfig {
     pub VisionSidecar: VisionSidecarConfig,
     pub Yolo: YoloConfig,
     pub AutoCloseWhenDone: bool,
+    pub CloseGameOnComplete: bool,
+    pub PostCompletePowerAction: String,
     pub FileLogEnabled: bool,
     pub MaxLogFiles: i32,
     pub LogRetentionDays: i32,
@@ -650,6 +652,8 @@ impl Default for AppConfig {
             VisionSidecar: VisionSidecarConfig::default(),
             Yolo: YoloConfig::default(),
             AutoCloseWhenDone: false,
+            CloseGameOnComplete: false,
+            PostCompletePowerAction: "none".into(),
             FileLogEnabled: true,
             MaxLogFiles: 10,
             LogRetentionDays: 7,
@@ -679,7 +683,70 @@ impl Default for AppConfig {
     }
 }
 
+// 临时文件与目标在同一目录，写入失败时保留原文件。
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(name);
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
 impl AppConfig {
+    pub fn export_sanitized_json(&self) -> std::io::Result<String> {
+        use serde_json::Value;
+        fn scrub(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+                        if ["webhook", "token", "secret", "password", "apikey", "credential",
+                            "authorization", "privatekey", "cookie", "endpoint", "baseurl"]
+                            .iter().any(|part| key.contains(part))
+                        {
+                            *child = Value::String(String::new());
+                        } else {
+                            scrub(child);
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(scrub),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(self)?;
+        scrub(&mut value);
+        Ok(serde_json::to_string_pretty(&value)?)
+    }
+
+    pub fn import_with_backup(config_path: &Path, incoming_json: &str) -> std::io::Result<Self> {
+        use std::{fs, io};
+        let mut cfg: Self = serde_json::from_str(incoming_json)?;
+        cfg.pad_validate();
+        let bytes = serde_json::to_vec_pretty(&cfg)?;
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::read(config_path) {
+            Ok(original) => {
+                let mut backup = config_path.as_os_str().to_owned();
+                backup.push(".bak");
+                atomic_write(Path::new(&backup), &original)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        atomic_write(config_path, &bytes)?;
+        Ok(cfg)
+    }
+
     /// 配置目录：与正式版同口径（exe 旁 `data\`），但测试版用独立子目录，
     /// 绝不覆盖正式版的 `data\config.json`。
     pub fn beta_data_dir(exe_dir: &Path) -> PathBuf {
@@ -754,6 +821,40 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_defaults_and_safe_export() {
+        let mut cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.CloseGameOnComplete);
+        assert_eq!(cfg.PostCompletePowerAction, "none");
+        cfg.Notify.WebhookUrl = "private-token".into();
+        cfg.Update.PrimaryBaseUrl = "https://example.org/?token=private-token".into();
+        let json = cfg.export_sanitized_json().unwrap();
+        assert!(!json.contains("private-token"));
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.Notify.WebhookUrl.is_empty());
+        assert_eq!(back.Hotkey, cfg.Hotkey);
+        assert_eq!(cfg.Notify.WebhookUrl, "private-token");
+    }
+
+    #[test]
+    fn import_validates_before_backup() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ebot-import-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let backup = dir.join("config.json.bak");
+        fs::write(&path, "{}").unwrap();
+        assert!(AppConfig::import_with_backup(&path, "{").is_err());
+        assert!(!backup.exists());
+        let cfg = AppConfig::import_with_backup(&path,
+            r#"{"CloseGameOnComplete":true,"PostCompletePowerAction":"sleep"}"#).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{}");
+        assert!(cfg.CloseGameOnComplete);
+        assert_eq!(cfg.PostCompletePowerAction, "sleep");
+        assert_eq!(serde_json::from_slice::<AppConfig>(&fs::read(&path).unwrap()).unwrap(), cfg);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn defaults_match_csharp() {

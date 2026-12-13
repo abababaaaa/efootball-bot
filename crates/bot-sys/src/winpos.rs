@@ -212,6 +212,34 @@ pub fn is_fullscreen(_hwnd: isize) -> bool {
     false
 }
 
+/// 若窗口处于最小化状态，调用 `SW_RESTORE` 将其扶正（返回 `true` 表示实际执行了还原）。
+///
+/// 开跑前若游戏窗口被最小化，WGC/GDI 抓到的客户区会缩小为 0 或黑帧，扶正后再停靠最稳妥。
+#[cfg(windows)]
+pub fn restore_if_minimized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    const SW_RESTORE: i32 = 9;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn restore_if_minimized(_hwnd: isize) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -14,6 +14,51 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// 当前进程的工作集和峰值工作集，单位为 MiB。
+#[cfg(windows)]
+pub fn process_memory_mb() -> Option<(f64, f64)> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        // 分页池、非分页池、页面文件各有两个 SIZE_T 计数器。
+        remaining: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(process: *mut c_void, out: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    }
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let mut counters = ProcessMemoryCounters { cb, ..Default::default() };
+    // 当前进程伪句柄无需关闭，输出缓冲区在调用期间有效。
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) };
+    const MB: f64 = 1024.0 * 1024.0;
+    (ok != 0).then_some((
+        counters.working_set_size as f64 / MB,
+        counters.peak_working_set_size as f64 / MB,
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn process_memory_mb() -> Option<(f64, f64)> {
+    None
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn current_memory_is_within_peak() {
+    let (current, peak) = process_memory_mb().unwrap();
+    assert!(current > 0.0 && peak >= current);
+}
+
 /// 采集进度回调（给界面写状态行）。参数是当前步骤文案。
 pub type Progress<'a> = &'a mut dyn FnMut(&str);
 
@@ -68,6 +113,9 @@ pub fn collect(
     // ---- 1. 运行环境 ----
     progress("收集运行环境…");
     head(&mut report, "SECTION 1 - RUN ENVIRONMENT");
+    if let Some((current, peak)) = process_memory_mb() {
+        report.push_str(&format!("memory_working_set_mb = {current:.2}\nmemory_peak_mb = {peak:.2}\n"));
+    }
     report.push_str(&format!("exe            = {}\n", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
     report.push_str(&format!("arch           = {}\n", std::env::consts::ARCH));
     report.push_str(&format!("os             = {}\n", filelog::os_version_string()));

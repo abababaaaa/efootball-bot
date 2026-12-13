@@ -33,6 +33,7 @@ pub mod notify_feed;
 pub mod orphan;
 pub mod overlay;
 pub mod park;
+pub mod power;
 pub mod proxy;
 pub mod servers;
 pub mod shell;

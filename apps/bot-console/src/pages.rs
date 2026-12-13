@@ -1273,12 +1273,17 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                             "AutoCloseWhenDone",
                             cx,
                         )))
-                        .child(div().flex_shrink_0().child(ui::switch_row(
-                            "结束后最小化到托盘（暂未实现）",
-                            false,
-                            "sw-tray",
+                        .child(div().flex_shrink_0().child(app.switch_row_with(
+                            "完成后自动关闭游戏",
+                            "CloseGameOnComplete",
+                            cx,
                         ))),
-                ),
+                )
+                .child(ui::tip_row(
+                    "电源收尾动作",
+                    ui::Tone::Info,
+                    "如需刷完后自动休眠或 60 秒倒计时关机，可在 data-beta/config.json 中将 PostCompletePowerAction 设为 \"sleep\" 或 \"shutdown\"（默认 \"none\" 不操作）。",
+                )),
         )
         .child(
             ui::card()

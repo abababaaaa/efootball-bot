@@ -52,6 +52,9 @@ pub struct PerfTrace {
     pub idle_ms: f64,
     /// 累计采样轮数（0 = 尚无数据）。
     pub rounds: u64,
+    /// 会话初期真实 OCR 累计耗时与次数（用于长挂性能趋势基线）。
+    early_ocr_sum: f64,
+    early_ocr_count: u64,
 }
 
 impl PerfTrace {
@@ -83,6 +86,10 @@ impl PerfTrace {
             self.round_ms = mix(self.round_ms, round_ms);
             self.idle_ms = mix(self.idle_ms, idle);
         }
+        if t.ocr_ms > 0.0 && self.early_ocr_count < 30 {
+            self.early_ocr_sum += t.ocr_ms;
+            self.early_ocr_count += 1;
+        }
         self.rounds = self.rounds.saturating_add(1);
     }
 
@@ -91,12 +98,21 @@ impl PerfTrace {
         *self = Self::default();
     }
 
+    /// 长时间运行 OCR 趋势摘要（初期基线 vs 当前滚动均值）；样本不足返回 `None`。
+    pub fn trend_summary(&self) -> Option<String> {
+        if self.rounds < 60 || self.early_ocr_count < 5 || self.ocr_ms <= 0.0 {
+            return None;
+        }
+        let early = self.early_ocr_sum / self.early_ocr_count as f64;
+        Some(format!("OCR趋势 初期{:.0}ms→近期{:.0}ms", early, self.ocr_ms))
+    }
+
     /// 一行可读摘要（日志与侧栏共用）。
     pub fn describe(&self) -> String {
         if self.rounds == 0 {
             return "尚无数据".to_string();
         }
-        format!(
+        let mut s = format!(
             "轮 {:.0}ms｜取帧 {:.0} / 指纹 {:.0} / OCR {:.0} / YOLO {:.0} / 动作 {:.0} / 其余 {:.0}",
             self.round_ms,
             self.frame_ms,
@@ -105,7 +121,12 @@ impl PerfTrace {
             self.yolo_ms,
             self.action_ms,
             self.idle_ms
-        )
+        );
+        if let Some(trend) = self.trend_summary() {
+            s.push_str("｜");
+            s.push_str(&trend);
+        }
+        s
     }
 }
 

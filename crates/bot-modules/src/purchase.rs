@@ -113,6 +113,8 @@ pub struct ItemPurchase {
     targets: Vec<ItemTarget>,
     /// 已处理完的目标下标（买到的 + 本来就在使用中的）。
     bought: Vec<usize>,
+    // 发出购买键后 next_target 已前进，弹窗仍属于原目标。
+    pending_exp: Option<usize>,
     verify_retries: u32,
     satisfied: bool,
     insufficient_points: bool,
@@ -141,6 +143,7 @@ impl ItemPurchase {
             effects: Vec::new(),
             targets,
             bought: Vec::new(),
+            pending_exp: None,
             verify_retries: 0,
             satisfied: false,
             insufficient_points: false,
@@ -197,6 +200,7 @@ impl ItemPurchase {
     /// 的守卫，跨场不该累计。
     pub fn reset_after_match(&mut self) {
         self.bought.clear();
+        self.pending_exp = None;
         self.verify_retries = 0;
         self.satisfied = false;
         self.insufficient_points = false;
@@ -334,6 +338,43 @@ impl ItemPurchase {
             Screen::InMatch | Screen::FullTime | Screen::Loading
         ) {
             return None;
+        }
+        if self.phase == PurchasePhase::Buying && !items::is_insufficient_points_dialog(ocr) {
+            let dialog = matches!(
+                screen,
+                Screen::PurchaseDialog | Screen::PaymentConfirmDialog | Screen::HasConfirm
+            ) || ocr.joined_contains("取消");
+            let retry = self.queue.peek_for(screen) == Some(ActionKind::Confirm);
+            if (dialog && self.cooldown == 0) || retry || (dialog && self.pending_exp.is_some()) {
+                let idx = self.pending_exp.or_else(|| self.next_target().map(|(i, _)| i));
+                if let Some(i) = idx.filter(|&i| self.targets[i].kind == items::ItemKind::ExpBoost) {
+                    let want = items::exp_digit(&self.targets[i].level);
+                    let actual = detect_focused_item_text(frame, ocr)
+                        .as_deref()
+                        .and_then(items::exp_multiplier)
+                        .or_else(|| {
+                            // 弹窗没有列表高亮时，仅采用页面上唯一的倍率。
+                            if !dialog {
+                                return None;
+                            }
+                            let lines = ocr.lines();
+                            let mut digits = lines.iter().filter_map(|l| items::exp_multiplier(&l.text));
+                            let first = digits.next()?;
+                            digits.all(|n| n == first).then_some(first)
+                        });
+                    if actual.is_some_and(|n| n != want) {
+                        self.queue.clear();
+                        self.cooldown = 0;
+                        if self.pending_exp.take().is_some() {
+                            self.bought.retain(|&j| j != i);
+                        }
+                        if dialog {
+                            return Some(self.begin_one(ActionKind::Back, 900));
+                        }
+                        // 重试时焦点已变，重新进入逐行扫描。
+                    }
+                }
+            }
         }
         if let Some(out) = self.gate() {
             return Some(out);
@@ -586,6 +627,7 @@ impl ItemPurchase {
         if !item_list {
             return None;
         }
+        self.pending_exp = None;
         let Some((idx, target)) = self.next_target() else {
             if self.insufficient_points {
                 self.warn("积分不足跳过购买，返回主页前往比赛");
@@ -636,6 +678,7 @@ impl ItemPurchase {
                 "逐行扫描命中目标「{label}」（画面出现目标档位，焦点行参考：{f}），按 A 购买"
             ));
             self.bought.push(idx);
+            self.pending_exp = (target.kind == items::ItemKind::ExpBoost).then_some(idx);
             self.item_scan_steps = 0;
             self.item_stall_rounds = 0;
             self.item_last_rows = None;
@@ -961,6 +1004,35 @@ mod tests {
         let out = run(&mut b, Screen::MainMenu, &o);
         assert_eq!(out, StepOutcome::Act(ActionKind::Confirm), "看到目标档位才按 A");
         assert_eq!(b.bought.len(), 1);
+    }
+
+    #[test]
+    fn exp_purchase_checks_highlight_even_when_both_tiers_are_visible() {
+        let o = items_page(&[("经验值加成 3×", 0.40), ("经验值加成 4x", 0.55)]);
+        for (y, action) in [(40, ActionKind::Down), (55, ActionKind::Confirm)] {
+            let mut b = buyer_exp4x();
+            b.phase = PurchasePhase::Buying;
+            b.item_row = 1;
+            let mut pixels = vec![0u8; 300 * 300 * 4];
+            pixels[(y - 4) * 3600..(y + 4) * 3600].fill(255);
+            assert_eq!(
+                b.step(Screen::MainMenu, &o, Some((&pixels, 300, 300))),
+                Some(StepOutcome::Act(action))
+            );
+            assert_eq!(b.bought.is_empty(), action != ActionKind::Confirm);
+        }
+    }
+
+    #[test]
+    fn wrong_exp_dialog_cancels_the_pending_purchase() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let page = items_page(&[("经验值加成 3x", 0.40), ("经验值加成 4x", 0.55)]);
+        assert_eq!(run(&mut b, Screen::MainMenu, &page), StepOutcome::Act(ActionKind::Confirm));
+        let dialog = ocr(vec![word("经验值加成 3 ×", 0.5, 0.4), word("确认", 0.5, 0.7)]);
+        assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), Some(StepOutcome::Act(ActionKind::Back)));
+        assert!(b.bought.is_empty());
     }
 
     #[test]

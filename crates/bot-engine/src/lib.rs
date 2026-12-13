@@ -602,6 +602,15 @@ enum InputChannel {
 /// 流程追根溯源诊断器：
 /// 1) 同页连续操作多次且超过 9 秒画面仍未推进 → 直接报具体输入通道异常告警；
 /// 2) 60 秒内同一菜单/弹窗反复出现 ≥ 3 次仍未进比赛 → 直接报流程循环告警。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopRecovery {
+    None,
+    /// 首次连续 3 次跨页循环：清空旧队列、留证并强制整屏重读复核。
+    Refresh,
+    /// 90 秒内复发同一循环：自动留证并停止会话，避免通宵死循环空转。
+    Halt,
+}
+
 #[derive(Debug, Default)]
 struct FlowDiag {
     current_page: Option<(Screen, String)>,
@@ -610,6 +619,7 @@ struct FlowDiag {
     last_stall_warn_ms: Option<u64>,
     recent_visits: VecDeque<(u64, Screen, String)>,
     last_loop_warn_ms: Option<u64>,
+    last_recovery_page: Option<(u64, Screen, String)>,
 }
 
 impl FlowDiag {
@@ -621,6 +631,7 @@ impl FlowDiag {
         s.trim().chars().take(max_chars).collect()
     }
 
+    #[cfg(test)]
     fn observe_page(
         &mut self,
         screen: Screen,
@@ -628,18 +639,29 @@ impl FlowDiag {
         evidence: &str,
         now_ms: u64,
     ) -> Option<String> {
+        self.observe_page_recovery(screen, sig, evidence, now_ms).0
+    }
+
+    fn observe_page_recovery(
+        &mut self,
+        screen: Screen,
+        sig: Option<&str>,
+        evidence: &str,
+        now_ms: u64,
+    ) -> (Option<String>, LoopRecovery) {
         if matches!(screen, Screen::InMatch | Screen::FullTime) {
             self.current_page = None;
             self.ops_on_page = 0;
             self.last_stall_warn_ms = None;
             self.recent_visits.clear();
-            return None;
+            self.last_recovery_page = None;
+            return (None, LoopRecovery::None);
         }
         if screen == Screen::Loading {
             self.current_page = None;
             self.ops_on_page = 0;
             self.last_stall_warn_ms = None;
-            return None;
+            return (None, LoopRecovery::None);
         }
 
         let raw = sig.filter(|s| !s.trim().is_empty()).unwrap_or(evidence);
@@ -649,7 +671,7 @@ impl FlowDiag {
             .as_ref()
             .is_some_and(|(s, k)| *s == screen && *k == key)
         {
-            return None;
+            return (None, LoopRecovery::None);
         }
 
         self.current_page = Some((screen, key.clone()));
@@ -658,7 +680,7 @@ impl FlowDiag {
         self.last_stall_warn_ms = None;
 
         if key.is_empty() {
-            return None;
+            return (None, LoopRecovery::None);
         }
         while let Some((ts, _, _)) = self.recent_visits.front() {
             if now_ms.saturating_sub(*ts) > 60_000 {
@@ -682,14 +704,32 @@ impl FlowDiag {
                 .map_or(true, |t| now_ms.saturating_sub(t) >= 20_000)
         {
             self.last_loop_warn_ms = Some(now_ms);
-            return Some(format!(
-                "[流程循环告警] 「{}」在近 60 秒内已反复出现 {} 次仍未进入比赛（{}），疑似上一步操作未真正推进（如弹窗误选取消、点击未触发加载或输入通道异常）",
-                screen.label(),
-                count,
-                key
-            ));
+            let recurring = self.last_recovery_page.as_ref().is_some_and(|(ts, s, k)| {
+                *s == screen && *k == key && now_ms.saturating_sub(*ts) <= 90_000
+            });
+            if recurring {
+                self.last_recovery_page = None;
+                return (
+                    Some(format!(
+                        "[流程循环停机] 「{}」90 秒内复发跨页往返循环（{}），已自动留证并停止挂机，避免死循环空转",
+                        screen.label(),
+                        key
+                    )),
+                    LoopRecovery::Halt,
+                );
+            }
+            self.last_recovery_page = Some((now_ms, screen, key.clone()));
+            return (
+                Some(format!(
+                    "[流程循环告警] 「{}」在近 60 秒内已反复出现 {} 次仍未进入比赛（{}），已自动清空旧队列并强制重读画面复核",
+                    screen.label(),
+                    count,
+                    key
+                )),
+                LoopRecovery::Refresh,
+            );
         }
-        None
+        (None, LoopRecovery::None)
     }
 
     fn note_input(
@@ -1154,13 +1194,31 @@ impl<I: EngineIo> Engine<I> {
         // 页面超时只会给一句「页面超时：xx」，而这里的提示能告诉用户
         // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
         let signature = self.io.liveness_signature();
-        if let Some(loop_warn) = self.flow_diag.observe_page(
+        let (loop_msg, loop_recovery) = self.flow_diag.observe_page_recovery(
             observation.screen,
             signature.as_deref(),
             &observation.evidence,
             now,
-        ) {
-            self.io.log("Warn", &loop_warn);
+        );
+        if let Some(msg) = loop_msg {
+            match loop_recovery {
+                LoopRecovery::None => self.io.log("Warn", &msg),
+                LoopRecovery::Refresh => {
+                    self.io.log("Warn", &msg);
+                    self.io.capture_frame("loop-recover", &msg);
+                    self.io.refresh_navigation();
+                    if let Some(brain) = self.brain.as_mut() {
+                        brain.on_action_receipt(self.last_action, ActionReceipt::Invalidated);
+                    }
+                }
+                LoopRecovery::Halt => {
+                    self.io.log("Error", &msg);
+                    self.io.capture_frame("loop-halt", &msg);
+                    let _ = self.session.stop();
+                    self.halted = true;
+                    return LoopOutcome::Completed(msg);
+                }
+            }
         }
         match self.liveness.observe(signature.as_deref(), now) {
             LivenessVerdict::Idle | LivenessVerdict::Watching => {}
@@ -1824,6 +1882,7 @@ impl<I: EngineIo> Engine<I> {
                         now,
                     ) {
                         self.io.log("Warn", &warn);
+                        self.io.capture_frame("input-stall", &warn);
                     }
                 }
             } else if let Some(submitted) = module_submitted_action.take() {
@@ -3879,5 +3938,28 @@ mod tests {
             *receipts.borrow(),
             vec![(ActionKind::Confirm, ActionReceipt::Invalidated)]
         );
+    }
+
+    #[test]
+    fn flow_diag_escalates_recurring_loop_from_refresh_to_halt() {
+        let mut diag = FlowDiag::default();
+        let mut first_action = LoopRecovery::None;
+        for i in 0..3u64 {
+            let t = i * 10_000;
+            let (_, act) =
+                diag.observe_page_recovery(Screen::MainMenu, Some("主页"), "", t);
+            if act != LoopRecovery::None {
+                first_action = act;
+            }
+            let _ = diag.observe_page_recovery(Screen::HasConfirm, Some("弹窗"), "", t + 4_000);
+        }
+        assert_eq!(first_action, LoopRecovery::Refresh, "首次循环应先触发刷新自救");
+
+        // 25 秒后（< 90 秒窗口）同一对页面再次陷入循环 → 升级为安全停机
+        let _ = diag.observe_page_recovery(Screen::HasConfirm, Some("弹窗"), "", 42_000);
+        let (msg, second_action) =
+            diag.observe_page_recovery(Screen::MainMenu, Some("主页"), "", 46_000);
+        assert_eq!(second_action, LoopRecovery::Halt, "90秒内复发应升级停机");
+        assert!(msg.as_deref().is_some_and(|m| m.contains("[流程循环停机]")));
     }
 }

@@ -976,6 +976,41 @@ impl ConsoleApp {
             return;
         }
 
+        // 按区服自动热加载本地纠错词表（data-beta/lexicon-overrides-{cn|intl}.json 或通用 lexicon-overrides.json）
+        {
+            let data_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("data-beta")))
+                .unwrap_or_else(|| std::path::PathBuf::from("data-beta"));
+            let regional_name = if module_region == ServerRegion::Cn {
+                "lexicon-overrides-cn.json"
+            } else {
+                "lexicon-overrides-intl.json"
+            };
+            let regional_path = data_dir.join(regional_name);
+            let lex_path = if regional_path.is_file() {
+                regional_path
+            } else {
+                data_dir.join("lexicon-overrides.json")
+            };
+            match bot_vision::lexicon::reload_from_file(&lex_path) {
+                Ok(n) if n > 0 => self.log(format!(
+                    "[Info] 已加载本地纠错词表 {}（{} 条规则）",
+                    lex_path.file_name().and_then(|s| s.to_str()).unwrap_or("lexicon-overrides.json"),
+                    n
+                )),
+                Ok(_) => {}
+                Err(e) => self.log(format!("[Warn] 本地纠错词表加载失败（已忽略）：{e}")),
+            }
+        }
+
+        if let Some(h) = found_hwnd {
+            if bot_sys::winpos::restore_if_minimized(h) {
+                self.log("[Info] 检测到游戏窗口处于最小化状态，已自动还原后再启动后台挂机");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+
         let plan = plan_io(found_hwnd);
         let hwnd = plan.hwnd;
         let real = plan.real;
@@ -1401,11 +1436,37 @@ impl ConsoleApp {
                     self.game_hwnd = 0;
                 }
                 self.close_preview(None);
-                if self.cfg(cx).AutoCloseWhenDone
-                    && !reason.contains("失败")
+                let cfg_done = self.cfg(cx);
+                let clean_finish = !reason.contains("失败")
                     && !reason.contains("PAD_TAKEOVER_BLOCKED")
                     && !reason.contains("游戏窗口已关闭")
-                {
+                    && !reason.contains("[流程循环停机]");
+                if clean_finish && cfg_done.CloseGameOnComplete {
+                    let exe_name = if self.selected().server == ServerRegion::Cn {
+                        "eFootballOnline.exe"
+                    } else {
+                        "eFootball.exe"
+                    };
+                    self.log(format!("[Info] 已开启「完成后关闭游戏」，正在关闭 {exe_name}…"));
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/IM", exe_name, "/F"])
+                            .creation_flags(0x0800_0000)
+                            .status();
+                    }
+                }
+                if clean_finish {
+                    let pwr = bot_sys::power::parse_power_action(&cfg_done.PostCompletePowerAction);
+                    if pwr != bot_sys::power::PowerAction::None {
+                        match bot_sys::power::execute_power_action(pwr) {
+                            Ok(msg) => self.log(format!("[Info] 完成后电源动作：{msg}")),
+                            Err(e) => self.log(format!("[Warn] 完成后电源动作执行失败：{e}")),
+                        }
+                    }
+                }
+                if cfg_done.AutoCloseWhenDone && clean_finish {
                     self.log("[Info] 已开启「全部流程完毕后自动关闭程序」，即将退出…");
                     self.shutdown_and_exit(cx);
                     return;
@@ -5007,6 +5068,7 @@ fn cfg_bool(cfg: &AppConfig, key: &str) -> Option<bool> {
         "BackgroundParking.Enabled" => cfg.BackgroundParking.Enabled,
         "Timing.HumanPacingEnabled" => cfg.Timing.HumanPacingEnabled,
         "AutoCloseWhenDone" => cfg.AutoCloseWhenDone,
+        "CloseGameOnComplete" => cfg.CloseGameOnComplete,
         "DryRun" => cfg.DryRun,
         "MyLeague.OnlyKeyMatches" => cfg.MyLeague.OnlyKeyMatches,
         "MyLeague.BuyExpBoost" => cfg.MyLeague.BuyExpBoost,
@@ -5046,6 +5108,7 @@ fn set_cfg_bool(cfg: &mut AppConfig, key: &str, value: bool) -> bool {
         "BackgroundParking.Enabled" => cfg.BackgroundParking.Enabled = value,
         "Timing.HumanPacingEnabled" => cfg.Timing.HumanPacingEnabled = value,
         "AutoCloseWhenDone" => cfg.AutoCloseWhenDone = value,
+        "CloseGameOnComplete" => cfg.CloseGameOnComplete = value,
         "DryRun" => cfg.DryRun = value,
         "MyLeague.OnlyKeyMatches" => cfg.MyLeague.OnlyKeyMatches = value,
         "MyLeague.BuyExpBoost" => cfg.MyLeague.BuyExpBoost = value,
@@ -5490,6 +5553,17 @@ impl Render for ConsoleApp {
                         state_label: self.runtime.snapshot().state.label(),
                         module_name: self.selected().name,
                         matches: self.engine_matches,
+                        target_matches: {
+                            let cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
+                            match self.selected().id {
+                                bot_core::catalog::ids::INTL_WEEKLY => cfg.Weekly.StopAfterMatches.max(0) as u64,
+                                bot_core::catalog::ids::CN_WEEKLY => cfg.CnWeekly.StopAfterMatches.max(0) as u64,
+                                bot_core::catalog::ids::INTL_LADDER => cfg.AiLadder.StopAfterMatches.max(0) as u64,
+                                bot_core::catalog::ids::CN_MY_LEAGUE => cfg.CnMyLeague.StopAfterMatches.max(0) as u64,
+                                bot_core::catalog::ids::INTL_LEAGUE => cfg.MyLeague.StopAfterMatches.max(0) as u64,
+                                _ => 0,
+                            }
+                        },
                         key_matches: self.engine_key_matches,
                         leveled: self.leveled_count(),
                         elapsed_s: self.engine_elapsed,

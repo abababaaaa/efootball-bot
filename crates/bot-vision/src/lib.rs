@@ -10,6 +10,7 @@
 
 pub mod card;
 pub mod dialog_panel;
+pub mod lexicon;
 pub mod liveness;
 pub mod ocr;
 pub mod ocr_result;

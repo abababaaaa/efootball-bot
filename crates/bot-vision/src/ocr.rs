@@ -252,7 +252,7 @@ pub fn normalize(input: &str) -> String {
         }
     }
     // 4) 英文小写（中文不受影响）
-    out.to_lowercase()
+    crate::lexicon::apply_overrides_owned(out.to_lowercase())
 }
 
 fn is_cjk(c: char) -> bool {

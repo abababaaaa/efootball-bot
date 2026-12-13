@@ -80,6 +80,8 @@ pub struct RightPanelData<'a> {
     pub state_label: &'a str,
     pub module_name: &'a str,
     pub matches: u64,
+    /// 当前模块设定的目标场次（0 = 不限场次，不瞎猜剩余时间）。
+    pub target_matches: u64,
     pub key_matches: u64,
     pub leveled: u64,
     pub elapsed_s: u64,
@@ -433,8 +435,42 @@ fn render_stats(data: &RightPanelData<'_>) -> impl IntoElement {
                             },
                             None,
                         )),
+                )
+                .when_some(
+                    format_eta_summary(data.matches, data.target_matches, data.elapsed_s),
+                    |this, eta| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .border_t_1()
+                                .border_color(ui::c(ui::HAIRLINE))
+                                .text_size(px(11.))
+                                .text_color(ui::c(ui::TEXT_MUTED))
+                                .child(eta),
+                        )
+                    },
                 ),
         )
+}
+
+fn format_eta_summary(matches: u64, target_matches: u64, elapsed_s: u64) -> Option<String> {
+    if matches == 0 || elapsed_s == 0 {
+        return None;
+    }
+    let avg_min = (elapsed_s as f64 / matches as f64) / 60.0;
+    let mut s = format!("场均约 {avg_min:.1} 分钟/场");
+    if target_matches > matches {
+        let rem = target_matches - matches;
+        let rem_min = (avg_min * rem as f64).round().max(1.0) as u64;
+        if rem_min >= 60 {
+            s.push_str(&format!(" · 预计还剩 {} 小时 {} 分", rem_min / 60, rem_min % 60));
+        } else {
+            s.push_str(&format!(" · 预计还剩约 {rem_min} 分钟"));
+        }
+    }
+    Some(s)
 }
 
 fn format_elapsed(secs: u64) -> String {
@@ -826,6 +862,23 @@ mod tests {
         assert_eq!(format_elapsed(59), "0:59");
         assert_eq!(format_elapsed(61), "1:01");
         assert_eq!(format_elapsed(3661), "1:01:01");
+    }
+
+    #[test]
+    fn eta_summary_shows_avg_and_remaining_only_when_target_set() {
+        assert_eq!(format_eta_summary(0, 10, 600), None);
+        assert_eq!(
+            format_eta_summary(2, 0, 1200).as_deref(),
+            Some("场均约 10.0 分钟/场")
+        );
+        assert_eq!(
+            format_eta_summary(2, 5, 1200).as_deref(),
+            Some("场均约 10.0 分钟/场 · 预计还剩约 30 分钟")
+        );
+        assert_eq!(
+            format_eta_summary(1, 10, 600).as_deref(),
+            Some("场均约 10.0 分钟/场 · 预计还剩 1 小时 30 分")
+        );
     }
 
     #[test]

@@ -602,11 +602,7 @@ pub enum ItemScanAction {
 
 /// 经验加成的扫描步（正式版 `ItemScanStepExpBoost`）。
 ///
-/// 规律（用户 2026-11-23 明确）：画面第一次出现 4x/3x 时，焦点当时就在 4x/3x。
-/// 所以：看到目标档位 → `Stop`；看到比目标更大的档位 → `Up`（滑过头了）；
-/// 都没看到 → `Down`。
-///
-/// `focused` 只作签名保留、**不参与决策** —— 焦点探针偶发误读会干扰这条规律。
+/// 高亮行倍率优先，读不到倍率时沿用页面扫描规则。
 pub fn item_scan_step_exp_boost(
     ocr: &bot_vision::OcrResult,
     target: &ItemTarget,
@@ -615,8 +611,14 @@ pub fn item_scan_step_exp_boost(
     if target.kind != ItemKind::ExpBoost {
         return None;
     }
-    let _ = focused;
     let want = exp_digit(&target.level);
+    if let Some(actual) = focused.and_then(exp_multiplier) {
+        return Some(match actual.cmp(&want) {
+            std::cmp::Ordering::Less => ItemScanAction::Down,
+            std::cmp::Ordering::Equal => ItemScanAction::Stop,
+            std::cmp::Ordering::Greater => ItemScanAction::Up,
+        });
+    }
     let seen: Vec<u32> = ocr
         .lines()
         .iter()
@@ -630,6 +632,11 @@ pub fn item_scan_step_exp_boost(
         return Some(ItemScanAction::Up);
     }
     Some(ItemScanAction::Down)
+}
+
+pub(crate) fn exp_multiplier(text: &str) -> Option<u32> {
+    let compact: String = text.split_whitespace().collect();
+    level_digit(&compact).filter(|n| (2..=4).contains(n))
 }
 
 /// 当前页是否**已经有**满足目标的道具（正式版 `IsOwned`）。
