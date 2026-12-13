@@ -486,7 +486,7 @@ pub fn read_grade_row(ocr: &OcrResult) -> Option<[Option<char>; 6]> {
     if row.len() != 6 {
         return None; // 多/少都不猜：数量不对说明读到别的单字母了
     }
-    row.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    row.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out = [None; 6];
     for (i, (_, c)) in row.iter().enumerate() {
         out[i] = Some(*c);
@@ -1821,7 +1821,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame,
-            config: crate::ModuleConfig::default(),
+            dets: &[], config: crate::ModuleConfig::default(),
         }
     }
 
@@ -1945,7 +1945,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: crate::ModuleConfig::default(),
+            dets: &[], config: crate::ModuleConfig::default(),
         };
         let _ = st.step(&ctx, &mut eff);
         let clicks: Vec<(f64, f64)> = eff

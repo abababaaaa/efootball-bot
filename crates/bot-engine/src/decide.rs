@@ -55,6 +55,7 @@ pub enum Screen {
     MatchHistory,
     /// New Playing Style 活动奖励网格页：按 A 直接推进。
     CampaignGridPage,
+    CnWeeklyPage,
     /// 加载 / 联网中（Rust 侧独有：C# 归 `Unknown` 靠页面超时兜底；
     /// 单列出来是因为「加载」的合理等待上限远大于普通页面，超时消息也不同）。
     Loading,
@@ -87,6 +88,7 @@ impl Screen {
             Self::AnnouncementPage => "公告白页",
             Self::MatchHistory => "比赛历史",
             Self::CampaignGridPage => "活动网格页",
+            Self::CnWeeklyPage => "国服周活动",
             Self::Loading => "加载中",
         }
     }
@@ -625,21 +627,10 @@ pub fn decide_with(
                 },
             }
         }
+        Screen::CnWeeklyPage => Decision::none("交由周活动模块核验"),
         Screen::Loading => Decision::none("加载中：等待"),
         Screen::Unknown => {
-            // 未知界面（对齐正式版 `v7.3.2` `MatchBrain.Decide` default 分支）：
-            // 1) 比赛内：按确认尝试推进覆盖层；
-            // 2) 赛外 0 词（无文字证据 / 过渡帧）：绝不盲按，等下一帧；
-            // 3) 水印加载页（仅 logo/版本号）：前 20 轮静候加载走完，不按 A/B 打断开赛；
-            // 4) 赛外有字但未命中的未知页：满 3 轮按 A 试探推进，满 6 轮按 B 逃生脱困。
-            if in_match {
-                return Decision {
-                    action: ActionKind::Confirm,
-                    match_finished: false,
-                    key_match: false,
-                    reason: "比赛内未知界面：按确认尝试恢复".into(),
-                };
-            }
+            if in_match { return Decision::none("比赛内未知画面，等待识别"); }
             let has_words = !evidence.is_empty() && !evidence.contains(" 0 词") && !evidence.starts_with("0 词");
             if !has_words {
                 return Decision::none("未知界面：不动，等下一帧");
@@ -653,13 +644,6 @@ pub fn decide_with(
                     match_finished: false,
                     key_match: false,
                     reason: format!("未知界面连续 {streak} 轮：按 B 逃生"),
-                }
-            } else if streak >= 3 {
-                Decision {
-                    action: ActionKind::Confirm,
-                    match_finished: false,
-                    key_match: false,
-                    reason: format!("未知界面连续 {streak} 轮：按 A 试探"),
                 }
             } else {
                 Decision::none("未知界面：不动，等下一帧")
@@ -735,20 +719,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_acts_only_inside_match() {
+    fn unknown_waits_inside_match() {
         assert_eq!(decide(Screen::Unknown, "", 0, false).action, ActionKind::None);
-        assert_eq!(decide(Screen::Unknown, "", 0, true).action, ActionKind::Confirm);
+        assert_eq!(decide(Screen::Unknown, "", 0, true).action, ActionKind::None);
     }
 
     #[test]
-    fn unknown_with_words_probes_a_then_escapes_b_while_watermark_waits() {
+    fn unknown_with_words_waits_then_escapes_b_while_watermark_waits() {
         assert_eq!(
             decide(Screen::Unknown, "无特征界面 · 5 词", 2, false).action,
             ActionKind::None
         );
         assert_eq!(
             decide(Screen::Unknown, "无特征界面 · 5 词", 3, false).action,
-            ActionKind::Confirm
+            ActionKind::None
         );
         assert_eq!(
             decide(Screen::Unknown, "无特征界面 · 5 词", 6, false).action,

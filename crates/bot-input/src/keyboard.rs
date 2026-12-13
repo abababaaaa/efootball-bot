@@ -133,6 +133,10 @@ impl BackgroundKeyboard {
 pub fn key_lparam(virtual_key: i32, up: bool) -> isize {
     let scan = unsafe { win::MapVirtualKeyW(virtual_key as u32, 0) } as isize;
     let mut lp = 1isize | ((scan & 0xFF) << 16);
+    // 方向键与 Insert/Delete/Home/End/PageUp/PageDown 必须置扩展键位（bit 24）
+    if matches!(virtual_key, 0x21..=0x28 | 0x2D | 0x2E) {
+        lp |= 1 << 24;
+    }
     if up {
         lp |= (1 << 30) | (1 << 31);
     }

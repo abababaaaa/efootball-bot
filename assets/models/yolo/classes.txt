@@ -4,3 +4,9 @@ btn_confirm
 coin_bar
 main_menu
 item_row
+focus_ring
+check_mark
+lock_icon
+red_dot
+dialog_box
+key_prompt

@@ -591,7 +591,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         }
     }
 

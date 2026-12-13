@@ -16,7 +16,7 @@
 //! - **AI 天梯**：到达设定组别即停（`stop_at_division`）
 //! - **巅峰天梯**：本周场次用完即停（OCR 读出「当前剩余参赛场次 0」）
 
-use std::collections::VecDeque;
+use crate::GuardedQueue;
 
 use bot_core::catalog::ids;
 use bot_engine::decide::{ActionKind, Screen};
@@ -169,8 +169,8 @@ pub struct Ladder {
     attempts: u32,
     /// 上次播报过的组别（变化才记日志，防每轮刷屏；0 = 尚未读到）。
     division_logged: i64,
-    /// 待发的键序列（一个 step 只能返回一个动作，多键素材必须逐拍挤出）。
-    queue: VecDeque<ActionKind>,
+    /// 待发的键序列（带页面通行证与动作回执确认）。
+    queue: GuardedQueue,
     /// 本拍积压的日志副作用。
     effects: Vec<bot_engine::SideEffect>,
     /// 距上一次「整段导航」还剩几拍才能再发。
@@ -231,7 +231,7 @@ impl Ladder {
             home_round: 0,
             attempts: 0,
             division_logged: 0,
-            queue: VecDeque::new(),
+            queue: GuardedQueue::new(),
             effects: Vec::new(),
             nav_cooldown: 0,
             post_match: crate::post_match::PostMatchActivity::new(false),
@@ -294,9 +294,11 @@ impl Ladder {
         self.post_match.step(pm, ctx.ocr, self.kind.label())
     }
 
-    fn queue_repeats(&mut self, action: ActionKind, times: u32) {
-        for _ in 0..times {
-            self.queue.push_back(action);
+    fn begin_queue(&mut self, origin: Screen, actions: Vec<ActionKind>) -> StepOutcome {
+        self.queue.replace_on(origin, actions);
+        match self.queue.peek_for(origin) {
+            Some(a) => StepOutcome::Act(a),
+            None => StepOutcome::Wait,
         }
     }
 
@@ -416,7 +418,7 @@ impl Ladder {
     ///
     /// 队列里一次压完，逐拍由 `step` 顶端挤出 —— 一个 `step` 只能返回一个动作。
     fn enter_match_from_main_menu(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
-        self.queue_repeats(ActionKind::Down, 5);
+        let mut seq = vec![ActionKind::Down; 5];
         match hub_tile::find_main_menu_match_offset(ctx.ocr) {
             Some(off) => {
                 self.log_info(format!(
@@ -424,22 +426,18 @@ impl Ladder {
                     if off > 0 { format!("→右×{off}") } else { String::new() },
                     off + 1
                 ));
-                self.queue_repeats(ActionKind::Left, 6);
+                seq.extend(std::iter::repeat(ActionKind::Left).take(6));
                 if off > 0 {
-                    self.queue_repeats(ActionKind::Right, off as u32);
+                    seq.extend(std::iter::repeat(ActionKind::Right).take(off));
                 }
             }
             None => {
                 self.log_info("主菜单导航：下×5→左×6→A（OCR 未读全底部磁贴，回退饱和归位）");
-                self.queue_repeats(ActionKind::Left, 6);
+                seq.extend(std::iter::repeat(ActionKind::Left).take(6));
             }
         }
-        self.queue.push_back(ActionKind::Confirm);
-        // 队列已压好，本拍先把第一个键吐出去（否则要多等一拍）。
-        match self.queue.pop_front() {
-            Some(a) => StepOutcome::Act(a),
-            None => StepOutcome::Wait,
-        }
+        seq.push(ActionKind::Confirm);
+        self.begin_queue(ctx.screen, seq)
     }
 
     /// 比赛页磁贴行扫一格：左×6 归位 → 右×slot → A。
@@ -467,15 +465,12 @@ impl Ladder {
             }
         };
         self.hub_try = self.hub_try.saturating_add(1);
-        self.queue_repeats(ActionKind::Left, 6);
+        let mut seq = vec![ActionKind::Left; 6];
         if slot > 0 {
-            self.queue_repeats(ActionKind::Right, slot);
+            seq.extend(std::iter::repeat(ActionKind::Right).take(slot as usize));
         }
-        self.queue.push_back(ActionKind::Confirm);
-        match self.queue.pop_front() {
-            Some(a) => StepOutcome::Act(a),
-            None => StepOutcome::Wait,
-        }
+        seq.push(ActionKind::Confirm);
+        self.begin_queue(ctx.screen, seq)
     }
 
     /// 类别页：左×2 归位「对阵AI类别」→ A 进组别主页。
@@ -501,13 +496,11 @@ impl Ladder {
         self.mark_nav_fired();
         self.hub_try = 0;
         self.hub_round = 0;
-        self.queue_repeats(ActionKind::Left, 2);
-        self.queue.push_back(ActionKind::Confirm);
         self.set_al_phase(AlPhase::Home);
-        match self.queue.pop_front() {
-            Some(a) => StepOutcome::Act(a),
-            None => StepOutcome::Wait,
-        }
+        self.begin_queue(
+            ctx.screen,
+            vec![ActionKind::Left, ActionKind::Left, ActionKind::Confirm],
+        )
     }
 
     /// 组别主页：读组别 → 盲归位开赛。
@@ -593,13 +586,10 @@ impl Ladder {
             "盲归位到前往比赛（左×4+上×6）后开赛（第 {} 次）",
             self.attempts
         ));
-        self.queue_repeats(ActionKind::Left, 4);
-        self.queue_repeats(ActionKind::Up, 6);
-        self.queue.push_back(ActionKind::Confirm);
-        match self.queue.pop_front() {
-            Some(a) => StepOutcome::Act(a),
-            None => StepOutcome::Wait,
-        }
+        let mut seq = vec![ActionKind::Left; 4];
+        seq.extend(std::iter::repeat(ActionKind::Up).take(6));
+        seq.push(ActionKind::Confirm);
+        self.begin_queue(ctx.screen, seq)
     }
 
     /// 从 OCR 读「剩余参赛场次」的数字。
@@ -697,6 +687,11 @@ impl Scenario for Ladder {
         self.post_match.reset();
     }
 
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+        self.post_match.on_action_receipt(action, receipt);
+    }
+
     fn take_effects(&mut self) -> Vec<bot_engine::SideEffect> {
         let mut out = self.post_match.take_effects();
         out.extend(std::mem::take(&mut self.effects));
@@ -735,24 +730,36 @@ impl Scenario for Ladder {
         // 语义正好相反 —— 会在积分涨上去时把会话停掉，而真正的升级还差好几个组别。
 
         if ctx.screen == Screen::InMatch {
+            self.queue.clear();
             self.phase = LadderPhase::InMatch;
             if crate::is_in_match_cutscene_skip(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
-            return StepOutcome::Wait;
+            return StepOutcome::Yield;
+        }
+
+        // 突发弹窗或终场页出现时，立即作废未发完的导航队列。
+        if matches!(
+            ctx.screen,
+            Screen::HasConfirm
+                | Screen::PurchaseDialog
+                | Screen::PaymentConfirmDialog
+                | Screen::KeyMatchDialog
+                | Screen::FullTime
+        ) {
+            self.queue.clear();
         }
 
         // 赛后活动任务页（活动地图）：命中就交出去（正式版 `AiLadderScenario.cs:104`）。
         // 放在队列之前：活动图上一段天梯导航序列（左×6→右×N→A）毫无意义，
         // 发出去只会把光标推到不可控处。
         if let Some(out) = self.step_post_match(ctx) {
+            self.queue.clear();
             return out;
         }
 
-        // 一个 step 只能返回一个动作：多键素材（左×6 + 右×N + A）必须逐拍挤出去。
-        // 队列优先，且放在界面分类之前 —— 序列发到一半时页面已经变了，此时重新分类
-        // 只会把剩下的键丢掉，光标停在半路上。
-        if let Some(action) = self.queue.pop_front() {
+        // 多键序列带页面通行证：只有在来源页未变时才继续吐出；切页或弹窗自动作废。
+        if let Some(action) = self.queue.peek_for(ctx.screen) {
             return StepOutcome::Act(action);
         }
 
@@ -832,7 +839,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         }
     }
 
@@ -867,7 +874,7 @@ mod tests {
         let o = OcrResult::empty();
         let c = ctx(&o, Screen::InMatch, ModuleConfig::default());
         let mut l = Ladder::new(LadderKind::Peak);
-        assert_eq!(l.step(&c), StepOutcome::Wait);
+        assert_eq!(l.step(&c), StepOutcome::Yield);
         assert!(l.in_match());
     }
 

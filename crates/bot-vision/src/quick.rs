@@ -250,8 +250,26 @@ pub fn quick_advance(
 ) -> Option<QuickHit> {
     if let Some(ocr) = ocr {
         if !ocr.words.is_empty() {
-            // ① 弹窗 / 设置面板优先：见到「取消/关闭」或难度/设定窗词，一律交回弹窗阶梯。
-            if popup_has_cancel(ocr) || settings_like(ocr) {
+            // ① 弹窗 / 设置面板 / 周活动导航页优先：
+            // 见到「取消/关闭」、难度设定窗、或明显属于周活动/列表导航页的词时，
+            // 绝不由通用快通道盲按「下一步」，交给业务模块自己决定是进还是退。
+            if popup_has_cancel(ocr)
+                || settings_like(ocr)
+                || [
+                    "挑战清单",
+                    "对阵电脑",
+                    "对阵玩家",
+                    "活动设置",
+                    "比赛活动",
+                    "前往比赛",
+                    "活动详情",
+                    "球队阵容",
+                    "比赛历史",
+                    "主要奖励",
+                ]
+                .iter()
+                .any(|w| ocr.joined_contains(w))
+            {
                 return None;
             }
 
@@ -306,7 +324,18 @@ pub fn in_match_advance(
             return None;
         }
     }
-    // ① 过场提示上的「RT 跳过」优先于一切：它在比赛画面里也能出现（进球回放叠在
+    // 仅赛中明确出现在右下角的下一步可以抢占回放跳过。
+    if ocr.is_some_and(|o| o.words.iter().any(|w| {
+        w.x >= 0.72 && w.y >= 0.80 && (w.text.contains("下一步") || w.text.trim().eq_ignore_ascii_case("next"))
+    })) {
+        return Some(QuickHit {
+            reason: "赛中右下角下一步",
+            note: "优先于回放跳过".into(),
+            hold_ms: 400,
+            use_trigger: false,
+        });
+    }
+    // ① 过场提示上的「RT 跳过」也能出现在比赛画面里（进球回放叠在
     //    HUD 上），而且按错键就整段照播。国服 A 在比赛内不推进任何东西。
     if let Some(ocr) = ocr {
         if let Some(skip) = find_skip_word(ocr) {
@@ -486,6 +515,13 @@ mod tests {
         let o = ocr_words(&[("继续", 0.50, 0.40), ("进入", 0.50, 0.93)]);
         let w = find_bottom_push_word(&o, BOTTOM_PUSH_MIN_Y).expect("应命中底栏");
         assert!(w.contains("进入"), "应取最靠下的一条，实际 {w}");
+    }
+
+    #[test]
+    fn bottom_next_beats_replay_skip_in_match() {
+        let o = ocr_words(&[("下一步", 0.90, 0.94), ("RT跳过", 0.33, 0.92)]);
+        assert!(find_skip_word(&o).is_some());
+        assert!(!in_match_advance(Some(&o), None).unwrap().use_trigger);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 mod right_panel;
 mod preview;
 mod dwm_preview;
+mod ort_ocr;
 mod vision_client;
 mod brain_adapter;
 mod selftest;
@@ -25,6 +26,7 @@ mod real_io;
 mod ui;
 mod moments;
 mod perf;
+mod release_notes;
 mod shell;
 mod pages;
 mod text_fields;
@@ -58,7 +60,7 @@ gpui::actions!(bot_console, [Quit]);
 
 const APP_TITLE: &str = "Ebot-r";
 const APP_SUBTITLE: &str = "自动化控制台";
-const APP_VERSION: &str = "v8.0.2";
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 // ── 下拉候选 ────────────────────────────────────────────────────────────────
 //
@@ -383,14 +385,16 @@ struct ConsoleApp {
     pad_tx: std::sync::mpsc::Sender<(bool, String)>,
     pad_rx: std::sync::mpsc::Receiver<(bool, String)>,
 
-    /// 上一次「检查更新」拿到的结果，供「立即更新」直接开工。
-    ///
-    /// 用 `Arc<Mutex<..>>` 而不是普通字段：检查跑在后台线程里，写完要能被主线程读到；
-    /// 反过来主线程点了「立即更新」也要能取走，取走即清空（一次检查只允许应用一次，
-    /// 防止用户连点导致同一版本下载两遍）。
-    pending_update: std::sync::Arc<std::sync::Mutex<Option<bot_sys::update::UpdateInfo>>>,
+    /// UI 线程保留最近可用版本，关闭弹窗或下载失败后仍可重试。
+    pending_update: Option<bot_sys::update::UpdateInfo>,
+    update_dialog: bool,
+    installed_notes: Option<release_notes::Installed>,
+    release_folds: std::collections::HashSet<usize>,
+    startup_check: bool,
+    check_rx: Option<std::sync::mpsc::Receiver<bot_sys::update::Check>>,
     /// 更新下载/应用是否进行中（守卫连点）。
     update_busy: bool,
+    update_progress: u8,
     /// 更新进度文案（显示在按钮下方）。
     update_status: String,
     /// 更新任务回主线程的通道（进度百分比 + 最终结论文案）。
@@ -440,6 +444,8 @@ struct ConsoleApp {
     hotkey_capture: Option<bool>,
     /// 首次启动挂机但目标服未投放进程代理时的引导弹窗（自动跳转至「手柄后端」页）。
     proxy_guide_modal: Option<ServerRegion>,
+    /// 未检测到对应游戏进程等启动拦截提示弹窗（标题, 说明）。
+    start_blocked_modal: Option<(String, String)>,
     /// 置顶栏 QQ 群号复制成功后的短暂提示截止时刻。
     qq_copied_until: Option<Instant>,
     /// 左键单击右栏日志弹出的「完整日志详情」弹窗。
@@ -627,6 +633,9 @@ impl ConsoleApp {
                 .collect();
         let initial_net_len = bot_sys::servers::seed_servers().len() + loaded_extra.len();
         let mpo_disabled = bot_sys::ultrawide::is_mpo_disabled();
+        let installed_notes = release_notes::startup(
+            &exe_dir, APP_VERSION, std::env::args().any(|a| a == bot_sys::applier::UPDATED_ARG),
+        );
 
         Self {
             mode,
@@ -702,8 +711,14 @@ impl ConsoleApp {
             pad_status_bad: false,
             pad_tx,
             pad_rx,
-            pending_update: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pending_update: None,
+            update_dialog: installed_notes.is_some(),
+            installed_notes,
+            release_folds: Default::default(),
+            startup_check: true,
+            check_rx: None,
             update_busy: false,
+            update_progress: 0,
             update_status: String::new(),
             update_tx,
             update_rx,
@@ -752,6 +767,7 @@ impl ConsoleApp {
             hotkey,
             hotkey_capture: None,
             proxy_guide_modal: None,
+            start_blocked_modal: None,
             qq_copied_until: None,
             log_detail_modal: None,
             log_context_menu: None,
@@ -898,6 +914,7 @@ impl ConsoleApp {
 
         let cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
         let mut found_hwnd = find_game_window_for(Some(module_region));
+        let mut wrong_region_running = false;
         if found_hwnd.is_none() {
             let other = if module_region == ServerRegion::Cn {
                 ServerRegion::Intl
@@ -905,11 +922,7 @@ impl ConsoleApp {
                 ServerRegion::Cn
             };
             if find_game_window_for(Some(other)).is_some() {
-                self.log(format!(
-                    "[Warn] 当前选的是「{}」模块，但检测到正在运行的是「{}」客户端 —— 请切换顶部服务器页签或启动对应游戏客户端",
-                    if module_region == ServerRegion::Cn { "国服" } else { "国际服" },
-                    if other == ServerRegion::Cn { "国服" } else { "国际服" },
-                ));
+                wrong_region_running = true;
             } else if cfg.AutoLaunchGame {
                 self.log("[Info] 未检测到运行中的游戏窗口，正在按配置自动拉起游戏…");
                 self.prematch_launch_game(cx);
@@ -921,6 +934,46 @@ impl ConsoleApp {
                     }
                 }
             }
+        }
+
+        if found_hwnd.is_none() {
+            let want_srv = if module_region == ServerRegion::Cn {
+                "国服"
+            } else {
+                "国际服"
+            };
+            let other_srv = if module_region == ServerRegion::Cn {
+                "国际服"
+            } else {
+                "国服"
+            };
+            let (title, detail) = if wrong_region_running {
+                (
+                    format!("未检测到{want_srv}游戏进程"),
+                    format!(
+                        "当前选择的是「{want_srv}」模块，但检测到正在运行的是「{other_srv}」客户端，已停止本次启动。请切换顶部服务器页签，或先启动{want_srv}游戏后再试。"
+                    ),
+                )
+            } else if cfg.AutoLaunchGame {
+                (
+                    format!("未检测到{want_srv}游戏进程"),
+                    format!(
+                        "未检测到运行中的{want_srv}游戏进程（尝试自动拉起后仍未出现窗口），已停止本次启动。请手动启动{want_srv}游戏后再试。"
+                    ),
+                )
+            } else {
+                (
+                    format!("未检测到{want_srv}游戏进程"),
+                    format!(
+                        "未检测到运行中的{want_srv}游戏进程，已停止本次启动。请先启动{want_srv}游戏（或在设置中开启「自动启动游戏」）后再试。"
+                    ),
+                )
+            };
+            self.log(format!("[Warn] {title}：{detail}"));
+            self.start_blocked_modal = Some((title, detail));
+            let _ = self.runtime.stop();
+            cx.notify();
+            return;
         }
 
         let plan = plan_io(found_hwnd);
@@ -1062,9 +1115,35 @@ impl ConsoleApp {
             changed = true;
         }
 
+        if std::mem::take(&mut self.startup_check) && self.cfg(cx).Update.CheckOnStartup {
+            self.check_update(cx);
+        }
+        if let Some(result) = self.check_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(check) => Some(check),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(bot_sys::update::Check::Error("检查线程已退出".into())),
+        }) {
+            self.check_rx = None;
+            self.update_status = match result {
+                bot_sys::update::Check::Available(info) => {
+                    let message = format!("发现新版本 v{}", info.version);
+                    self.pending_update = Some(info);
+                    message
+                }
+                bot_sys::update::Check::UpToDate(msg) => {
+                    self.pending_update = None;
+                    msg
+                }
+                bot_sys::update::Check::Error(err) => format!("检查更新失败：{err}"),
+            };
+            self.log(self.update_status.clone());
+            changed = true;
+        }
+
         // 更新下载/应用的进度与结论。进度走单独通道，避免每 256 KB 都刷一行日志。
         // 约定：百分比 100 = 结束（成功或失败都已写过日志），255 = 交换完成、本进程该退了。
         while let Ok((pct, text)) = self.update_rx.try_recv() {
+            self.update_progress = pct.min(100);
             self.update_status = text;
             if pct == 255 {
                 // 新版本已经就位并启动了。这里必须自己走正常退出（存配置 → 停引擎 →
@@ -2341,6 +2420,7 @@ impl ConsoleApp {
     /// 这里把「有没有新版本、从哪下、校验值是多少」查清楚写进日志，
     /// 用户点「立即更新」时才有真实信息可依据，而不是一个永远灰色的按钮。
     pub(crate) fn check_update(&mut self, cx: &mut Context<Self>) {
+        if self.check_rx.is_some() || self.update_busy { return; }
         let u = self.cfg(cx).Update;
         let opts = bot_sys::update::CheckOptions {
             repository: if u.Repository.trim().is_empty() {
@@ -2361,71 +2441,23 @@ impl ConsoleApp {
             ),
         };
         let current = APP_VERSION.trim_start_matches('v').to_string();
-        let tx = self.bg_tx.clone();
-        // 检查结果要留给「立即更新」用：下载来源 / 体积 / SHA256 全以这次检查为准，
-        // 不重新查一遍、也不让按钮自己猜。
-        let pending = self.pending_update.clone();
-        self.log(format!(
-            "[Info] 检查更新 → {}（当前 {APP_VERSION}{}）…",
-            opts.repository,
-            if opts.include_prerelease { "，含测试版" } else { "" }
-        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.check_rx = Some(rx);
+        self.update_status = "正在检查更新…".into();
         cx.notify();
         std::thread::spawn(move || {
-            let msg = match bot_sys::update::check(&opts, &current) {
-                bot_sys::update::Check::UpToDate(what) => {
-                    if let Ok(mut slot) = pending.lock() {
-                        *slot = None;
-                    }
-                    format!("[Info] {what}")
-                }
-                bot_sys::update::Check::Available(info) => {
-                    let mb = if info.total_bytes > 0 {
-                        format!("，{:.1} MB", info.total_bytes as f64 / 1_048_576.0)
-                    } else {
-                        String::new()
-                    };
-                    let hash = if info.expected_sha256.is_some() {
-                        "，有 SHA256"
-                    } else {
-                        "，无 SHA256（旧版发版）"
-                    };
-                    let delta_note = if !info.delta_urls.is_empty() && info.delta_bytes > 0 {
-                        format!("，支持差量补丁 {:.1} MB", info.delta_bytes as f64 / 1_048_576.0)
-                    } else {
-                        String::new()
-                    };
-                    let line = format!(
-                        "[Info] 发现新版本 {}（{}{mb}{delta_note}{hash}）· {} 个下载来源",
-                        info.name,
-                        if info.single_executable { "裸 exe" } else { "zip 包" },
-                        info.urls.len()
-                    );
-                    // 检查结果要留着给「立即更新」用：不重新查一遍，也不信任按钮回包里
-                    // 的任何东西 —— 下载来源、体积、SHA256 全部以这次检查为准。
-                    if let Ok(mut slot) = pending.lock() {
-                        *slot = Some(info.clone());
-                    }
-                    line
-                }
-                bot_sys::update::Check::Error(e) => format!("[Error] 检查更新失败：{e}"),
-            };
-            let _ = tx.send(msg);
+            let _ = tx.send(bot_sys::update::check(&opts, &current));
         });
     }
 
     /// 「立即更新」：下载 → 校验 → 原子交换 → 起新实例 → 本进程退出。
-    ///
-    /// 与正式版 `UpdateApplier.ApplyAsync` 同流程，但砍掉差量补丁（Rust 侧的
-    /// `deltapatch` 是给模型包用的，exe 的补丁链还没接）。差量只加速、不承担正确性，
-    /// 少了它最坏就是多下 100 MB。
     pub(crate) fn apply_update(&mut self, cx: &mut Context<Self>) {
-        if self.update_busy {
+        if self.update_busy || self.check_rx.is_some() {
             self.log("[Warn] 更新正在进行，请等它结束");
             cx.notify();
             return;
         }
-        let info = match self.pending_update.lock().ok().and_then(|mut s| s.take()) {
+        let info = match self.pending_update.clone() {
             Some(i) => i,
             None => {
                 // 没先点「检查更新」就直接点「立即更新」：说明用户不知道要先查。
@@ -2437,13 +2469,15 @@ impl ConsoleApp {
         };
 
         self.update_busy = true;
+        self.update_progress = 0;
         self.update_status = format!("准备下载 v{}…", info.version);
         let tx = self.update_tx.clone();
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
                 self.update_busy = false;
-                self.log(format!("[Error] 更新失败：取不到当前 exe 路径（{e}）"));
+                self.update_status = format!("[Error] 更新失败：取不到当前 exe 路径（{e}）");
+                self.log(self.update_status.clone());
                 cx.notify();
                 return;
             }
@@ -5089,6 +5123,10 @@ fn download_and_apply(
     if info.single_executable && !info.delta_urls.is_empty() {
         if let Some(note) = try_delta_update(info, exe_path, &work, expected.as_deref(), tx, launch)
         {
+            // 交换已完成，启动失败也不能再对新版文件做一次全包替换。
+            if launch {
+                launch_installed_update(exe_path, info)?;
+            }
             return Ok(note);
         }
     }
@@ -5173,7 +5211,7 @@ fn download_and_apply(
     let _ = tx.send((99, "交换文件…".to_string()));
     bot_sys::applier::swap_exe(exe_path, &new_exe)?;
     if launch {
-        bot_sys::applier::launch_new_version(exe_path)?;
+        launch_installed_update(exe_path, info)?;
     }
     let _ = std::fs::remove_dir_all(&work);
 
@@ -5307,9 +5345,6 @@ fn try_delta_update(
     if bot_sys::applier::swap_exe(exe_path, &patched_exe).is_err() {
         return None;
     }
-    if launch && bot_sys::applier::launch_new_version(exe_path).is_err() {
-        return None;
-    }
     let _ = std::fs::remove_dir_all(work);
 
     let delta_mb = patch_written as f64 / 1_048_576.0;
@@ -5354,6 +5389,12 @@ fn unzip_to(zip: &std::path::Path, out: &std::path::Path) -> Result<(), String> 
         return Err(format!("解包失败（tar 退出码 {}）：{}", o.status, o.text.trim()));
     }
     Ok(())
+}
+
+fn launch_installed_update(exe: &std::path::Path, info: &bot_sys::update::UpdateInfo) -> Result<(), String> {
+    release_notes::record(exe, info);
+    bot_sys::applier::launch_new_version(exe)
+        .map_err(|e| format!("新版已安装，自动启动失败，请手动重启：{e}"))
 }
 
 /// 在解包目录里找一个 exe：先根级，再一层子目录（老发版包的内层目录不固定）。
@@ -5544,6 +5585,75 @@ impl Render for ConsoleApp {
                                             });
                                         })
                                         .child(ui::btn_primary("立即投放代理到游戏目录")),
+                                ),
+                        ),
+                )
+        });
+
+        let start_blocked_overlay = self.start_blocked_modal.clone().map(|(title, detail)| {
+            let weak_bg = cx.weak_entity();
+            let weak_btn = cx.weak_entity();
+            div()
+                .id("start-blocked-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x000000b8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(move |_, _, cx| {
+                    let _ = weak_bg.update(cx, |me, cx| {
+                        me.start_blocked_modal = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    v_flex()
+                        .id("start-blocked-card")
+                        .w(px(460.))
+                        .max_w(px(500.))
+                        .p(px(20.))
+                        .gap(px(12.))
+                        .rounded(px(ui::R_LG))
+                        .bg(ui::c(ui::BG_CARD))
+                        .border_1()
+                        .border_color(ui::c(ui::WARN))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(ui::tag_pill("无法启动挂机", ui::Tone::Warn))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::c(ui::TEXT_STRONG))
+                                        .child(title.clone()),
+                                ),
+                        )
+                        .child(ui::callout_box(
+                            "原因说明",
+                            ui::Tone::Warn,
+                            title,
+                            detail,
+                        ))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .mt(px(4.))
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id("start-blocked-ok")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_btn.update(cx, |me, cx| {
+                                                me.start_blocked_modal = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_primary("我知道了")),
                                 ),
                         ),
                 )
@@ -5810,8 +5920,10 @@ impl Render for ConsoleApp {
                     ),
             )
             .when_some(modal, |this, m| this.child(m))
+            .when_some(start_blocked_overlay, |this, m| this.child(m))
             .when_some(log_detail_overlay, |this, m| this.child(m))
             .when_some(log_ctx_overlay, |this, m| this.child(m))
+            .when(self.update_dialog, |root| root.child(shell::update_dialog(self, cx)))
     }
 }
 
@@ -6077,6 +6189,8 @@ fn install_panic_hook() {
         // C 侧 1500ms 心跳超时会自己透传，所以这不影响游戏能不能操作，
         // 只是让状态和现实一致（并顺手把 PANIC 置位，让代理立刻松手）。
         let _ = bot_input::proxy::clear_takeover_default();
+        // 同步抢救已开启「后台停靠 / 幽灵隐藏」的游戏窗口，避免进程 abort 闪退后游戏窗口永久透明隐身在后台。
+        let _ = bot_sys::park::try_restore_from_record(&dir);
         // 有控制台时也打一份（`--xxx` 诊断分支跑在终端里，看得到）。
         eprintln!("[panic] {text}");
     }));
@@ -6141,6 +6255,7 @@ const CONSOLE_MODES: &[&str] = &[
     "--padtest",
     "--live",
     "--perf",
+    "--perf-offline",
     "--replay",
     "--paths",
     "--update-check",
@@ -6284,6 +6399,19 @@ fn main() {
         let report = perf::run_full(rounds, det_limit, tier);
         perf::print_report(&report);
         std::process::exit(if report.errors.is_empty() { 0 } else { 1 });
+    }
+
+    if std::env::args().any(|a| a == "--perf-offline") {
+        let rest: Vec<String> = std::env::args()
+            .skip_while(|a| a != "--perf-offline")
+            .skip(1)
+            .collect();
+        let samples: usize = rest.first().and_then(|s| s.parse().ok()).unwrap_or(20);
+        let tier: &str = rest.get(1).map(|s| s.as_str()).unwrap_or("tiny");
+        let det_limit: i32 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ocr_t: usize = rest.get(3).and_then(|s| s.parse().ok()).unwrap_or(vision_client::OCR_THREADS);
+        let yolo_t: usize = rest.get(4).and_then(|s| s.parse().ok()).unwrap_or(vision_client::YOLO_THREADS);
+        std::process::exit(perf::run_offline(samples, tier, det_limit, ocr_t, yolo_t));
     }
 
     if std::env::args().any(|a| a == "--replay") {
@@ -6495,6 +6623,7 @@ fn main() {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(size as i64);
             bot_sys::update::UpdateInfo {
+            published_at: None, prerelease: None, from_github: false,
                 version: "9.9.9-test".into(),
                 name: "stub".into(),
                 urls,
@@ -6530,6 +6659,7 @@ fn main() {
         // 只印体积与哈希，不印完整 URL（里面可能带签名令牌）
         // 保留前两个候选：多候选回卷这件事只有两个以上候选才测得到。
         let info = bot_sys::update::UpdateInfo {
+            published_at: None, prerelease: None, from_github: false,
             urls: info.urls.iter().take(2).cloned().collect(),
             ..info
         };
@@ -6797,15 +6927,27 @@ fn main() {
     // 诊断入口，不会占手柄也不会动游戏窗口，不该被正在跑的界面挡住。
     // 界面本体则必须唯一 —— 两份同时跑会互相覆盖 `pad-restore.txt`，
     // 先退出的那份只恢复自己记的手柄，另一份记的就永久留在禁用态。
-    let _instance = match bot_sys::acquire(bot_sys::MUTEX_NAME) {
-        Ok(lock) => lock,
-        Err(_) => {
-            // 已经有界面在跑：把它叫到前台，然后本进程安静退出。
-            // 用户双击图标的本意是「我要用这个程序」，已经开着的那个就是他要的。
-            bot_sys::activate_existing(&["挂机助手", "Pitch Console"]);
-            std::process::exit(0);
+    let updated = std::env::args().any(|a| a == bot_sys::applier::UPDATED_ARG);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let _instance = loop {
+        match bot_sys::acquire(bot_sys::MUTEX_NAME) {
+            Ok(lock) => break lock,
+            Err(_) if updated && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => {
+                // 已经有界面在跑：把它叫到前台，然后本进程安静退出。
+                // 用户双击图标的本意是「我要用这个程序」，已经开着的那个就是他要的。
+                bot_sys::activate_existing(&["挂机助手", "Pitch Console"]);
+                std::process::exit(0);
+            }
         }
     };
+    if updated {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = bot_sys::applier::finalize_after_update(&exe);
+        }
+    }
 
     // ---- 启动清理：上一版留下的孤儿 + 残留手柄接管状态 ----
     //

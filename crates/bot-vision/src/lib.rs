@@ -29,8 +29,9 @@ pub use ocr::{OcrText, REPLACEMENTS};
 pub use ocr_result::{OcrLine, OcrResult, OcrWord};
 pub use probe::{
     badge_has_content, badge_ratio, blue_advance_ratio, corner_has_content, count_dark_pitch,
-    count_green, count_pitch, has_blue_advance_button, is_mostly_light, mask_dark_ratio,
-    probe_all, ProbeResult,
+    count_green, count_pitch, dhash_distance, has_blue_advance_button, is_mostly_light,
+    mask_dark_ratio, probe_all, probe_all_with_dhash, ui_dhash, ProbeResult,
+    UI_DHASH_STILL_MAX_DIST,
 };
 pub use region::{
     area_factor, count_blue, count_blue_ref, count_gray, count_gray_ref, count_green_area,

@@ -327,6 +327,7 @@ impl LocalEngine {
                 };
                 let mut park_active = false;
                 let mut park_attempted = false;
+                let mut parked_hwnd: isize = 0;
                 // 「GDI + 停靠 = 黑帧」已经触发过，本次运行不再停靠。
                 let mut park_black_disabled = false;
 
@@ -499,11 +500,7 @@ impl LocalEngine {
                     // 节奏：观察结果每变一次发一条（界面切换 + OCR 词数变化），
                     // 不变就不发 —— `OcrIntervalMs=900` 时每 0.9 秒一条会把管道刷满。
                     if let Some(obs) = engine.last_observation() {
-                        let summary = if obs.dets > 0 {
-                            format!("OCR {} 词 / 检测 {} 框", obs.words, obs.dets)
-                        } else {
-                            format!("OCR {} 词", obs.words)
-                        };
+                        let summary = engine.screen_summary();
                         let key = format!("{summary}|{}", obs.evidence);
                         if last_screen_key.as_deref() != Some(key.as_str()) {
                             last_screen_key = Some(key);
@@ -560,14 +557,23 @@ impl LocalEngine {
                     // 一次会话只尝试停靠一次（`start` 失败会打一条原因日志，
                     // 每 100ms 重试只会把日志刷满）；离开 Running 就清掉尝试标记，
                     // 恢复挂机时才有机会重新停靠。
+                    // 同步游戏重启后可能变更的新窗口句柄，避免重启后窗口弹回桌面且存活检查误判旧窗口。
+                    let live_hwnd = engine.active_hwnd();
+                    let cur_hwnd = if live_hwnd != 0 { live_hwnd } else { io.hwnd };
                     let session_live =
                         matches!(engine.session().phase(), bot_engine::SessionPhase::Running);
                     if let Some(p) = parker.as_mut() {
                         if session_live {
-                            if !park_active && !park_attempted && !park_black_disabled {
+                            if park_active && parked_hwnd != 0 && cur_hwnd != parked_hwnd {
+                                p.stop();
+                                park_active = false;
+                                park_attempted = false;
+                            }
+                            if !park_active && !park_attempted && !park_black_disabled && cur_hwnd != 0 {
                                 park_attempted = true;
-                                if p.start(io.hwnd, io.park_watchdog_ms) {
+                                if p.start(cur_hwnd, io.park_watchdog_ms) {
                                     park_active = true;
+                                    parked_hwnd = cur_hwnd;
                                 }
                             }
                         } else {
@@ -576,6 +582,7 @@ impl LocalEngine {
                                 // 把窗口放回原位，别让看门狗继续跟用户抢窗口。
                                 p.stop();
                                 park_active = false;
+                                parked_hwnd = 0;
                             }
                             park_attempted = false;
                         }

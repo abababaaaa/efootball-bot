@@ -13,7 +13,7 @@
 //!   技巧训练（扫描 5 个附加技巧槽蓝色加号，全满自动换下一名）→ 选择随机技巧代币 →
 //!   执行训练课（`UpConfirm`）→ 记录结果技巧名 → 退回列表循环直到设定数量完成。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use bot_core::catalog::ids;
 use bot_engine::decide::{ActionKind, Screen};
@@ -391,7 +391,7 @@ pub fn selected_right_row_text(
             .iter()
             .filter(|wd| wd.x > 0.30 && (wd.y - line.y).abs() < 0.025)
             .collect();
-        ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        ws.sort_by(|a, b| a.x.total_cmp(&b.x));
         let text: String = ws.into_iter().map(|wd| wd.norm().norm().to_string()).collect();
         if !text.is_empty() {
             return Some(text);
@@ -444,9 +444,8 @@ pub fn read_skill_result_name(ocr: &OcrResult) -> Option<String> {
         .filter(|l| l.y > 0.46 && l.y < 0.70 && l.h >= 0.030)
         .filter(|l| !l.text.to_ascii_uppercase().contains("OK") && !l.text.contains("技巧列表"))
         .max_by(|a, b| {
-            a.h.partial_cmp(&b.h)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.w.partial_cmp(&b.w).unwrap_or(std::cmp::Ordering::Equal))
+            a.h.total_cmp(&b.h)
+                .then_with(|| a.w.total_cmp(&b.w))
         })
         .map(|l| l.text.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -463,7 +462,8 @@ pub struct Stud {
     /// 是否已从 `ModuleConfig` 注入过真实配额。
     configured: bool,
     /// 待串行下发的方向键/确认键队列。
-    queue: VecDeque<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
     /// 本拍积压日志副作用。
     effects: Vec<SideEffect>,
     last_stud_screen: StudScreen,
@@ -525,7 +525,8 @@ impl Stud {
             paid: false,
             train_count: 0,
             configured: false,
-            queue: VecDeque::new(),
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
             effects: Vec::new(),
             last_stud_screen: StudScreen::Unknown,
             stall: 0,
@@ -576,8 +577,8 @@ impl Stud {
     }
 
     fn emit_seq(&mut self, seq: &[ActionKind]) -> StepOutcome {
-        self.queue.extend(seq.iter().copied());
-        match self.queue.pop_front() {
+        self.queue.replace_on(self.queue_screen, seq.iter().copied());
+        match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
             None => StepOutcome::Wait,
         }
@@ -1394,6 +1395,10 @@ impl Stud {
 }
 
 impl Scenario for Stud {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+    }
+
     fn id(&self) -> &'static str {
         if self.training {
             ids::INTL_STUD_TRAIN
@@ -1466,9 +1471,10 @@ impl Scenario for Stud {
             return StepOutcome::Done(reason);
         }
 
+        self.queue_screen = ctx.screen;
         self.sync_config(&ctx.config);
 
-        if let Some(a) = self.queue.pop_front() {
+        if let Some(a) = self.queue.peek_for(self.queue_screen) {
             return StepOutcome::Act(a);
         }
 
@@ -1574,6 +1580,17 @@ impl Scenario for Stud {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_retries_head_and_page_change_drops_plan() {
+        let mut m = Stud::new();
+        assert_eq!(m.emit_seq(&[ActionKind::Up, ActionKind::Confirm]), StepOutcome::Act(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Deferred);
+        assert_eq!(m.queue.peek_for(m.queue_screen), Some(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
+        let _ = m.step(&ctx(&ocr(&[]), Screen::HasConfirm));
+        assert!(m.queue.is_empty());
+    }
+
     use super::*;
     use bot_vision::OcrWord;
 
@@ -1595,7 +1612,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         }
     }
 
@@ -1684,7 +1701,7 @@ mod tests {
 
         let mut buy = Stud::new();
         let mut buy_seq = vec![buy.step(&c)];
-        while let Some(a) = buy.queue.pop_front() {
+        while let Some(a) = buy.queue.peek_for(buy.queue_screen) {
             buy_seq.push(StepOutcome::Act(a));
         }
         // 购买：Down×2 + Left×6 + Right×2 + Confirm = 11 步
@@ -1692,7 +1709,7 @@ mod tests {
 
         let mut train = Stud::training();
         let mut train_seq = vec![train.step(&c)];
-        while let Some(a) = train.queue.pop_front() {
+        while let Some(a) = train.queue.peek_for(train.queue_screen) {
             train_seq.push(StepOutcome::Act(a));
         }
         // 培训：Down×2 + Left×6 + Right×1 + Confirm = 10 步
@@ -1787,7 +1804,7 @@ mod tests {
             matches_done: 1,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         };
         let mut s = Stud::new();
         assert!(matches!(s.step(&c), StepOutcome::Done(_)));

@@ -103,11 +103,6 @@ fn compress_embedded_assets() {
     }
     code.push_str("];\n\n");
 
-    let (vision_len, vision_file) = pack("vision-svc.exe", "vision_svc");
-    code.push_str(&format!(
-        "pub const EMBEDDED_VISION_EXE: EmbeddedAsset = EmbeddedAsset {{ rel: \"vision-svc.exe\", raw_len: {vision_len}u64, compressed: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded/{vision_file}\")) }};\n\n"
-    ));
-
     let (ort_len, ort_file) = pack("onnxruntime.dll", "onnxruntime_dll");
     code.push_str(&format!(
         "pub const EMBEDDED_ORT_DLL: EmbeddedAsset = EmbeddedAsset {{ rel: \"onnxruntime.dll\", raw_len: {ort_len}u64, compressed: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded/{ort_file}\")) }};\n"

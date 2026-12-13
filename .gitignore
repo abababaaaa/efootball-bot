@@ -18,3 +18,5 @@ debug_frames/
 dump_*.png
 dump_crop*.png
 _scratch/
+dataset_work/
+*.pt

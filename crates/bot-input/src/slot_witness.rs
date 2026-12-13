@@ -165,6 +165,11 @@ pub fn ensure_virtual_pad_in_slot0(
         };
     }
 
+    verify_connected_pad(io, true)
+}
+
+/// 虚拟手柄已连接。即使不允许禁用实体设备，也要验证玩家 1 归属。
+pub fn verify_connected_pad(io: &mut dyn SlotIo, allow_hide: bool) -> YieldReport {
     let mut r = io.witness();
     if !r.virtual_in_slot0 {
         // 上电后系统/驱动可能还在枚举新槽位，宽限 400ms 复核一次，
@@ -178,6 +183,14 @@ pub fn ensure_virtual_pad_in_slot0(
         return YieldReport {
             outcome: YieldOutcome::Ready,
             message: String::new(),
+            last: r,
+        };
+    }
+
+    if !allow_hide {
+        return YieldReport {
+            outcome: YieldOutcome::AbortAskUser,
+            message: format!("未能确认虚拟手柄为玩家 1，未禁用真实手柄。{line}"),
             last: r,
         };
     }
@@ -411,6 +424,21 @@ mod tests {
         assert_eq!(b.outcome, YieldOutcome::NoPadMode);
         // 一次探测、一次禁用都没有
         assert!(fake.calls.is_empty(), "calls = {:?}", fake.calls);
+    }
+
+    #[test]
+    fn verify_without_device_changes() {
+        for ours in [true, false] {
+            let mut fake = Fake::new(vec![wr(true, false), wr(true, ours)]);
+            let report = verify_connected_pad(&mut fake, false);
+            if ours {
+                assert_eq!(report.outcome, YieldOutcome::Ready);
+            } else {
+                assert_eq!(report.outcome, YieldOutcome::AbortAskUser);
+                assert!(!report.message.is_empty());
+            }
+            assert!(!fake.calls.iter().any(|c| c == "hide" || c == "reconnect"));
+        }
     }
 
     #[test]

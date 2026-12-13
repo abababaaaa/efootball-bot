@@ -25,6 +25,7 @@ use bot_core::BotModule;
 use bot_engine::decide::{ActionKind, Screen};
 use bot_vision::{OcrResult, OcrText};
 
+pub mod guarded_queue;
 pub mod home_guide;
 pub mod steplog;
 pub mod myleague;
@@ -54,11 +55,14 @@ pub mod weekly_brain;
 pub mod cn_weekly;
 pub mod registry;
 
+pub use guarded_queue::GuardedQueue;
 pub use registry::{create, names, scenario_for};
 
 /// 一轮执行的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepOutcome {
+    /// 明确允许引擎处理推进提示，Wait 则保留控制权。
+    Yield,
     /// 发一个手柄动作，然后继续。
     Act(ActionKind),
     /// 什么都不做，等下一帧。
@@ -94,8 +98,46 @@ pub struct ModuleContext<'a> {
     ///
     /// 测试里给 `None` 即可：探针在无帧时会自然落到页面兜底档。
     pub frame: Option<(&'a [u8], u32, u32)>,
+    /// 本帧 YOLO 检测出的具体元素框（按钮、弹窗框、焦点框、绿勾、锁图标、红点等）。
+    pub dets: &'a [bot_engine::DetBox],
     /// 模块自己的配置（不同模块字段不同，用统一快照）。
     pub config: ModuleConfig,
+}
+
+impl<'a> ModuleContext<'a> {
+    /// 遍历本帧指定类别的全部检测框。
+    pub fn dets_of(&self, class: bot_engine::DetClass) -> impl Iterator<Item = &bot_engine::DetBox> {
+        self.dets.iter().filter(move |d| d.class == class)
+    }
+
+    /// 返回本帧指定类别置信度最高的一个检测框。
+    pub fn best_det(&self, class: bot_engine::DetClass) -> Option<&bot_engine::DetBox> {
+        self.dets_of(class)
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+    }
+
+    /// 本帧是否存在指定类别的检测框。
+    pub fn has_det(&self, class: bot_engine::DetClass) -> bool {
+        self.dets.iter().any(|d| d.class == class)
+    }
+
+    /// 查找中心落在归一化矩形 `[x0..=x1, y0..=y1]` 内、置信度最高的指定类别检测框。
+    pub fn det_in_region(
+        &self,
+        class: bot_engine::DetClass,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    ) -> Option<&bot_engine::DetBox> {
+        self.dets_of(class)
+            .filter(|d| {
+                let cx = d.cx();
+                let cy = d.cy();
+                cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
+            })
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+    }
 }
 
 /// 模块配置快照。字段与 `AppConfig` 的模块段一一对应。
@@ -164,6 +206,9 @@ pub trait Scenario {
 
     /// 复位（游戏重启后由引擎调用）。
     fn reset(&mut self);
+
+    /// 引擎完成本拍动作执行后的回执通知（两阶段动作回执）。
+    fn on_action_receipt(&mut self, _action: ActionKind, _receipt: bot_engine::ActionReceipt) {}
 
     /// 游戏进程重启后的回调（如「只打关键比赛」杀进程重启后）。默认退回 [`Scenario::reset`]。
     fn on_game_restarted(&mut self, _success: bool) {
@@ -427,7 +472,7 @@ pub fn advance(ctx: &ModuleContext<'_>) -> StepOutcome {
     const ADVANCE_WORDS: [&str; 8] = [
         "跳过", "略過", "继续", "繼續", "下一步", "确定", "確定", "关闭",
     ];
-    if ctx.ocr.contains_any(&ADVANCE_WORDS) {
+    if ctx.screen != Screen::Unknown && ctx.ocr.contains_any(&ADVANCE_WORDS) {
         return StepOutcome::Act(ActionKind::Confirm);
     }
 
@@ -546,7 +591,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         }
     }
 
@@ -555,6 +600,7 @@ mod tests {
         // Popup 分类但没有确认类词：可能是纯提示弹窗（「正在连接」），
         // 也可能是付款确认 —— 没读到按钮词就不按。
         let ocr = OcrResult::empty();
+        assert_eq!(advance(&ctx(&ocr, Screen::Unknown)), StepOutcome::Wait);
         let c = ctx(&ocr, Screen::HasConfirm);
         assert_eq!(
             advance(&c),
@@ -579,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_advance_word_triggers_on_any_screen() {
+    fn advance_word_requires_known_screen() {
         // 「跳过」是内容层面的明确指令 —— 页面上写着「跳过横幅」，
         // 那按确认就是对的，不需要额外的形态分类佐证。
         let mut ocr = OcrResult::default();
@@ -676,5 +722,50 @@ mod tests {
     fn difficulty_missing_returns_none() {
         let ocr = OcrResult::empty();
         assert_eq!(read_difficulty(&ocr), None);
+    }
+
+    #[test]
+    fn module_context_queries_yolo_det_boxes() {
+        use bot_engine::{DetBox, DetClass};
+        let ocr = OcrResult::empty();
+        let dets = [
+            DetBox {
+                class: DetClass::DialogBox,
+                score: 0.92,
+                x: 0.20,
+                y: 0.15,
+                w: 0.60,
+                h: 0.70,
+            },
+            DetBox {
+                class: DetClass::BtnConfirm,
+                score: 0.85,
+                x: 0.40,
+                y: 0.70,
+                w: 0.20,
+                h: 0.08,
+            },
+            DetBox {
+                class: DetClass::BtnConfirm,
+                score: 0.95,
+                x: 0.80,
+                y: 0.88,
+                w: 0.15,
+                h: 0.08,
+            },
+        ];
+        let mut c = ctx(&ocr, Screen::HasConfirm);
+        c.dets = &dets;
+        assert!(c.has_det(DetClass::DialogBox));
+        assert!(!c.has_det(DetClass::LockIcon));
+        assert_eq!(c.best_det(DetClass::BtnConfirm).unwrap().score, 0.95);
+        let center_btn = c
+            .det_in_region(DetClass::BtnConfirm, 0.30, 0.60, 0.70, 0.85)
+            .expect("居中确认按钮应命中");
+        assert_eq!(center_btn.score, 0.85);
+        assert!(c
+            .best_det(DetClass::DialogBox)
+            .unwrap()
+            .contains_point(center_btn.cx(), center_btn.cy()));
     }
 }

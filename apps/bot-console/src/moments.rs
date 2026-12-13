@@ -445,7 +445,10 @@ mod tests {
         assert_eq!(RAIL & 0xff, 0x21);
         assert_eq!(LINE & 0xff, 0x17);
         assert_eq!(ACCENT_SOFT & 0xff, 0x17);
-        assert_eq!(ACCENT, INK);
+        // 当前主题将操作强调色与正文色分开，保留绿色开关与深色文字。
+        assert_eq!(ACCENT, 0x22c55e);
+        assert_eq!(ON_ACCENT, 0x05130a);
+        assert_ne!(ACCENT, INK);
     }
 
     #[test]

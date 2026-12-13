@@ -552,6 +552,8 @@ fn is_our_process(name: &str) -> bool {
         || n.contains("pitchconsole")
         || n.contains("bot-console")
         || n.contains("bot_console")
+        || n.contains("ebot-r")
+        || n.contains("ebot_r")
 }
 
 /// 读进程映像名（含扩展名）。进程不存在 / 无权访问 → `None`。

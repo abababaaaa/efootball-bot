@@ -206,6 +206,28 @@ pub fn has_top_tabs(ocr: &crate::ocr_result::OcrResult) -> bool {
     top.contains("推荐") && top.contains("签约") && top.contains("商店")
 }
 
+pub const CN_MATCH_TAB: (f64, f64) = (494.0 / 1280.0, 56.0 / 720.0);
+
+pub fn cn_tab_x(index: usize) -> f64 {
+    (348.0 + index as f64 * 146.0) / 1280.0
+}
+
+/// 至少三个不同的标题在各自的槽位中，过滤正文中的同名词。
+pub fn has_cn_home_bar<'a>(words: impl Iterator<Item = (&'a str, f64, f64)>) -> bool {
+    let mut hits = 0u8;
+    for (text, x, y) in words {
+        if (y - CN_MATCH_TAB.1).abs() < 0.035 {
+            let label = text.replace(' ', "");
+            if let Some(i) = ["推荐", "比赛", "俱乐部", "签约", "商店"].iter().position(|s| *s == label) {
+                if (x - cn_tab_x(i)).abs() < 0.045 {
+                    hits |= 1 << i;
+                }
+            }
+        }
+    }
+    hits.count_ones() >= 3
+}
+
 /// 区域内亮度中位数（3px 步进）。用中位数抗文字/图标干扰，
 /// 用于「聚焦白卡 vs 未聚焦深灰卡」这类整体明暗判别。
 pub fn median_luma(bgra: &[u8], w: u32, h: u32, x0: f64, x1: f64, y0: f64, y1: f64) -> i32 {

@@ -52,6 +52,10 @@ pub struct DeltaEntry {
 /// 主源清单（CI 发版时写进桶里）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Manifest {
+    pub history: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub published_at: Option<String>,
+    pub prerelease: Option<bool>,
     pub version: String,
     pub size: i64,
     pub sha256: Option<String>,
@@ -75,6 +79,9 @@ pub enum Check {
 /// 一个新版本的全部信息，够「立即更新」直接开工。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateInfo {
+    pub published_at: Option<String>,
+    pub prerelease: Option<bool>,
+    pub from_github: bool,
     pub version: String,
     pub name: String,
     /// 同一份字节的多个来源，任一成功即可（**不是**分卷拼接）。
@@ -230,6 +237,13 @@ pub fn parse_manifest(text: &str) -> Option<Manifest> {
         }
     }
     Some(Manifest {
+        history: v.get("history").and_then(|x| x.as_array()).into_iter().flatten()
+            .filter_map(|r| Some((r.get("version")?.as_str()?.to_owned(),
+                                  r.get("body")?.as_str()?.to_owned())))
+            .collect(),
+        body: v.get("body").and_then(|x| x.as_str()).map(str::to_owned),
+        published_at: v.get("published_at").and_then(|x| x.as_str()).map(str::to_owned),
+        prerelease: v.get("prerelease").and_then(|x| x.as_bool()),
         version,
         size,
         sha256,
@@ -585,7 +599,10 @@ fn check_primary(options: &CheckOptions, current: &str) -> Option<Check> {
             options.default_mirror.as_deref(),
         ),
         total_bytes: manifest.size,
-        body: None,
+        body: release_range(&manifest.version, current, manifest.body, manifest.history),
+        published_at: manifest.published_at,
+        prerelease: manifest.prerelease,
+        from_github: false,
         single_executable: file.to_ascii_lowercase().ends_with(".exe"),
         expected_sha256: manifest.sha256,
         delta_urls,
@@ -594,6 +611,25 @@ fn check_primary(options: &CheckOptions, current: &str) -> Option<Check> {
         delta_from_sha256,
         version: manifest.version,
     }))
+}
+
+/// 清单按版本降序排列。只展示从已安装版本到本次目标之间的更新。
+fn release_range(
+    target: &str,
+    current: &str,
+    body: Option<String>,
+    history: Vec<(String, String)>,
+) -> Option<String> {
+    let mut text = String::new();
+    for (v, notes) in history {
+        if is_newer(target, &v) && is_newer(&v, current) && !notes.trim().is_empty() {
+            text.push_str(&format!("\n\n## v{v}\n{notes}"));
+        }
+    }
+    if text.is_empty() {
+        return body;
+    }
+    Some(format!("## v{target}\n{}{text}", body.unwrap_or_default()))
 }
 
 /// 兜底源：GitHub Releases API。
@@ -721,6 +757,9 @@ fn check_github(options: &CheckOptions, current: &str) -> Check {
     };
 
     Check::Available(UpdateInfo {
+        published_at: Some(best_at),
+        prerelease: rel.get("prerelease").and_then(|x| x.as_bool()),
+        from_github: true,
         version: tag_clean.to_string(),
         name: name.to_string(),
         urls: build_download_urls(
@@ -778,6 +817,12 @@ mod tests {
         assert!(m.sha256.as_deref().unwrap().starts_with("aa11bb22"));
 
         // 老清单：没有 File、没有 Sha256
+        let rich = parse_manifest(r#"{"version":"8.0.3","body":"修复更新","published_at":"2026-12-13","prerelease":false,"history":[{"version":"8.0.3","body":"重复"},{"version":"8.0.2","body":"中间版本"},{"version":"8.0.1","body":"已安装"}]}"#).unwrap();
+        assert_eq!(release_range(&rich.version, "8.0.1", rich.body.clone(), rich.history),
+            Some("## v8.0.3\n修复更新\n\n## v8.0.2\n中间版本".to_owned()));
+        assert_eq!(rich.body.as_deref(), Some("修复更新"));
+        assert_eq!(rich.published_at.as_deref(), Some("2026-12-13"));
+        assert_eq!(rich.prerelease, Some(false));
         let old = parse_manifest(r#"{"Version":"2.0.5","Size":9}"#).expect("旧清单也要能读");
         assert!(old.file.is_none());
         assert!(old.sha256.is_none());

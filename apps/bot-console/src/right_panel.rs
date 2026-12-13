@@ -343,7 +343,10 @@ fn render_preview(data: &RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl I
                         .bg(ui::c(ui::PREVIEW_BG))
                         .text_size(px(11.))
                         .text_color(ui::c(ui::TEXT_MUTED))
-                        .child(format!("当前画面: {}", data.screen_label)),
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(data.screen_label.to_owned()),
                 ),
         )
 

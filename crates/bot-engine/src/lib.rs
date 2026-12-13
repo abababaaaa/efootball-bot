@@ -17,7 +17,9 @@
 
 pub mod classify;
 pub mod decide;
+pub mod flow;
 pub mod liveness;
+pub mod navigation;
 pub mod perf;
 pub mod reconnect;
 pub mod session;
@@ -27,6 +29,7 @@ pub use classify::{
     classify, Classified, ClassifyContext, DetCounts, ProbeInput, Thresholds as ClassifyThresholds,
 };
 pub use decide::{ActionKind, Decision, PopupAction, PopupProbe, QuickHint, Screen};
+pub use flow::{plan as plan_flow, FlowLocator, FlowPlan, FlowUpdate};
 pub use liveness::{LivenessVerdict, LivenessWatch};
 pub use perf::{IoTiming, PerfTrace};
 pub use reconnect::{ReconnectAction, ReconnectProbe, ReconnectVerdict, ReconnectWatch};
@@ -64,6 +67,8 @@ const FLICK_HOLD_MS: u32 = 160;
 pub trait EngineIo {
     /// 抓一帧并识别，返回当前界面与证据。
     fn observe(&mut self) -> anyhow::Result<Observation>;
+    /// 下一轮用完整画面复核可疑跳转，不直接重复缓存分类。
+    fn refresh_navigation(&mut self) {}
     /// 执行一个手柄动作。`hold_ms` 是该键的保持时长。
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()>;
     /// 写一条运行日志。
@@ -105,6 +110,11 @@ pub trait EngineIo {
     /// ② 主循环里判断「GDI 兜底 + 后台停靠 = 黑帧」这个组合要不要放弃停靠。
     fn last_frame_blind(&self) -> bool {
         false
+    }
+
+    /// 当前绑定的游戏窗口句柄（游戏自动重启后会切换为新窗口句柄）。
+    fn active_hwnd(&self) -> isize {
+        0
     }
 
     /// 当前抓帧后端是不是 GDI PrintWindow 兜底。
@@ -189,6 +199,14 @@ pub trait EngineIo {
         Ok(())
     }
 
+    /// 动作后闭环验证：刚发过键/点击后，目标 UI 区域是否已「变化并稳定」。
+    ///
+    /// 返回 `Some(true)` 表示画面已切好、引擎可以跳过剩余的固定节拍立刻重读（每次动作仅触发一次）；
+    /// 默认 `None`：不支持的 IO（测试/演练）保持原有固定节拍，行为零变化。
+    fn ui_settled_after_action(&mut self) -> Option<bool> {
+        None
+    }
+
     /// 上一拍 `observe()` 内部的分段耗时（取帧 / 指纹 / OCR / YOLO）。
     ///
     /// 返回 `None` 表示「这个 IO 不统计」（测试 / 演练）：此时引擎的分段统计
@@ -243,6 +261,11 @@ pub trait EngineIo {
         Ok(())
     }
 
+    /// 本帧最新的 YOLO 检测框列表（归一化坐标）；未启用 YOLO 或测试 IO 默认返回空切片。
+    fn det_boxes(&self) -> &[DetBox] {
+        &[]
+    }
+
     /// 杀掉当前游戏进程并重新拉起（用于「只打关键比赛」跳过普通比赛）。
     ///
     /// 返回 `Ok(true)` 表示已成功定位到重启后的新游戏窗口并重新绑定捕获；
@@ -273,6 +296,89 @@ pub struct OcrSnapshotWord {
     pub h: f64,
 }
 
+/// YOLO 12 类视觉检测目标（编号严格对应 `assets/models/yolo/classes.txt`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum DetClass {
+    PlayerCard = 0,
+    BtnBack = 1,
+    BtnConfirm = 2,
+    CoinBar = 3,
+    MainMenu = 4,
+    ItemRow = 5,
+    FocusRing = 6,
+    CheckMark = 7,
+    LockIcon = 8,
+    RedDot = 9,
+    DialogBox = 10,
+    KeyPrompt = 11,
+}
+
+impl DetClass {
+    pub fn from_id(id: usize) -> Option<Self> {
+        match id {
+            0 => Some(Self::PlayerCard),
+            1 => Some(Self::BtnBack),
+            2 => Some(Self::BtnConfirm),
+            3 => Some(Self::CoinBar),
+            4 => Some(Self::MainMenu),
+            5 => Some(Self::ItemRow),
+            6 => Some(Self::FocusRing),
+            7 => Some(Self::CheckMark),
+            8 => Some(Self::LockIcon),
+            9 => Some(Self::RedDot),
+            10 => Some(Self::DialogBox),
+            11 => Some(Self::KeyPrompt),
+            _ => None,
+        }
+    }
+}
+
+/// 单个 YOLO 检测框（归一化左上角坐标 `(x, y)` + 宽高 `(w, h)` + 置信度 `score`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetBox {
+    pub class: DetClass,
+    pub score: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl DetBox {
+    /// 框中心 X（0.0..=1.0）。
+    pub fn cx(&self) -> f32 {
+        self.x + self.w * 0.5
+    }
+
+    /// 框中心 Y（0.0..=1.0）。
+    pub fn cy(&self) -> f32 {
+        self.y + self.h * 0.5
+    }
+
+    /// 判断归一化点 `(px, py)` 是否落在本框内。
+    pub fn contains_point(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+/// 引擎对模块本拍提交动作的执行回执（两阶段动作回执）。
+///
+/// 模块在 `step()` 里不应假设动作已经发出；只有收到 `Sent` 才真正消费队列或推进状态，
+/// 收到 `Deferred`（处于防连点重发窗口内）或 `Failed`（底层发送失败）时应保留待发动作，
+/// 收到 `Invalidated`（被突发弹窗或更高优先级规则接管）时应作废旧队列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionReceipt {
+    /// 已真实送出到底层输入并成功返回。
+    Sent,
+    /// 本拍因防连点重发窗口未到被引擎暂缓，未送出。
+    Deferred,
+    /// 底层发送失败，未送出。
+    Failed,
+    /// 本拍动作被更高优先级规则（如突发弹窗、副作用接管）覆盖/作废。
+    Invalidated,
+}
+
 /// 模块状态机的跨 crate 契约。
 ///
 /// 与 `bot_modules::Scenario` 同形，但定义在这里是为了不让引擎依赖 `bot-modules`
@@ -285,6 +391,9 @@ pub trait ModuleBrain {
     fn in_match(&self) -> bool;
     /// 复位（游戏重启时）。
     fn reset(&mut self);
+
+    /// 引擎完成本拍动作执行后的回执通知。
+    fn on_action_receipt(&mut self, _action: ActionKind, _receipt: ActionReceipt) {}
 
     /// 游戏重启完成回调（`success` 表示是否已绑上新窗口）。
     fn on_game_restarted(&mut self, _success: bool) {
@@ -361,11 +470,15 @@ pub struct ModuleFrame<'a> {
     /// 供模块跑像素探针（国服赛后「球员评价」页的白卡没有可 OCR 的按钮文字，
     /// 只能靠 `bot_vision::locate_result_card` 在像素上找卡）。
     pub frame: Option<(&'a [u8], u32, u32)>,
+    /// 本帧 YOLO 检测到的具体元素框列表（按钮、弹窗框、焦点框、绿勾、锁图标、红点等）。
+    pub dets: &'a [DetBox],
 }
 
 /// 模块状态机的输出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModuleStep {
+    /// 允许本拍使用比赛挂机节奏。
+    Yield,
     Act(ActionKind),
     Wait,
     Done(String),
@@ -410,6 +523,12 @@ pub struct Observation {
     /// 引擎在 `blind` 为真时**整拍挂起**：不发键、不点鼠标、不推进场次状态机。
     /// 判定放在 IO 侧（只有抓帧器知道像素到底黑不黑），引擎只负责遵守。
     pub blind: bool,
+    /// 暂停本拍所有操作，保留最近确认的位置和待验证动作。
+    pub hold: Option<&'static str>,
+    /// 单调递增的画面编号（0 表示无编号测试帧），用于追踪跨帧同步。
+    pub frame_seq: u64,
+    /// 本帧分类结果是否来自弱兜底规则（如角区兜底 / 单返回图标兜底）。
+    pub weak_fallback: bool,
 }
 
 /// 引擎主循环的返回值。
@@ -630,6 +749,9 @@ pub struct Engine<I: EngineIo> {
     config: EngineConfig,
     started: Option<Instant>,
     last_observe_ms: u64,
+    /// 流程定位器：对逐帧分类做时序平滑，给出「当前流程位置」，未确认的跳转不推进场次和模块队列。
+    flow: flow::FlowLocator,
+    navigation: navigation::Progress,
     /// 上一次发出的动作与当时的界面（用于抑制重复发键）。
     last_action: ActionKind,
     last_screen: Screen,
@@ -668,6 +790,7 @@ pub struct Engine<I: EngineIo> {
     /// 上次打「捕获画面全黑」告警的时刻（30 秒节流）。
     ///
     /// 黑帧会连续几十拍，不节流会把日志刷满、把真正的原因挤出可见范围。
+    hold_since: Option<u64>,
     last_black_log_ms: Option<u64>,
     /// 掉线重连弹窗的三档判定器（对应正式版 `PopupBrain.ReconnectWatch`）。
     reconnect: ReconnectWatch,
@@ -739,6 +862,7 @@ impl<I: EngineIo> Engine<I> {
             brain: None,
             brain_factory: None,
             halted: false,
+            hold_since: None,
             last_black_log_ms: None,
             reconnect: ReconnectWatch::new(),
             last_reconnect_ms: None,
@@ -753,6 +877,8 @@ impl<I: EngineIo> Engine<I> {
             last_perf_log_ms: None,
             action_ms: 0.0,
             last_observation: None,
+            flow: flow::FlowLocator::new(),
+            navigation: Default::default(),
             flow_diag: FlowDiag::default(),
         }
     }
@@ -760,6 +886,14 @@ impl<I: EngineIo> Engine<I> {
     /// 挂上模块状态机。装上之后，决策由模块负责，`decide` 只作为兜底。
     pub fn set_brain(&mut self, brain: Box<dyn ModuleBrain>) {
         self.brain = Some(brain);
+        self.reset_navigation();
+    }
+
+    fn reset_navigation(&mut self) {
+        self.hold_since = None;
+        self.flow.reset();
+        self.navigation = Default::default();
+        self.flow_diag.reset();
     }
 
     /// 注入「按模块 id 造状态机」的工厂（接力用）。
@@ -815,7 +949,7 @@ impl<I: EngineIo> Engine<I> {
         self.perf.reset();
         self.last_perf_log_ms = None;
         self.action_ms = 0.0;
-        self.flow_diag.reset();
+        self.reset_navigation();
         self.io.log(
             "Info",
             &format!("会话启动：{} · {} · {:?}", module_id, self.config.capture, self.config.pad_backend),
@@ -828,7 +962,9 @@ impl<I: EngineIo> Engine<I> {
     }
 
     pub fn resume(&mut self) -> Result<(), String> {
-        self.session.resume()
+        self.session.resume()?;
+        self.reset_navigation();
+        Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
@@ -860,7 +996,7 @@ impl<I: EngineIo> Engine<I> {
             self.perf.reset();
             self.last_perf_log_ms = None;
             self.action_ms = 0.0;
-            self.flow_diag.reset();
+            self.reset_navigation();
             self.io.log("Info", "会话已停止");
         }
         result
@@ -931,7 +1067,9 @@ impl<I: EngineIo> Engine<I> {
         // 单步不吃节流——用户点了按钮就立刻要看到这一拍的结果。
         let now = self.io.now_ms();
         if !force {
-            let interval = if self.session.in_match() {
+            let interval = if self.flow.awaiting_confirmation() {
+                self.config.ocr_interval_ms.min(240)
+            } else if self.session.in_match() {
                 self.config.ocr_interval_in_match_ms
             } else if self.last_action.is_direction() {
                 // 多步方向键导航序列（如主页 10 键归位）放宽至 250ms/步，避免 1 键/秒拖满 10 秒并触发页面超时
@@ -940,7 +1078,13 @@ impl<I: EngineIo> Engine<I> {
                 self.config.ocr_interval_ms
             };
             if now.saturating_sub(self.last_observe_ms) < interval {
-                return LoopOutcome::Continue;
+                // 非比赛页面变化并稳定后提前回读。
+                let early = now.saturating_sub(self.last_observe_ms) >= 150
+                    && !self.session.in_match()
+                    && self.io.ui_settled_after_action() == Some(true);
+                if !early {
+                    return LoopOutcome::Continue;
+                }
             }
         }
         self.last_observe_ms = now;
@@ -960,6 +1104,21 @@ impl<I: EngineIo> Engine<I> {
         // 留着给 GUI 的「感知」行。放在 blind 判定**之前**：
         // 黑帧本身也是有用信息（「全黑帧，已暂停」），不该在界面上什么都不显示。
         self.last_observation = Some(observation.clone());
+        if let Some(reason) = observation.hold {
+            self.flow.interrupt();
+            if self.hold_since.is_none() {
+                self.io.log("Debug", &format!("[复核] {reason}，暂停输入"));
+            }
+            let since = *self.hold_since.get_or_insert(now);
+            if now.saturating_sub(since) >= 45_000 {
+                self.io.capture_frame("perception-timeout", reason);
+                let _ = self.session.stop();
+                self.halted = true;
+                return LoopOutcome::Completed(format!("{reason}，45 秒未能复核，已停止操作"));
+            }
+            return LoopOutcome::Continue;
+        }
+        self.hold_since = None;
 
         // 盲操作防护：捕获产出全黑帧 → 感知全盲，这一拍**什么都不做**。
         //
@@ -972,6 +1131,7 @@ impl<I: EngineIo> Engine<I> {
         // 喂给 `MatchTracker` 会让它误判「回到菜单」而关掉本场，场次跟着乱；
         // ② 不推进节流窗口之外的东西 —— 直接 return Continue，下一拍重新抓帧。
         if observation.blind {
+            self.flow.interrupt();
             if self.last_black_log_ms.map_or(true, |t| now.saturating_sub(t) >= 30_000) {
                 self.last_black_log_ms = Some(now);
                 self.io.log("Warn", "画面全黑：已暂停操作，等待恢复（勿最小化游戏）");
@@ -1096,6 +1256,56 @@ impl<I: EngineIo> Engine<I> {
             }
         }
 
+        let module = self.session.module_id().unwrap_or_default();
+        let page = observation.screen;
+        let weak = observation.weak_fallback
+            || (page == Screen::InMatch && observation.evidence.contains("角区兜底"))
+            || (page == Screen::LeaguePage && observation.evidence.contains("btn_back 兜底"));
+        let location = self.flow.observe_structured(page, weak, now);
+        if location.suppressed && module != bot_core::catalog::ids::INTL_TRAIN_FRAMES {
+            // 不用旧位置代替新画面发键，也不把未经确认的菜单送进比赛记账。
+            let since = *self.navigation.uncertain_since.get_or_insert(now);
+            if now.saturating_sub(since) >= 15_000 {
+                self.io.capture_frame("nav-unstable", "页面连续跳变，无法确认位置");
+                let _ = self.session.stop();
+                self.halted = true;
+                return LoopOutcome::Completed("页面持续跳变 15 秒，已停止操作".into());
+            }
+            self.io.refresh_navigation();
+            self.io.log("Debug", &format!("[导航] {} → {}，暂停发键并复核全图",
+                location.position.label(), page.label()));
+            return LoopOutcome::Continue;
+        }
+        if self.navigation.expected.is_none() || !matches!(page, Screen::Loading | Screen::Unknown) {
+            self.navigation.uncertain_since = None;
+        }
+        for event in self.navigation.readback(page, now) { self.io.log("Debug", &event); }
+        if !matches!(page, Screen::Loading | Screen::Unknown) && (location.changed || self.navigation.expected == Some(page)) {
+            if let Some(hit) = self.navigation.arrived(page) {
+                self.io.log("Debug", &format!("[导航] {}：{}", if hit { "到达下一页" } else { "落点变化，重新规划" }, page.label()));
+            }
+        }
+        let can_prompt = module != bot_core::catalog::ids::INTL_TRAIN_FRAMES;
+        let route = navigation::route(module, page, observation.words == 0 && observation.dets == 0, self.brain.is_some());
+
+        if self.navigation.expected.is_some() && matches!(page, Screen::Unknown | Screen::Loading) {
+            let since = *self.navigation.uncertain_since.get_or_insert(now);
+            if now.saturating_sub(since) < 3000 {
+                self.io.refresh_navigation();
+                return LoopOutcome::Continue;
+            }
+            self.navigation = Default::default();
+            self.io.log("Warn", "导航过渡未确认，重新定位");
+        }
+        if route != navigation::Route::Observe &&
+            self.navigation.in_loop(page, matches!(route, navigation::Route::Move { .. })) {
+            let reason = "公共导航已连续循环三次，停止重复操作";
+            self.io.capture_frame("nav-loop", reason);
+            let _ = self.session.stop();
+            self.halted = true;
+            return LoopOutcome::Completed(reason.into());
+        }
+
         // 吃帧 + 推进场次状态机。
         //
         // 两个动作合并成一个入口是刻意的：`streak`/`in_match` 与「这一帧结束了一场
@@ -1217,8 +1427,45 @@ impl<I: EngineIo> Engine<I> {
         // 为什么模块优先：共享 `decide` 只认「界面形态」，它能做的是
         // 「弹窗确认 / 结算连按 / 主页开赛」这类通用推进；
         // 而「周活动的挑战清单要不要重进」「种马要不要继续买」只有模块自己知道。
-        let decision = if let Some(brain) = self.brain.as_mut() {
+        let mut side_effect_acted = false;
+        let mut module_submitted_action: Option<ActionKind> = None;
+        let mut allow_idle = self.brain.is_none() && route == navigation::Route::Scenario;
+        self.quick_due = false;
+        // 赛中推进提示先于普通业务动作，冷却期间同样占用本拍。
+        let hint = if page == Screen::InMatch && can_prompt {
+            self.io.quick_hint()
+        } else { None };
+        // 只接管明确识别的普通弹窗，付款、购买和关键比赛保留独立策略。
+        let popup = if page == Screen::HasConfirm && can_prompt {
+            self.io.popup_probe()
+        } else { None };
+        let popup_priority = popup.as_ref().is_some_and(|p| p.action != PopupAction::None);
+        let decision = if popup_priority {
+            allow_idle = false;
+            Decision { action: ActionKind::Confirm, match_finished: false, key_match: false,
+                reason: "优先处理已识别弹窗".into() }
+        } else if let Some(hint) = hint {
+            allow_idle = false;
+            self.match_prompt(hint, now)
+        } else if let navigation::Route::Move { action, next, goal } = route {
+            if self.navigation.sent >= 3 && now.saturating_sub(self.last_action_ms) >= self.config.retap_after_ms {
+                let reason = format!("导航停滞：{} 已尝试 3 次，预期进入{}", page.label(), next.label());
+                self.io.capture_frame("nav-stall", &reason);
+                self.io.log("Warn", &reason);
+                let _ = self.session.stop();
+                self.halted = true;
+                return LoopOutcome::Completed(reason);
+            }
+            decide::Decision { action, match_finished: false, key_match: false,
+                reason: format!("导航：{} → {}，目标{}", page.label(), next.label(), goal.label()) }
+        } else if route == navigation::Route::Observe {
+            if page == Screen::Unknown && self.session.streak() <= 2 {
+                self.io.refresh_navigation();
+            }
+            decide::Decision { action: ActionKind::None, match_finished: false, key_match: false, reason: "等待页面证据".into() }
+        } else if let Some(brain) = self.brain.as_mut() {
             let ocr = self.io.ocr_result().unwrap_or_default();
+            let dets = self.io.det_boxes().to_vec();
             // 像素只借不取：`preview_frame()` 是 `take`，这拍被模块拿去跑探针，
             // 右栏就等于少了一帧画面（用户会看到闪黑）。
             let pixels = self.io.frame_bgra();
@@ -1231,8 +1478,10 @@ impl<I: EngineIo> Engine<I> {
                 matches_done: self.session.module_matches_done(),
                 key_matches: self.session.module_key_matches(),
                 frame: pixels,
+                dets: &dets,
             };
             let step = brain.step(&frame);
+            allow_idle = matches!(step, ModuleStep::Yield);
             // 模块攒下的副作用（日志 / 存帧）在这里落地。
             //
             // 为什么不让模块直接调 io：`Scenario` 必须能在**不接任何设备**的单测里跑，
@@ -1281,6 +1530,8 @@ impl<I: EngineIo> Engine<I> {
                                         }
                                     ),
                                 );
+                                side_effect_acted = true;
+                                self.navigation.record(page, "点击", now);
                                 let detail = format!("后台点击({x:.3},{y:.3})");
                                 if let Some(warn) = self.flow_diag.note_input(
                                     InputChannel::BackgroundClick,
@@ -1291,9 +1542,10 @@ impl<I: EngineIo> Engine<I> {
                                 ) {
                                     self.io.log("Warn", &warn);
                                 }
+                                // 仅在点击真实成功时更新坐标去重缓存（PR-01：失败不污染去重状态）
+                                self.last_click_x = x;
+                                self.last_click_y = y;
                             }
-                            self.last_click_x = x;
-                            self.last_click_y = y;
                         }
                     }
                     SideEffect::KeyPress { vk, hold_ms } => {
@@ -1318,6 +1570,8 @@ impl<I: EngineIo> Engine<I> {
                                     }
                                 ),
                             );
+                            side_effect_acted = true;
+                            self.navigation.record(page, &key_icon, now);
                             let detail = format!("后台键盘 {key_icon}");
                             if let Some(warn) = self.flow_diag.note_input(
                                 InputChannel::Keyboard,
@@ -1336,6 +1590,9 @@ impl<I: EngineIo> Engine<I> {
                         self.session.void_match(now);
                         self.liveness.reset();
                         self.reconnect.reset();
+                        self.flow.reset();
+                        self.navigation = Default::default();
+                        self.flow_diag.reset();
                         match self.io.restart_game() {
                             Ok(ok) => {
                                 brain.on_game_restarted(ok);
@@ -1394,7 +1651,7 @@ impl<I: EngineIo> Engine<I> {
         self.popup_last_note = None;
         self.popup_last_log_streak = 0;
                                         self.liveness.reset();
-                                        self.flow_diag.reset();
+                                        self.reset_navigation();
                                         self.io.log(
                                             "Success",
                                             &format!(
@@ -1432,6 +1689,9 @@ impl<I: EngineIo> Engine<I> {
                 }
                 other => {
                     let action = other.to_action();
+                    if action != ActionKind::None {
+                        module_submitted_action = Some(action);
+                    }
                     // 场次记账由**引擎**判定，不由模块上报。
                     //
                     // 这是 AGENTS.md `ARCH-MATCHPLAY-OWNED` 的要求：模块里出现
@@ -1468,14 +1728,20 @@ impl<I: EngineIo> Engine<I> {
             ..decision
         };
 
-        // 弹窗焦点细化（对应 C# `MatchBrain.Decide` 的 `case Popup:` →
-        // `PopupBrain.Decide`）。放在这里、不在模块之前：模块/共享决策已经
-        // 决定「要按 A」，这一步只决定「先挪一格再按 A」。
-        self.refine_popup(&mut decision, observation.screen);
+        if side_effect_acted {
+            decision.action = ActionKind::None;
+        } else {
+            self.refine_popup(&mut decision, observation.screen, popup);
+        }
 
-        // 右下角「下一步」快通道（对应 C# `MatchBrain.Decide.cs:34-61`）。
-        // 放在弹窗细化之后：弹窗优先，快通道只在「没有弹窗可挑」时才生效。
-        self.refine_quick(&mut decision, observation.screen, now);
+        if let Some(submitted) = module_submitted_action {
+            if decision.action != submitted {
+                if let Some(brain) = self.brain.as_mut() {
+                    brain.on_action_receipt(submitted, ActionReceipt::Invalidated);
+                }
+                module_submitted_action = None;
+            }
+        }
 
         if decision.action != ActionKind::None {
             // 同一界面上重复同一个动作只在**必要时**重发：
@@ -1512,14 +1778,29 @@ impl<I: EngineIo> Engine<I> {
 
             if due {
                 if let Err(e) = self.send_action(decision.action) {
+                    if let Some(submitted) = module_submitted_action.take() {
+                        if let Some(brain) = self.brain.as_mut() {
+                            brain.on_action_receipt(submitted, ActionReceipt::Failed);
+                        }
+                    }
                     let msg = format!("发手柄失败：{e}");
                     self.io.log("Error", &msg);
                     return LoopOutcome::Failed(msg);
+                }
+                if let Some(submitted) = module_submitted_action.take() {
+                    if let Some(brain) = self.brain.as_mut() {
+                        brain.on_action_receipt(submitted, ActionReceipt::Sent);
+                    }
+                }
+                if let navigation::Route::Move { next, .. } = route {
+                    self.navigation.sent(next);
+                    self.io.log("Debug", &decision.reason);
                 }
                 self.session.note_action(decision.action);
                 self.liveness.note_action();
                 self.last_action_ms = now;
                 let pad_icon = format_gamepad_action(decision.action);
+                self.navigation.record(page, &pad_icon, now);
                 let ev_short = FlowDiag::short_key(&observation.evidence, 32);
                 self.io.log(
                     "Debug",
@@ -1545,6 +1826,10 @@ impl<I: EngineIo> Engine<I> {
                         self.io.log("Warn", &warn);
                     }
                 }
+            } else if let Some(submitted) = module_submitted_action.take() {
+                if let Some(brain) = self.brain.as_mut() {
+                    brain.on_action_receipt(submitted, ActionReceipt::Deferred);
+                }
             }
 
             self.last_action = decision.action;
@@ -1559,7 +1844,7 @@ impl<I: EngineIo> Engine<I> {
         //
         // 只在「比赛内 + 本帧没有别的动作」时点：有其他动作说明模块正在推进某个
         // 页面，此时插一个随机 A/RT 会打断它（国服结算页的确认按钮就会被打偏）。
-        if decision.action == ActionKind::None {
+        if allow_idle && !side_effect_acted && decision.action == ActionKind::None {
             if let Some((idle_action, wait_ms)) =
                 self.session
                     .idle_tap(&self.config, observation.screen, now, self.last_idle_ms)
@@ -1638,12 +1923,12 @@ impl<I: EngineIo> Engine<I> {
     /// 别的动作（比如 `cn_reward` 的点击/RT），一律不碰。正式版也是这个位置：
     /// `MatchBrain.Decide` 的 `case Popup:` 里调一次 `PopupBrain.Decide`，改的只是
     /// 那一句「按 A」的细节，不改「要不要按」。
-    fn refine_popup(&mut self, decision: &mut Decision, screen: Screen) {
+    fn refine_popup(&mut self, decision: &mut Decision, screen: Screen, popup: Option<PopupProbe>) {
         // 若上一拍刚由模块显式发出方向键定位（如「上×2 → A」），不再用通用弹窗高光探针
         // 改写模块紧跟的 `Confirm`，避免把已经移到目标项的焦点重新挪回「取消」。
         if !screen.is_popup_like()
             || decision.action != ActionKind::Confirm
-            || self.last_action.is_direction()
+            || (self.last_action.is_direction() && popup.is_none())
         {
             self.popup_reposition = 0;
             self.popup_last_note = None;
@@ -1658,7 +1943,7 @@ impl<I: EngineIo> Engine<I> {
             self.log_popup_change(streak, format!("久按无效（{streak} 轮），B 逃生"), "Info");
             return;
         }
-        let probe = self.io.popup_probe();
+        let probe = if screen == Screen::HasConfirm { popup } else { self.io.popup_probe() };
         let (action, note) = match probe {
             Some(p) => (p.action, p.note),
             None => (
@@ -1766,53 +2051,11 @@ impl<I: EngineIo> Engine<I> {
         }
     }
 
-    /// 右下角「下一步」快通道（对应 C# `MatchBrain.Decide.cs:34-61`）。
-    ///
-    /// 三条否决（弹窗带取消词 / 设置难度面板 / 右下角没有推进键）全部在识别层
-    /// （`bot_vision::quick`）做完 —— 引擎这一层既看不到 OCR 也看不到像素。
-    /// 这里只管两件事：**这一拍该不该发**、**隔多久才允许再发**。
-    ///
-    /// 为什么不能直接复用 `retap_after_ms`：那是给「普通重试」用的 1500ms，
-    /// 而官方给的快通道节奏是 200（纯推进覆盖层）/ 350（像素兜底）/ 400（比赛中），
-    /// 右下角那枚蓝键常常只闪 1~2 秒，等 1.5 秒就整段过渡白等。
-    ///
-    /// 为什么只在 `decision.action == None` 时接管：正式版这条通道在
-    /// `MatchBrain.Decide` 的最前面，只有场景层这一拍没给动作时才会走到；
-    /// 模块已经给了 RT/点击/翻页，插一枚 A 会把它打断。
-    fn refine_quick(&mut self, decision: &mut Decision, screen: Screen, now: u64) {
-        self.quick_due = false;
-        // 无弹窗的未识别页（如赛后经验值加成页）若模块只给了兜底 B 返回，
-        // 右下角「下一步」快通道仍应优先抢占按 A；其余有明确动作的页面不打断。
-        let allow_override =
-            decision.action == ActionKind::None
-                || (screen == Screen::Unknown && decision.action == ActionKind::Back);
-        if !allow_override {
-            return;
-        }
-        // `Screen` 已按 C# `MatchScreen` 全量展开：正式版这条快通道覆盖的是
-        // 「比赛内 / 终场 / 结算弹窗 / 认不出的页面」，对应 24 值里的
-        // `InMatch`、`FullTime`、`HasConfirm`（旧粗分类把它和终场合并成
-        // `ResultConfirm`）与 `Unknown`。`CnMatchPause` 刻意不在内：那一页要按
-        // B 回比赛，快通道把 A 连点上去只会停在暂停菜单里空转。
-        let allowed = matches!(
-            screen,
-            Screen::InMatch | Screen::FullTime | Screen::HasConfirm | Screen::Unknown
-        );
-        if !allowed {
-            return;
-        }
-        // 同屏卡了 30 轮以上：这枚键根本推不动（A 永不生效的触点），
-        // 快通道再快也是空转，交给 B 逃生与页面超时。
-        if self.session.streak() >= decide::CONFIRM_ESCAPE_STREAK {
-            return;
-        }
-        let Some(hint) = self.io.quick_hint() else {
-            return;
-        };
-        if let Some(last) = self.last_quick_ms {
-            if now.saturating_sub(last) < hint.hold_ms as u64 {
-                return;
-            }
+    fn match_prompt(&mut self, hint: QuickHint, now: u64) -> Decision {
+        let mut decision = Decision { action: ActionKind::None, match_finished: false,
+            key_match: false, reason: hint.reason.into() };
+        if self.last_quick_ms.is_some_and(|last| now.saturating_sub(last) < hint.hold_ms as u64) {
+            return decision;
         }
         // 按哪枚键由 hint 决定：过场「RT 跳过」只有 RT 管用 —— 国服比赛内按 A
         // 什么都不发生，录像照播、比赛空跑到终场（2026-12-05 实机）。
@@ -1826,6 +2069,7 @@ impl<I: EngineIo> Engine<I> {
         self.last_quick_ms = Some(now);
         self.io
             .log("Debug", &format!("{} —— {}", hint.reason, hint.note));
+        decision
     }
 
     /// 跑一次完整的输入活性探测序列：依次按 下 / A / B，每次之后强制重读一次
@@ -1872,6 +2116,11 @@ impl<I: EngineIo> Engine<I> {
         self.io.last_frame_blind()
     }
 
+    /// 当前绑定的游戏窗口句柄（自动重启后为新窗口）。
+    pub fn active_hwnd(&self) -> isize {
+        self.io.active_hwnd()
+    }
+
     /// 当前抓帧后端是不是 GDI PrintWindow 兜底。
     pub fn capture_backend_is_gdi(&self) -> bool {
         self.io.capture_backend_is_gdi()
@@ -1894,6 +2143,25 @@ impl<I: EngineIo> Engine<I> {
         &self.perf
     }
 
+    /// 显示实际页面和控制状态，不把预期落点当成当前位置。
+    pub fn screen_summary(&self) -> String {
+        let Some(obs) = self.last_observation.as_ref() else { return "等待首帧".into(); };
+        if obs.blind { return "黑帧 · 暂停输入".into(); }
+        if let Some(reason) = obs.hold { return format!("{reason} · 暂停输入"); }
+        if self.flow.awaiting_confirmation() {
+            return format!("{} · 复核中", obs.screen.label());
+        }
+        if let Some(next) = self.navigation.expected {
+            return format!("{} → {} · 待验证", obs.screen.label(), next.label());
+        }
+        let reason = obs.evidence.split('·').next().unwrap_or("").trim();
+        let brief: String = reason.chars().take(15).collect();
+        if brief.is_empty() || brief.starts_with("角区=") {
+            return format!("{} · OCR {} 词", obs.screen.label(), obs.words);
+        }
+        format!("{} · {brief}", obs.screen.label())
+    }
+
     /// 最近一帧的观察结果（GUI 的「感知」行 / 「当前画面」）。
     ///
     /// 为什么不让 IO 自己发事件：`EngineIo` 是「抓帧 + 发键」的抽象，
@@ -1908,6 +2176,8 @@ impl<I: EngineIo> EngineIo for Box<I> {
     fn observe(&mut self) -> anyhow::Result<Observation> {
         (**self).observe()
     }
+    fn refresh_navigation(&mut self) { (**self).refresh_navigation() }
+    fn ui_settled_after_action(&mut self) -> Option<bool> { (**self).ui_settled_after_action() }
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
         (**self).tap(action, hold_ms)
     }
@@ -1930,8 +2200,14 @@ impl<I: EngineIo> EngineIo for Box<I> {
     fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
         (**self).frame_bgra()
     }
+    fn det_boxes(&self) -> &[DetBox] {
+        (**self).det_boxes()
+    }
     fn last_frame_blind(&self) -> bool {
         (**self).last_frame_blind()
+    }
+    fn active_hwnd(&self) -> isize {
+        (**self).active_hwnd()
     }
     fn capture_backend_is_gdi(&self) -> bool {
         (**self).capture_backend_is_gdi()
@@ -1988,6 +2264,8 @@ impl EngineIo for Box<dyn EngineIo> {
     fn observe(&mut self) -> anyhow::Result<Observation> {
         (**self).observe()
     }
+    fn refresh_navigation(&mut self) { (**self).refresh_navigation() }
+    fn ui_settled_after_action(&mut self) -> Option<bool> { (**self).ui_settled_after_action() }
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
         (**self).tap(action, hold_ms)
     }
@@ -2010,8 +2288,14 @@ impl EngineIo for Box<dyn EngineIo> {
     fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
         (**self).frame_bgra()
     }
+    fn det_boxes(&self) -> &[DetBox] {
+        (**self).det_boxes()
+    }
     fn last_frame_blind(&self) -> bool {
         (**self).last_frame_blind()
+    }
+    fn active_hwnd(&self) -> isize {
+        (**self).active_hwnd()
     }
     fn capture_backend_is_gdi(&self) -> bool {
         (**self).capture_backend_is_gdi()
@@ -2093,6 +2377,14 @@ mod tests {
         local: Option<(i64, u32)>,
         /// 收到过几次 `reset_pad()`（作息休息那一刻必须调一次）。
         pad_resets: u32,
+        /// 每次 `now_ms()` 推进的毫秒数（默认 1000）。
+        clock_step: u64,
+        /// 模拟 `tap()` 底层报错。
+        fail_tap: bool,
+        /// 模拟 `click_norm()` 失败剩余次数。
+        fail_clicks_left: u32,
+        /// 成功发出的后台点击坐标。
+        clicks: Vec<(f64, f64)>,
     }
 
     impl FakeIo {
@@ -2112,6 +2404,10 @@ mod tests {
                 probe_alive: None,
                 local: None,
                 pad_resets: 0,
+                clock_step: 1000,
+                fail_tap: false,
+                fail_clicks_left: 0,
+                clicks: Vec::new(),
             }
         }
     }
@@ -2129,7 +2425,18 @@ mod tests {
             }
         }
         fn tap(&mut self, action: ActionKind, _hold_ms: u32) -> anyhow::Result<()> {
+            if self.fail_tap {
+                anyhow::bail!("模拟手柄发送失败");
+            }
             self.actions.push(action);
+            Ok(())
+        }
+        fn click_norm(&mut self, x: f64, y: f64, _hold_ms: u32) -> anyhow::Result<()> {
+            if self.fail_clicks_left > 0 {
+                self.fail_clicks_left -= 1;
+                anyhow::bail!("模拟点击失败");
+            }
+            self.clicks.push((x, y));
             Ok(())
         }
         fn log(&mut self, level: &str, text: &str) {
@@ -2139,8 +2446,8 @@ mod tests {
             self.stats_reports.push(stats.clone());
         }
         fn now_ms(&mut self) -> u64 {
-            // 每次询问推进 1000ms，方便跨过节流
-            self.clock += 1000;
+            // 每次询问推进 clock_step（默认 1000ms），方便跨过节流或测试重发窗口
+            self.clock += self.clock_step;
             self.clock
         }
         fn frame_bgra(&mut self) -> Option<(&[u8], u32, u32)> {
@@ -2196,7 +2503,9 @@ mod tests {
             evidence: String::new(),
             words: 0,
             dets: 0,
+            hold: None,
             blind: false,
+            ..Default::default()
         }
     }
 
@@ -2211,10 +2520,41 @@ mod tests {
     /// 全黑帧（感知全盲）。
     fn blind_obs(screen: Screen) -> Observation {
         Observation {
+            hold: None,
             blind: true,
             evidence: "全黑帧".into(),
             ..obs(screen)
         }
+    }
+
+    #[test]
+    fn held_observations_do_not_consume_a_navigation_or_start_a_match() {
+        let mut pending = obs(Screen::InMatch);
+        pending.hold = Some("等待新画面");
+        let mut e = Engine::new(FakeIo::new(vec![pending, obs(Screen::PointsPage)]), cfg());
+        e.start("cnweekly", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+        e.navigation.sent(Screen::PointsPage);
+        e.step();
+        assert_eq!(e.navigation.expected, Some(Screen::PointsPage));
+        assert!(e.io_mut().actions.is_empty());
+        assert!(!e.session().in_match());
+        assert!(e.screen_summary().contains("暂停输入"));
+        e.step();
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Back]);
+    }
+
+    #[test]
+    fn prolonged_perception_hold_stops_without_sending_input() {
+        let mut pending = obs(Screen::HasConfirm);
+        pending.hold = Some("等待复核");
+        let mut e = Engine::new(FakeIo::new(vec![pending]), cfg());
+        e.start("intl", None).unwrap();
+        e.step();
+        e.io_mut().clock = 46000;
+        assert!(matches!(e.step(), LoopOutcome::Completed(_)));
+        assert!(e.io_mut().actions.is_empty());
+        assert_eq!(e.io_mut().captures.len(), 1);
     }
 
     #[test]
@@ -2456,6 +2796,46 @@ mod tests {
 
     /// 永远返回 Up 的假状态机（模拟「在选项列表里往上移动」）。
     struct UpBrain;
+
+    #[test]
+    fn unconfirmed_jump_does_not_run_brain_or_close_match() {
+        let mut e = Engine::new(FakeIo::new(vec![
+            obs(Screen::InMatch), obs(Screen::MatchStartPage), obs(Screen::InMatch)
+        ]), cfg());
+        e.start("cnweekly", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+        e.step();
+        e.step();
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Up]);
+        assert!(e.session().in_match());
+        e.step();
+        assert_eq!(e.stats().matches_done, 0);
+        assert_eq!(e.io_mut().actions.len(), 2);
+    }
+
+    #[test]
+    fn navigation_handles_real_landing_before_queued_inputs() {
+        let mut e = Engine::new(FakeIo::new(vec![
+            obs(Screen::ItemList), obs(Screen::PointsPage),
+            obs(Screen::PaymentConfirmDialog), obs(Screen::GachaPage),
+            obs(Screen::MainMenu),
+        ]), cfg());
+        e.start("cnweekly", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+        for _ in 0..5 { e.step(); }
+        assert_eq!(e.io_mut().actions, vec![
+            ActionKind::Back, ActionKind::Back, ActionKind::Back, ActionKind::Back, ActionKind::Up
+        ]);
+    }
+
+    #[test]
+    fn repeated_failed_exit_has_a_real_input_budget() {
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::GachaPage)]), cfg());
+        e.start("intl", None).unwrap();
+        for _ in 0..12 { e.step(); }
+        assert!(e.is_halted());
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Back; 3]);
+    }
 
     impl ModuleBrain for UpBrain {
         fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
@@ -3231,24 +3611,43 @@ mod tests {
     }
 
     #[test]
-    fn quick_channel_presses_a_on_an_unknown_page() {
-        // 右下角「下一步」那类过渡页在 Rust 里落到 `Unknown`（C# 是 `HasConfirm`）。
-        let mut io = FakeIo::new(vec![obs(Screen::Unknown)]);
-        io.quicks
-            .push_back(Some(quick_hint("右下角下一步：立刻点", 200)));
+    fn unknown_and_explicit_wait_block_quick_hints() {
+        for (page, managed) in [(Screen::Unknown, false), (Screen::Unknown, true), (Screen::HasConfirm, true)] {
+            let mut frame = obs(page);
+            frame.words = 8;
+            let mut io = FakeIo::new(vec![frame]);
+            io.quicks.push_back(Some(quick_hint("下一步", 200)));
+            let mut e = Engine::new(io, cfg());
+            e.start("intl", None).unwrap();
+            if managed { e.set_brain(Box::new(SilentBrain)); }
+            e.step();
+            assert!(e.io_mut().actions.is_empty());
+            assert_eq!(e.io_mut().quicks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn popup_content_preempts_module_and_next_prompt() {
+        let mut io = FakeIo::new(vec![obs(Screen::HasConfirm)]);
+        io.popups.push_back(Some(popup_probe(PopupAction::DownThenConfirm, "取消")));
+        io.quicks.push_back(Some(quick_hint("下一步", 200)));
         let mut e = Engine::new(io, cfg());
         e.start("intl", None).unwrap();
-
+        e.set_brain(Box::new(UpBrain));
         e.step();
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Down, ActionKind::Confirm]);
+        assert_eq!(e.io_mut().quicks.len(), 1);
+    }
 
-        assert_eq!(e.io_mut().actions.as_slice(), &[ActionKind::Confirm]);
-        assert!(
-            e.io_mut()
-                .logs
-                .iter()
-                .any(|(_, t)| t.contains("右下角下一步")),
-            "必须留一条含判据的日志"
-        );
+    #[test]
+    fn match_prompt_preempts_module_direction() {
+        let mut io = FakeIo::new(vec![obs(Screen::InMatch)]);
+        io.quicks.push_back(Some(quick_hint_rt("RT", 400)));
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+        e.step();
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Next]);
     }
 
     #[test]
@@ -3280,34 +3679,15 @@ mod tests {
     }
 
     #[test]
-    fn quick_channel_backs_off_when_the_page_is_stuck() {
-        // 同屏 30 轮以上：这枚键根本推不动，快通道再快也是空转。
-        let mut c = cfg();
-        c.page_timeout_s = 600;
-        let frames: Vec<Observation> = (0..40).map(|_| obs(Screen::Unknown)).collect();
-        let mut io = FakeIo::new(frames);
-        for _ in 0..40 {
-            io.quicks
-                .push_back(Some(quick_hint("右下角下一步：立刻点", 200)));
-        }
-        let mut e = Engine::new(io, c);
+    fn match_prompt_cooldown_blocks_competing_inputs() {
+        let mut io = FakeIo::new(vec![obs(Screen::InMatch); 2]);
+        for _ in 0..2 { io.quicks.push_back(Some(quick_hint("下一步", 5000))); }
+        let mut e = Engine::new(io, cfg());
         e.start("intl", None).unwrap();
-        e.config.retap_after_ms = 0;
-
-        let mut presses = 0;
-        for _ in 0..40 {
-            let before = e.io_mut().actions.len();
-            e.step();
-            if e.io_mut().actions.len() > before {
-                presses += 1;
-            }
-        }
-        // 前 29 拍会被快通道接管，第 30 拍起 `streak >= CONFIRM_ESCAPE_STREAK` 让位。
-        assert!(
-            presses < 40,
-            "卡住 30 轮后必须停手，实际连发了 {presses} 拍"
-        );
-        assert!(presses >= 1, "前 30 拍应当有按键，实际 {presses}");
+        e.set_brain(Box::new(UpBrain));
+        e.step();
+        e.step();
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Confirm]);
     }
 
     #[test]
@@ -3361,6 +3741,143 @@ mod tests {
         assert!(
             warn.as_deref().is_some_and(|w| w.contains("[流程循环告警]")),
             "来回循环 3 次应产出流程循环告警，实际：{warn:?}"
+        );
+    }
+
+    struct ReceiptBrain {
+        action: ActionKind,
+        effects: Vec<SideEffect>,
+        receipts: std::rc::Rc<std::cell::RefCell<Vec<(ActionKind, ActionReceipt)>>>,
+    }
+
+    impl ModuleBrain for ReceiptBrain {
+        fn step(&mut self, _frame: &ModuleFrame<'_>) -> ModuleStep {
+            if self.action == ActionKind::None {
+                ModuleStep::Wait
+            } else {
+                ModuleStep::Act(self.action)
+            }
+        }
+        fn in_match(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+        fn take_effects(&mut self) -> Vec<SideEffect> {
+            self.effects.clone()
+        }
+        fn on_action_receipt(&mut self, action: ActionKind, receipt: ActionReceipt) {
+            self.receipts.borrow_mut().push((action, receipt));
+        }
+    }
+
+    #[test]
+    fn action_receipt_reports_sent_then_deferred_then_sent_after_retap_window() {
+        let mut io = FakeIo::new(vec![obs(Screen::LeaguePage); 4]);
+        io.clock_step = 400; // 每拍推进 400ms，低于重发窗口 1000ms
+        let mut c = cfg();
+        c.retap_after_ms = 1000;
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        let receipts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        e.set_brain(Box::new(ReceiptBrain {
+            action: ActionKind::Back,
+            effects: Vec::new(),
+            receipts: receipts.clone(),
+        }));
+
+        e.step(); // t=400: 首次发 Back -> Sent
+        e.step(); // t=800: 距上次 400ms < 1000ms -> Deferred
+        e.step(); // t=1200: 距上次 800ms < 1000ms -> Deferred
+        e.step(); // t=1600: 距上次 1200ms >= 1000ms -> Sent
+
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Back, ActionKind::Back]);
+        assert_eq!(
+            *receipts.borrow(),
+            vec![
+                (ActionKind::Back, ActionReceipt::Sent),
+                (ActionKind::Back, ActionReceipt::Deferred),
+                (ActionKind::Back, ActionReceipt::Deferred),
+                (ActionKind::Back, ActionReceipt::Sent),
+            ]
+        );
+    }
+
+    #[test]
+    fn action_receipt_reports_failed_when_tap_errors() {
+        let mut io = FakeIo::new(vec![obs(Screen::LeaguePage)]);
+        io.fail_tap = true;
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        let receipts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        e.set_brain(Box::new(ReceiptBrain {
+            action: ActionKind::Back,
+            effects: Vec::new(),
+            receipts: receipts.clone(),
+        }));
+
+        let out = e.step();
+        assert!(matches!(out, LoopOutcome::Failed(_)));
+        assert_eq!(
+            *receipts.borrow(),
+            vec![(ActionKind::Back, ActionReceipt::Failed)]
+        );
+    }
+
+    #[test]
+    fn failed_click_side_effect_does_not_pollute_dedup_cache() {
+        let mut io = FakeIo::new(vec![obs(Screen::LeaguePage); 2]);
+        io.clock_step = 400;
+        io.fail_clicks_left = 1;
+        let mut c = cfg();
+        c.retap_after_ms = 2000;
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        let receipts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        e.set_brain(Box::new(ReceiptBrain {
+            action: ActionKind::None,
+            effects: vec![SideEffect::Click {
+                x: 0.5,
+                y: 0.5,
+                hold_ms: 40,
+                foreground: false,
+            }],
+            receipts,
+        }));
+
+        e.step(); // 第 1 拍点击失败，不能写入去重坐标缓存
+        e.step(); // 第 2 拍虽在 2000ms 窗口内，但上次失败了，应立刻重试并成功
+
+        assert_eq!(e.io_mut().clicks, vec![(0.5, 0.5)]);
+    }
+
+    #[test]
+    fn successful_click_side_effect_invalidates_submitted_gamepad_action() {
+        let io = FakeIo::new(vec![obs(Screen::LeaguePage)]);
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        let receipts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        e.set_brain(Box::new(ReceiptBrain {
+            action: ActionKind::Confirm,
+            effects: vec![SideEffect::Click {
+                x: 0.3,
+                y: 0.6,
+                hold_ms: 40,
+                foreground: false,
+            }],
+            receipts: receipts.clone(),
+        }));
+
+        e.step();
+
+        assert_eq!(e.io_mut().clicks, vec![(0.3, 0.6)]);
+        assert!(e.io_mut().actions.is_empty());
+        assert_eq!(
+            *receipts.borrow(),
+            vec![(ActionKind::Confirm, ActionReceipt::Invalidated)]
         );
     }
 }

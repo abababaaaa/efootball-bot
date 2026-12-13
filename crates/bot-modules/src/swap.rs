@@ -33,9 +33,9 @@
 //! 未做的只有「换入整体评价最低的后备球员」这一步的选择规则——
 //! 那需要业务偏好（按价格/位置/潜力），属于产品决策而非技术缺口。
 
-use std::collections::VecDeque;
 
-use bot_engine::decide::ActionKind;
+
+use bot_engine::decide::{ActionKind, Screen};
 
 use crate::pages::ScreenRule;
 use crate::Scenario;
@@ -283,9 +283,9 @@ pub struct MaxLevelSwap {
     /// 筛选页的游标移动器。
     filter_cursor: Option<crate::cursor::CursorMover>,
     /// 待串行下发的复合按键队列（侧栏导航 / 卡牌勾选 / 跳过暗卡等）。
-    queue: VecDeque<ActionKind>,
-    /// 复合方向键（如 `DownRight` = `Down` + `Right`）的第二拍。
-    pending_dir: Option<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
+    queue_page: Option<String>,
     /// 本次巡检是否已完成过排序+筛选（设置持久，同轮第 2 名满级无需重设）。
     sort_filter_done: bool,
     /// 分配/退出子阶段计数器。
@@ -299,6 +299,19 @@ impl Default for MaxLevelSwap {
 }
 
 impl MaxLevelSwap {
+    fn next_for_page(&mut self, page: Option<&str>) -> Option<ActionKind> {
+        if self.queue_page.as_deref() != page {
+            self.queue.clear();
+            self.queue_page = page.map(str::to_owned);
+        }
+        self.queue.peek_for(self.queue_screen)
+    }
+
+    fn begin(&mut self, actions: &[ActionKind]) -> SwapStep {
+        self.queue.replace_on(self.queue_screen, actions.iter().copied());
+        self.queue.peek_for(self.queue_screen).map_or(SwapStep::Wait, SwapStep::Act)
+    }
+
     pub fn new() -> Self {
         Self {
             phase: SwapPhase::Idle,
@@ -310,8 +323,9 @@ impl MaxLevelSwap {
             enabled: true,
             sort_cursor: None,
             filter_cursor: None,
-            queue: VecDeque::new(),
-            pending_dir: None,
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
+            queue_page: None,
             sort_filter_done: false,
             sub_rounds: 0,
         }
@@ -390,17 +404,16 @@ impl MaxLevelSwap {
             return SwapStep::Skip("未启用满级换人".into());
         }
 
-        if let Some(a) = self.queue.pop_front() {
-            return SwapStep::Act(a);
+        if ocr.contains("无法使用") || ocr.contains("C_XIQX") {
+            self.queue.clear();
+            return SwapStep::Act(ActionKind::Confirm);
         }
-        if let Some(dir_act) = self.pending_dir.take() {
-            return SwapStep::Act(dir_act);
+
+        if let Some(a) = self.next_for_page(page) {
+            return SwapStep::Act(a);
         }
 
         // 游戏错误弹窗（如 C_XIQX_0019 同名卡冲突）：按 A 关闭后继续
-        if ocr.contains("无法使用") || ocr.contains("C_XIQX") {
-            return SwapStep::Act(ActionKind::Confirm);
-        }
 
         match self.phase {
             SwapPhase::Idle => {
@@ -451,14 +464,12 @@ impl MaxLevelSwap {
             }
             SwapPhase::BenchSwap => {
                 let skip = first_bright_card_offset(ocr, frame);
-                for _ in 0..skip {
-                    self.queue.push_back(ActionKind::Right);
-                }
-                self.queue.push_back(ActionKind::Confirm);
+                self.queue.replace_on(self.queue_screen,
+                    std::iter::repeat_n(ActionKind::Right, skip as usize).chain([ActionKind::Confirm]));
                 self.swapped += 1;
                 self.sub_rounds = 0;
                 self.phase = SwapPhase::Swapped;
-                return match self.queue.pop_front() {
+                return match self.queue.peek_for(self.queue_screen) {
                     Some(a) => SwapStep::Act(a),
                     None => SwapStep::Act(ActionKind::Confirm),
                 };
@@ -476,11 +487,8 @@ impl MaxLevelSwap {
             return SwapStep::Skip("未启用满级换人".into());
         }
 
-        if let Some(a) = self.queue.pop_front() {
+        if let Some(a) = self.next_for_page(page) {
             return SwapStep::Act(a);
-        }
-        if let Some(dir_act) = self.pending_dir.take() {
-            return SwapStep::Act(dir_act);
         }
 
         match self.phase {
@@ -543,7 +551,8 @@ impl MaxLevelSwap {
                         self.cursor += 1;
                         if dir == PatrolDir::DownRight {
                             // ↘ 复合方向：第一拍发 Down，下一拍自动补 Right 落到第 11 人
-                            self.pending_dir = Some(ActionKind::Right);
+                            self.queue.replace_on(self.queue_screen, [ActionKind::Down, ActionKind::Right]);
+                            self.queue.peek_for(self.queue_screen);
                         }
                         SwapStep::Move(dir)
                     }
@@ -577,9 +586,7 @@ impl MaxLevelSwap {
                 } else {
                     self.sub_rounds = 0;
                     self.phase = SwapPhase::PickingBench;
-                    self.queue.push_back(ActionKind::Back);
-                    self.queue.push_back(ActionKind::Confirm);
-                    SwapStep::Act(ActionKind::Back)
+                    self.begin(&[ActionKind::Back, ActionKind::Back, ActionKind::Confirm])
                 }
             }
 
@@ -591,22 +598,13 @@ impl MaxLevelSwap {
                     } else {
                         // 到了后备球员列表：左移进侧栏排序图标 + A 打开排序弹窗
                         self.phase = SwapPhase::Sorting;
-                        self.queue.push_back(ActionKind::Confirm);
-                        SwapStep::Act(ActionKind::Left)
+                        self.begin(&[ActionKind::Left, ActionKind::Confirm])
                     }
                 } else if page == Some("比赛计划") {
                     // 在站位页已选中球员：左×8 进侧栏 → 上×5 归顶 → 下×3 到「后备球员」 → A
-                    for _ in 0..8 {
-                        self.queue.push_back(ActionKind::Left);
-                    }
-                    for _ in 0..5 {
-                        self.queue.push_back(ActionKind::Up);
-                    }
-                    for _ in 0..3 {
-                        self.queue.push_back(ActionKind::Down);
-                    }
-                    self.queue.push_back(ActionKind::Confirm);
-                    match self.queue.pop_front() {
+                    self.queue.replace_on(self.queue_screen, [ActionKind::Left; 8].into_iter()
+                        .chain([ActionKind::Up; 5]).chain([ActionKind::Down; 3]).chain([ActionKind::Confirm]));
+                    match self.queue.peek_for(self.queue_screen) {
                         Some(a) => SwapStep::Act(a),
                         None => SwapStep::Act(ActionKind::Confirm),
                     }
@@ -640,11 +638,10 @@ impl MaxLevelSwap {
                         self.phase = SwapPhase::Filtering;
                         // 真实页面里确认排序回到后备列表后，需要 Left → Down → Confirm 打开筛选页
                         if page.is_some() || !joined.is_empty() {
-                            self.queue.push_back(ActionKind::Left);
-                            self.queue.push_back(ActionKind::Down);
-                            self.queue.push_back(ActionKind::Confirm);
+                            self.begin(&[ActionKind::Confirm, ActionKind::Left, ActionKind::Down, ActionKind::Confirm])
+                        } else {
+                            SwapStep::Act(ActionKind::Confirm)
                         }
-                        SwapStep::Act(ActionKind::Confirm)
                     }
                 }
             }
@@ -679,19 +676,12 @@ impl MaxLevelSwap {
 
             SwapPhase::CardType => {
                 // 勾选精选/高光/ShowTime/传奇/史诗/BigTime 共 6 项色卡（跳过首项普通卡），随后 B 返回筛选页
-                for _ in 0..9 {
-                    self.queue.push_back(ActionKind::Up);
-                }
-                for _ in 0..2 {
-                    self.queue.push_back(ActionKind::Down);
-                }
-                for _ in 0..6 {
-                    self.queue.push_back(ActionKind::Confirm);
-                    self.queue.push_back(ActionKind::Down);
-                }
-                self.queue.push_back(ActionKind::Back);
+                self.queue.replace_on(self.queue_screen, [ActionKind::Up; 9].into_iter()
+                    .chain([ActionKind::Down; 2])
+                    .chain([[ActionKind::Confirm, ActionKind::Down]; 6].into_iter().flatten())
+                    .chain([ActionKind::Back]));
                 self.phase = SwapPhase::FilterApply;
-                match self.queue.pop_front() {
+                match self.queue.peek_for(self.queue_screen) {
                     Some(a) => SwapStep::Act(a),
                     None => SwapStep::Act(ActionKind::Back),
                 }
@@ -699,16 +689,11 @@ impl MaxLevelSwap {
 
             SwapPhase::FilterApply => {
                 // 归顶后 ↓×9 直达「完成」按钮并按 A 应用筛选
-                for _ in 0..9 {
-                    self.queue.push_back(ActionKind::Up);
-                }
-                for _ in 0..9 {
-                    self.queue.push_back(ActionKind::Down);
-                }
-                self.queue.push_back(ActionKind::Confirm);
+                self.queue.replace_on(self.queue_screen, [ActionKind::Up; 9].into_iter()
+                    .chain([ActionKind::Down; 9]).chain([ActionKind::Confirm]));
                 self.sort_filter_done = true;
                 self.phase = SwapPhase::BenchSwap;
-                match self.queue.pop_front() {
+                match self.queue.peek_for(self.queue_screen) {
                     Some(a) => SwapStep::Act(a),
                     None => SwapStep::Act(ActionKind::Confirm),
                 }
@@ -723,8 +708,7 @@ impl MaxLevelSwap {
             SwapPhase::Swapped => {
                 // 换入成功后 B 返回比赛计划站位页，再 Right 进阵继续巡检后续位置
                 self.phase = SwapPhase::Patrol;
-                self.queue.push_back(ActionKind::Right);
-                SwapStep::Act(ActionKind::Back)
+                self.begin(&[ActionKind::Back, ActionKind::Right])
             }
 
             SwapPhase::SwapExit => {
@@ -767,7 +751,7 @@ impl MaxLevelSwap {
         self.sort_cursor = None;
         self.filter_cursor = None;
         self.queue.clear();
-        self.pending_dir = None;
+        self.queue_page = None;
         self.sort_filter_done = false;
         self.sub_rounds = 0;
     }
@@ -873,6 +857,10 @@ fn extract_points(text: &str) -> u32 {
 
 /// 巡检器也实现 Scenario，这样能挂进引擎（作为「我的联赛」的子流程时不用）。
 impl Scenario for MaxLevelSwap {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+    }
+
     fn id(&self) -> &'static str {
         bot_core::catalog::ids::INTL_SWAP_TEST
     }
@@ -886,10 +874,11 @@ impl Scenario for MaxLevelSwap {
     }
 
     fn step(&mut self, ctx: &crate::ModuleContext<'_>) -> crate::StepOutcome {
+        self.queue_screen = ctx.screen;
         let page = crate::pages::match_rule(SWAP_PAGES, ctx.ocr);
         match self.step_ocr_frame(page, ctx.ocr, ctx.frame) {
             SwapStep::Act(a) => crate::StepOutcome::Act(a),
-            // 方向移动映射到真方向键（`DownRight` 第二拍由内部 `pending_dir` 自动补 `Right`）
+            // 方向移动映射到真方向键（`DownRight` 第二拍由内部 队列 自动补 `Right`）
             SwapStep::Move(dir) => crate::StepOutcome::Act(match dir {
                 PatrolDir::Up => ActionKind::Up,
                 PatrolDir::Left => ActionKind::Left,
@@ -909,6 +898,17 @@ impl Scenario for MaxLevelSwap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_retries_head_and_page_change_drops_plan() {
+        let mut m = MaxLevelSwap::new();
+        assert_eq!(m.begin(&[ActionKind::Up, ActionKind::Confirm]), SwapStep::Act(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Deferred);
+        assert_eq!(m.queue.peek_for(m.queue_screen), Some(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
+        let _ = m.step(Some("比赛计划"), "");
+        assert!(m.queue.is_empty());
+    }
+
     use super::*;
 
     #[test]

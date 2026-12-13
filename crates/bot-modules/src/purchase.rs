@@ -36,7 +36,7 @@
 //!    下一场比赛结束后自动重试 —— 否则一个持续失效的前置条件会让整夜挂在
 //!    主页反复右拨。
 
-use std::collections::VecDeque;
+
 
 use bot_engine::decide::{ActionKind, Screen};
 use bot_engine::SideEffect;
@@ -104,7 +104,8 @@ impl PurchasePhase {
 pub struct ItemPurchase {
     phase: PurchasePhase,
     /// 待发按键序列。
-    queue: VecDeque<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
     /// 冷却（拍）。队列非空时不计。
     cooldown: u32,
     effects: Vec<SideEffect>,
@@ -124,13 +125,18 @@ pub struct ItemPurchase {
 }
 
 impl ItemPurchase {
+    pub fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+    }
+
     pub fn new(targets: Vec<ItemTarget>) -> Self {
         // 按物品页行序升序：增量下移购买，不会来回跳。
         let mut targets = targets;
         targets.sort_by_key(|t| t.expected_row().unwrap_or(u32::MAX));
         Self {
             phase: PurchasePhase::Idle,
-            queue: VecDeque::new(),
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
             cooldown: 0,
             effects: Vec::new(),
             targets,
@@ -237,9 +243,9 @@ impl ItemPurchase {
     /// 冷却里加上序列长度：剩下几枚要在后续拍里逐拍吐出去，那段占用的时间
     /// 不该算进「等页面变化」的窗口。
     fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
-        self.queue.extend(seq.iter().copied());
+        self.queue.replace_on(self.queue_screen, seq.iter().copied());
         self.cooldown = frames(wait_ms);
-        match self.queue.pop_front() {
+        match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
             None => StepOutcome::Wait,
         }
@@ -296,7 +302,7 @@ impl ItemPurchase {
 
     /// 本轮该不该动（队列 + 冷却）。
     fn gate(&mut self) -> Option<StepOutcome> {
-        if let Some(a) = self.queue.pop_front() {
+        if let Some(a) = self.queue.peek_for(self.queue_screen) {
             return Some(StepOutcome::Act(a));
         }
         if self.cooldown > 0 {
@@ -315,6 +321,10 @@ impl ItemPurchase {
         ocr: &OcrResult,
         frame: Option<(&[u8], u32, u32)>,
     ) -> Option<StepOutcome> {
+        if self.queue_screen != screen {
+            self.queue.clear();
+            self.queue_screen = screen;
+        }
         if self.targets.is_empty() || self.satisfied {
             return None;
         }
@@ -767,6 +777,17 @@ pub fn is_league_home(ocr: &OcrResult) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_retries_head_and_page_change_drops_plan() {
+        let mut m = ItemPurchase::new(vec![]);
+        assert_eq!(m.begin(&[ActionKind::Up, ActionKind::Confirm], 0), StepOutcome::Act(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Deferred);
+        assert_eq!(m.queue.peek_for(m.queue_screen), Some(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
+        let _ = m.step(Screen::Loading, &ocr(vec![]), None);
+        assert!(m.queue.is_empty());
+    }
+
     use super::*;
     use bot_vision::OcrWord;
 

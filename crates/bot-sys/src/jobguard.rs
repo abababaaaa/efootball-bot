@@ -36,6 +36,8 @@ use std::sync::OnceLock;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 /// 作业内最后一个句柄关闭时终止作业内所有进程。
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+// 新版本是独立的应用实例。只允许显式要求独立启动的进程不继承此作业。
+const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
 
 /// `PROCESS_SET_QUOTA | PROCESS_TERMINATE`：把进程加进作业所需的最小权限。
 const PROCESS_SET_QUOTA: u32 = 0x0100;
@@ -120,7 +122,7 @@ impl JobGuard {
                     ));
                 }
                 let mut info = ExtendedLimitInformation::default();
-                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
                 let ok = win::SetInformationJobObject(
                     handle,
                     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,

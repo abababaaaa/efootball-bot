@@ -299,3 +299,141 @@ pub fn print_report(r: &PerfReport) {
     }
     let _ = writeln!(w, "\n结论：{}", if r.errors.is_empty() { "正常" } else { "有告警" });
 }
+
+// ---------------------------------------------------------------------------
+// `--perf-offline`：离线真实推理基准（不依赖游戏窗口）。
+//
+// 用 `captures/` 里录下的实机截图，同步直调 OCR / YOLO 引擎逐帧计时，
+// 并测像素探针 / 帧拷贝这些主循环里的 CPU 段。可指定线程数做 A/B 对比：
+//   Ebot-r.exe --perf-offline <样本数> <tier> <det_limit> <ocr线程> <yolo线程>
+// ---------------------------------------------------------------------------
+
+fn collect_capture_pngs(limit: usize) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            roots.push(d.join("captures"));
+        }
+    }
+    roots.push(std::path::PathBuf::from("dist").join("captures"));
+    let mut all = Vec::new();
+    for root in roots {
+        let Ok(days) = std::fs::read_dir(&root) else { continue };
+        let mut days: Vec<_> = days.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        days.sort();
+        for day in days {
+            if let Ok(files) = std::fs::read_dir(&day) {
+                let mut fs: Vec<_> = files
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "png"))
+                    // 过滤掉几乎全黑/空白的极小文件（加载页），它们不代表典型负载
+                    .filter(|p| std::fs::metadata(p).map(|m| m.len() > 200_000).unwrap_or(false))
+                    .collect();
+                fs.sort();
+                all.extend(fs);
+            }
+        }
+        if !all.is_empty() {
+            break;
+        }
+    }
+    if all.len() <= limit {
+        return all;
+    }
+    // 等距抽样，覆盖不同日期与不同界面
+    let step = all.len() as f64 / limit as f64;
+    (0..limit).map(|i| all[(i as f64 * step) as usize].clone()).collect()
+}
+
+fn stat_line(name: &str, v: &[f64]) -> String {
+    if v.is_empty() {
+        return format!("{name:<10} 无样本");
+    }
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let mean = s.iter().sum::<f64>() / s.len() as f64;
+    format!(
+        "{name:<10} 均值 {mean:8.1}ms  中位 {:8.1}ms  p90 {:8.1}ms  max {:8.1}ms",
+        median(&s),
+        pct(&s, 0.9),
+        s[s.len() - 1]
+    )
+}
+
+pub fn run_offline(samples: usize, tier: &str, det_limit: i32, ocr_threads: usize, yolo_threads: usize) -> i32 {
+    let mut w = std::io::stdout();
+    let Some(models) = vision_client::find_models_dir() else {
+        let _ = writeln!(w, "找不到模型目录");
+        return 1;
+    };
+    let files = collect_capture_pngs(samples);
+    if files.is_empty() {
+        let _ = writeln!(w, "captures/ 下没有可用截图");
+        return 1;
+    }
+    let mut frames = Vec::new();
+    for f in &files {
+        if let Ok((bgra, fw, fh)) = bot_capture::load_png_bgra(&f.to_string_lossy()) {
+            frames.push((bgra, fw, fh));
+        }
+    }
+    let _ = writeln!(
+        w,
+        "\n===== 离线真实推理基准 =====\n样本 {} 帧（{}x{}）  tier={tier}  det_limit={det_limit}  OCR线程={ocr_threads}  YOLO线程={yolo_threads}",
+        frames.len(),
+        frames.first().map(|f| f.1).unwrap_or(0),
+        frames.first().map(|f| f.2).unwrap_or(0),
+    );
+
+    let t = Instant::now();
+    let eng = match vision_client::BenchEngines::load(&models, det_limit, tier, ocr_threads, yolo_threads) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = writeln!(w, "加载失败：{e}");
+            return 1;
+        }
+    };
+    let _ = writeln!(w, "模型加载  {:.0}ms  YOLO={}", t.elapsed().as_secs_f64() * 1000.0, eng.has_yolo());
+
+    // 预热（首发要编译执行计划 / 分配内存）
+    if let Some((b, fw, fh)) = frames.first() {
+        let t = Instant::now();
+        let r = eng.run(b, *fw, *fh, true);
+        let _ = writeln!(
+            w,
+            "首帧预热  {:.0}ms（OCR {:.0} / YOLO {:.0}）",
+            t.elapsed().as_secs_f64() * 1000.0,
+            r.ocr_ms,
+            r.yolo_ms
+        );
+    }
+
+    let (mut conv, mut ocr, mut yolo, mut probe, mut copy) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut words = 0usize;
+    let mut dets = 0usize;
+    for (b, fw, fh) in &frames {
+        let t = Instant::now();
+        let _ = bot_vision::probe_all(b, *fw, *fh);
+        let _ = bot_vision::is_mostly_light(b, *fw, *fh);
+        probe.push(t.elapsed().as_secs_f64() * 1000.0);
+        let t = Instant::now();
+        let c = std::hint::black_box(b.to_vec());
+        copy.push(t.elapsed().as_secs_f64() * 1000.0);
+        drop(c);
+        let r = eng.run(b, *fw, *fh, true);
+        conv.push(r.convert_ms);
+        ocr.push(r.ocr_ms);
+        yolo.push(r.yolo_ms);
+        words += r.words;
+        dets += r.dets;
+    }
+    let _ = writeln!(w, "{}", stat_line("像素探针", &probe));
+    let _ = writeln!(w, "{}", stat_line("整帧拷贝", &copy));
+    let _ = writeln!(w, "{}", stat_line("BGRA→RGB", &conv));
+    let _ = writeln!(w, "{}", stat_line("OCR推理", &ocr));
+    let _ = writeln!(w, "{}", stat_line("YOLO推理", &yolo));
+    let n = frames.len().max(1);
+    let _ = writeln!(w, "平均每帧  {:.1} 词 / {:.1} 框", words as f64 / n as f64, dets as f64 / n as f64);
+    0
+}

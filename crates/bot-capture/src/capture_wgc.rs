@@ -6,10 +6,10 @@
 //! `GraphicsCaptureItem` → `Direct3D11CaptureFramePool` → 帧表面 → D3D11 纹理 → staging 回读。
 
 use std::io;
-use std::sync::Once;
+use std::sync::{Arc, Condvar, Mutex, Once};
 
 use windows::core::{Interface, HSTRING};
-use windows::Foundation::TimeSpan;
+use windows::Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -58,6 +58,9 @@ pub struct WgcCapturer {
     hwnd: isize,
     buf: Vec<u8>,
     pub last_frame_time: TimeSpan,
+    /// `FrameArrived` 事件驱动唤醒器（替代 `sleep(2ms)` 忙轮询，静态画面 0 CPU 唤醒）。
+    frame_signal: Arc<(Mutex<bool>, Condvar)>,
+    frame_arrived_token: Option<EventRegistrationToken>,
 }
 
 /// D3D_DRIVER_TYPE_WARP：软渲染（CPU）。
@@ -163,6 +166,21 @@ impl WgcCapturer {
                 size,
             )
             .map_err(|e| io::Error::other(format!("CreateFreeThreaded 失败: {e}")))?;
+
+            let frame_signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let sig_cb = frame_signal.clone();
+            let handler = TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(
+                move |_sender, _args| {
+                    let (lock, cv) = &*sig_cb;
+                    if let Ok(mut ready) = lock.lock() {
+                        *ready = true;
+                        cv.notify_one();
+                    }
+                    Ok(())
+                },
+            );
+            let frame_arrived_token = pool.FrameArrived(&handler).ok();
+
             let session = pool
                 .CreateCaptureSession(&item)
                 .map_err(|e| io::Error::other(format!("CreateCaptureSession 失败: {e}")))?;
@@ -190,6 +208,8 @@ impl WgcCapturer {
                 hwnd,
                 buf: Vec::new(),
                 last_frame_time: TimeSpan::default(),
+                frame_signal,
+                frame_arrived_token,
             })
         }
     }
@@ -198,23 +218,44 @@ impl WgcCapturer {
         "wgc"
     }
 
-    /// 取一帧；超时返回 Ok(None)。
+    /// 取最新一帧（事件驱动等待 `FrameArrived`，零忙轮询）；超时返回 Ok(None)。
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
         loop {
-            match self.pool.TryGetNextFrame() {
-                Ok(frame) => {
-                    self.last_frame_time = frame.SystemRelativeTime().unwrap_or_default();
-                    let result = unsafe { self.copy_frame(&frame) };
-                    let _ = frame.Close();
-                    return result;
+            // 尽量清空帧池里积压的旧帧，只回读最新一帧（降低延迟、减少不必要的 GPU→CPU 拷贝）
+            let mut latest = None;
+            while let Ok(frame) = self.pool.TryGetNextFrame() {
+                if let Some(prev) = latest.replace(frame) {
+                    let _ = prev.Close();
                 }
-                Err(_) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(None);
+            }
+            if let Some(frame) = latest {
+                self.last_frame_time = frame.SystemRelativeTime().unwrap_or_default();
+                let result = unsafe { self.copy_frame(&frame) };
+                let _ = frame.Close();
+                return result;
+            }
+
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let remain = deadline.saturating_duration_since(now);
+            if self.frame_arrived_token.is_some() {
+                let (lock, cv) = &*self.frame_signal;
+                if let Ok(mut ready) = lock.lock() {
+                    if !*ready {
+                        let wait_res = cv.wait_timeout(ready, remain);
+                        if let Ok((mut g, _)) = wait_res {
+                            *g = false;
+                        }
+                    } else {
+                        *ready = false;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
+            } else {
+                std::thread::sleep(remain.min(std::time::Duration::from_millis(8)));
             }
         }
     }
@@ -351,8 +392,9 @@ impl WgcCapturer {
 
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
-        // 关句柄本身不危险；这里不再套 unsafe 块是因为 windows crate 的
-        // Close() 已经是安全封装（原先的块是历史遗留）。
+        if let Some(tok) = self.frame_arrived_token.take() {
+            let _ = self.pool.RemoveFrameArrived(tok);
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }

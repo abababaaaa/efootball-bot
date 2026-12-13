@@ -34,7 +34,7 @@
 //! 认不出的画面一律 `Wait` —— 宁可不点，也不盲点（盲点最惨的后果是点进
 //! 二级菜单然后在里面继续点，流程彻底跑飞）。
 
-use std::collections::VecDeque;
+use crate::GuardedQueue;
 
 use bot_core::catalog::ids;
 use bot_engine::decide::{ActionKind, Screen};
@@ -258,8 +258,8 @@ pub enum LadderPhase {
 
 pub struct CnLadder {
     phase: LadderPhase,
-    /// 手柄组合键队列（主页导航 / 2×2 模式选择 / 弹窗选行）。
-    queue: VecDeque<ActionKind>,
+    /// 手柄组合键队列（带页面通行证与动作回执确认）。
+    queue: GuardedQueue,
     /// 组合键发完后的页面过渡冷却拍数。
     cooldown: u32,
     /// 本拍要交给引擎的副作用。
@@ -289,7 +289,7 @@ impl CnLadder {
     pub fn new() -> Self {
         Self {
             phase: LadderPhase::Boot,
-            queue: VecDeque::new(),
+            queue: GuardedQueue::new(),
             cooldown: 0,
             effects: Vec::new(),
             boot_clicks: 0,
@@ -362,18 +362,21 @@ impl CnLadder {
         self.phase
     }
 
-    /// 压入一串手柄组合键并立即吐出第一枚，发完后留 `cooldown` 拍等待切页。
-    fn begin_pad_seq(&mut self, seq: &[ActionKind], cooldown: u32, log_msg: &str) -> StepOutcome {
-        self.queue.clear();
-        for &a in seq {
-            self.queue.push_back(a);
-        }
+    /// 压入一串手柄组合键（绑定当前来源页）并立即偷看第一枚，发完后留 `cooldown` 拍等待切页。
+    fn begin_pad_seq(
+        &mut self,
+        origin: Screen,
+        seq: &[ActionKind],
+        cooldown: u32,
+        log_msg: &str,
+    ) -> StepOutcome {
+        self.queue.replace_on(origin, seq.iter().copied());
         self.cooldown = cooldown;
         self.effects.push(SideEffect::Log {
             level: "Info",
             text: log_msg.to_string(),
         });
-        match self.queue.pop_front() {
+        match self.queue.peek_for(origin) {
             Some(first) => StepOutcome::Act(first),
             None => StepOutcome::Wait,
         }
@@ -436,7 +439,7 @@ impl CnLadder {
             .into_iter()
             .filter(|w| w.y >= y_min && w.y <= y_max)
             // 同区间里取最靠下的：卡行在页面下部，越往下越可能是主按钮
-            .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| a.y.total_cmp(&b.y))
     }
 }
 
@@ -469,6 +472,10 @@ impl Scenario for CnLadder {
         self.match_result_recorded = false;
         self.finishing_zero_left = false;
         self.zero_finish_ticks = 0;
+    }
+
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
     }
 
     fn take_effects(&mut self) -> Vec<SideEffect> {
@@ -519,7 +526,7 @@ impl Scenario for CnLadder {
             if crate::is_in_match_cutscene_skip(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
-            return StepOutcome::Wait;
+            return StepOutcome::Yield;
         }
 
         // ---- 国服赛中暂停 / 跳过确认 / 「对局获胜」横幅 ----
@@ -573,8 +580,8 @@ impl Scenario for CnLadder {
             return StepOutcome::Act(ActionKind::AdvanceResult);
         }
 
-        // 先吐完正在执行的手柄组合键队列；发完后等页面切完再决定是否兜底。
-        if let Some(action) = self.queue.pop_front() {
+        // 先吐完正在执行的手柄组合键队列（绑定来源页，切页或弹窗自动作废）。
+        if let Some(action) = self.queue.peek_for(ctx.screen) {
             return StepOutcome::Act(action);
         }
         if self.cooldown > 0 {
@@ -761,6 +768,7 @@ impl Scenario for CnLadder {
             self.mode_dialog_visits = self.mode_dialog_visits.saturating_add(1);
             if self.attempt < MOUSE_FALLBACK_ATTEMPT && self.mode_dialog_visits == 1 {
                 return self.begin_pad_seq(
+                    ctx.screen,
                     &MODE_DIALOG_NAV,
                     8,
                     "检测到参赛模式弹窗，动作：🎮↑↑A（选单场比赛）",
@@ -842,11 +850,12 @@ impl Scenario for CnLadder {
             .into_iter()
             .chain(ctx.ocr.find_all("天梯巅峰賽"))
             .filter(|w| w.y >= 0.40 && w.y <= 0.90 && w.norm().contains("教练"))
-            .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
+            .max_by(|a, b| a.y.total_cmp(&b.y));
         if let Some(w) = coach_card {
             self.phase = LadderPhase::ModeSelect;
             if self.attempt < MOUSE_FALLBACK_ATTEMPT {
                 return self.begin_pad_seq(
+                    ctx.screen,
                     &MODE_SELECT_NAV,
                     2,
                     "检测到天梯模式选择页，动作：🎮→↓A（选天梯巅峰赛-教练）",
@@ -862,6 +871,7 @@ impl Scenario for CnLadder {
             self.phase = LadderPhase::ModeSelect;
             if self.attempt < MOUSE_FALLBACK_ATTEMPT {
                 return self.begin_pad_seq(
+                    ctx.screen,
                     &MODE_SELECT_NAV,
                     2,
                     "检测到天梯模式选择页，动作：🎮→↓A（选天梯巅峰赛-教练）",
@@ -879,6 +889,7 @@ impl Scenario for CnLadder {
             self.phase = LadderPhase::Home;
             if self.attempt < MOUSE_FALLBACK_ATTEMPT {
                 return self.begin_pad_seq(
+                    ctx.screen,
                     &HOME_NAV,
                     2,
                     "国服天梯：主界面 → 手柄导航进天梯巅峰赛",
@@ -1002,7 +1013,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         }
     }
 
@@ -1058,7 +1069,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         }
     }
 

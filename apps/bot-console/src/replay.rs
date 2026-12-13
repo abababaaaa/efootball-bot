@@ -30,7 +30,6 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use bot_vision::{OcrResult, OcrWord};
 
@@ -125,32 +124,9 @@ impl ReplayReport {
     }
 }
 
-/// 找 vision-svc。
+/// 视觉引擎已内置于进程内，直接返回模型目录作为就绪标识。
 fn resolve_vision_svc() -> Option<PathBuf> {
-    // 先试内嵌资源（单 exe 发行时唯一的来源）
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            if let Ok(bin) = crate::embedded::ensure_vision_binaries(d) {
-                let p = bin.join("vision-svc.exe");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            cands.push(d.join("vision").join("vision-svc.exe"));
-            cands.push(d.join("vision-svc.exe"));
-            if let Some(up) = d.parent() {
-                cands.push(up.join("vision").join("vision-svc.exe"));
-                cands.push(up.join("publish").join("vision-svc.exe"));
-            }
-        }
-    }
-    cands.into_iter().find(|p| p.exists())
+    resolve_models()
 }
 
 /// 找模型目录。
@@ -200,27 +176,9 @@ fn resolve_testdata() -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_dir())
 }
 
-/// 对一张图跑 OCR。
-fn ocr_image(svc: &Path, models: &Path, img: &Path) -> Result<OcrResult, String> {
-    let out = Command::new(svc)
-        .args([
-            "--models",
-            &models.to_string_lossy(),
-            "--ocr-test",
-            &img.to_string_lossy(),
-            "--console",
-        ])
-        .output()
-        .map_err(|e| format!("启动 vision-svc 失败：{e}"))?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
-    if stderr.contains("panicked") {
-        return Err("vision-svc 崩溃".into());
-    }
-
-    Ok(parse_ocr_output(&stdout))
+/// 对一张图跑进程内纯 Rust OCR。
+fn ocr_image(_svc: &Path, models: &Path, img: &Path) -> Result<OcrResult, String> {
+    crate::vision_client::run_ocr_on_image_path(models, img)
 }
 
 /// 用状态机处理一帧 OCR，返回决策标签。
@@ -241,7 +199,7 @@ fn decide_for(module_id: &str, ocr: &OcrResult) -> (String, bool) {
         matches_done: 0,
         key_matches: 0,
         frame: None,
-        config: ModuleConfig::default(),
+        dets: &[], config: ModuleConfig::default(),
     };
 
     // 记录命中的页面名，便于定位「为什么 Wait」
@@ -250,6 +208,7 @@ fn decide_for(module_id: &str, ocr: &OcrResult) -> (String, bool) {
 
     match scenario.step(&ctx) {
         StepOutcome::Act(a) => (format!("[{page}] {a:?}"), true),
+        StepOutcome::Yield => (format!("[{page}] Yield"), false),
         StepOutcome::Wait => (format!("[{page}] Wait"), false),
         StepOutcome::Done(_r) => (format!("[{page}] Done"), true),
         StepOutcome::Error(_e) => (format!("[{page}] Error"), false),

@@ -79,7 +79,7 @@ fn avg_luma(b: u8, g: u8, r: u8) -> i32 {
 
 #[inline]
 fn median_f64(values: &mut Vec<f64>) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values.sort_by(|a, b| a.total_cmp(b));
     values[values.len() / 2]
 }
 

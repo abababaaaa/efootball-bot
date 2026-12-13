@@ -12,6 +12,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "1"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     steps:
       - uses: actions/checkout@v4
 
@@ -129,6 +132,7 @@ jobs:
 
       - name: Publish to Cloudflare R2
         env:
+          RELEASE_NOTES: ${{ steps.changelog.outputs.body }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
@@ -166,12 +170,22 @@ jobs:
             }
           }
           $manifestObj = [ordered]@{ version = $ver; file = $file; sha256 = $sha; size = $size }
+          $manifestObj.body = $env:RELEASE_NOTES
+          if (Test-Path CHANGELOG.md) {
+            $notes = Get-Content CHANGELOG.md -Raw -Encoding utf8
+            $entries = [regex]::Matches($notes, '(?ms)^## v(\d[\w.+-]*)[ \t]*\r?\n(.*?)(?=^## v|\z)')
+            $manifestObj.history = @($entries | Select-Object -First 12 | ForEach-Object {
+              [ordered]@{ version = $_.Groups[1].Value; body = $_.Groups[2].Value.Trim() }
+            })
+          }
+          $manifestObj.published_at = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
+          $manifestObj.prerelease = $isPre
           if ($deltas.Count -gt 0) { $manifestObj.deltas = $deltas }
           $manifest = $manifestObj | ConvertTo-Json -Depth 4 -Compress
-          Set-Content -Path latest-rust-pre.json -Value $manifest -Encoding ascii
+          Set-Content -Path latest-rust-pre.json -Value $manifest -Encoding utf8NoBOM
           Push-Object 'latest-rust-pre.json' 'latest-rust-pre.json' 'application/json' 'no-cache'
           if (-not $isPre) {
-            Set-Content -Path latest-rust.json -Value $manifest -Encoding ascii
+            Set-Content -Path latest-rust.json -Value $manifest -Encoding utf8NoBOM
             Push-Object 'latest-rust.json' 'latest-rust.json' 'application/json' 'no-cache'
           }
           Write-Host "R2 published: $tag ($file)"

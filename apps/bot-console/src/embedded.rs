@@ -39,54 +39,13 @@ fn inflate_asset(asset: &EmbeddedAsset) -> Result<Vec<u8>, String> {
 
 /// 版本标记：模型内容变了就改这个，触发重新解压。
 ///
-/// v3：新增 yolo/yolo26n.onnx 与 classes.txt，接通 24 界面分类器的图标检测判据。
-const CACHE_VERSION: &str = "v3";
-
-/// 确保视觉服务（exe + dll）已解压，返回它所在的目录。
-///
-/// `exe_dir` 旁边若有 `vision/` 就直接用（开发期 / 完整包）。
-pub fn ensure_vision_binaries(exe_dir: &Path) -> Result<PathBuf, String> {
-    let local = exe_dir.join("vision");
-    if local.join("vision-svc.exe").is_file() && local.join("onnxruntime.dll").is_file() {
-        return Ok(local);
-    }
-
-    let cache = pick_cache_dir(exe_dir)?.join("bin");
-    let exe_path = cache.join("vision-svc.exe");
-    let dll_path = cache.join("onnxruntime.dll");
-    let stamp_path = cache.join("vision-svc.stamp");
-
-    let want_stamp = format!(
-        "{}:{}:{}",
-        CACHE_VERSION,
-        EMBEDDED_VISION_EXE.raw_len,
-        EMBEDDED_ORT_DLL.raw_len
-    );
-    let stamp_ok = std::fs::read_to_string(&stamp_path)
-        .map(|got| got.trim() == want_stamp)
-        .unwrap_or(false);
-
-    if stamp_ok && exe_path.is_file() && dll_path.is_file() {
-        return Ok(cache);
-    }
-
-    std::fs::create_dir_all(&cache).map_err(|e| format!("创建视觉服务目录失败：{e}"))?;
-    let exe_bytes = inflate_asset(&EMBEDDED_VISION_EXE)?;
-    std::fs::write(&exe_path, &exe_bytes)
-        .map_err(|e| format!("写出 vision-svc.exe 失败：{e}"))?;
-    let dll_bytes = inflate_asset(&EMBEDDED_ORT_DLL)?;
-    std::fs::write(&dll_path, &dll_bytes)
-        .map_err(|e| format!("写出 onnxruntime.dll 失败：{e}"))?;
-    // 戳最后写：中途失败时戳对不上，下次会重写一遍，不会留下半套文件。
-    std::fs::write(&stamp_path, &want_stamp)
-        .map_err(|e| format!("写出视觉服务版本戳失败：{e}"))?;
-
-    Ok(cache)
-}
+/// v4：升级为基于 1085 张实机图重训的 12 类 yolo26n.onnx（新增居中弹窗 dialog_box、
+/// 选中高亮卡 focus_ring、已完成绿勾 check_mark、提醒红点 red_dot、手柄按键提示 key_prompt）。
+const CACHE_VERSION: &str = "v4";
 
 /// 内嵌资源总大小（解压后原始字节数）。
 pub fn embedded_total_size() -> u64 {
-    embedded_size() + EMBEDDED_VISION_EXE.raw_len + EMBEDDED_ORT_DLL.raw_len
+    embedded_size()
 }
 
 /// 缓存目录的**候选列表**，按优先级排列。
@@ -195,6 +154,35 @@ pub fn embedded_models_present(dir: &Path) -> bool {
             .map(|m| m.len() == asset.raw_len)
             .unwrap_or(false)
     })
+}
+
+/// 确保进程内 ONNX Runtime 动态库 (`onnxruntime.dll`) 已就位，返回其绝对路径。
+///
+/// 查找顺序：exe 同级 → `assets/`（开发期）→ 缓存目录（首次启动从内嵌 deflate 解压，后续 0ms 复用）。
+pub fn ensure_ort_dll(exe_dir: &Path) -> Result<PathBuf, String> {
+    let local = exe_dir.join("onnxruntime.dll");
+    if local.is_file() {
+        return Ok(local);
+    }
+    if let Some(up) = exe_dir.parent() {
+        let dev = up.join("assets").join("onnxruntime.dll");
+        if dev.is_file() {
+            return Ok(dev);
+        }
+    }
+    let cache = pick_cache_dir(exe_dir)?;
+    let out = cache.join("onnxruntime.dll");
+    if out.is_file()
+        && std::fs::metadata(&out)
+            .map(|m| m.len())
+            .unwrap_or(0)
+            == EMBEDDED_ORT_DLL.raw_len
+    {
+        return Ok(out);
+    }
+    let raw = inflate_asset(&EMBEDDED_ORT_DLL)?;
+    std::fs::write(&out, &raw).map_err(|e| format!("写出 onnxruntime.dll 失败：{e}"))?;
+    Ok(out)
 }
 
 /// 内嵌模型占用的字节数（解压后原始字节数，用于日志/诊断）。

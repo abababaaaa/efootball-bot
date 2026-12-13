@@ -98,13 +98,16 @@ const CARD_NAME_NOISE: [&str; 12] = [
 // 界面分类
 // ===========================================================================
 
-/// 国服周活动的 22 个界面（对应 C# `CwScreen`）。
+/// 国服周活动界面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CwScreen {
     #[default]
     None,
     HomeRecommended,
     HomeMatch,
+    HomeClub,
+    HomeSigning,
+    HomeShop,
     EventsList,
     EventIntro,
     Bracket,
@@ -133,6 +136,9 @@ impl CwScreen {
             Self::None => "未识别",
             Self::HomeRecommended => "主页·推荐",
             Self::HomeMatch => "主页·比赛",
+            Self::HomeClub => "主页·俱乐部",
+            Self::HomeSigning => "主页·签约",
+            Self::HomeShop => "主页·商店",
             Self::EventsList => "活动列表",
             Self::EventIntro => "活动介绍页",
             Self::Bracket => "对阵表",
@@ -156,9 +162,10 @@ impl CwScreen {
         }
     }
 
-    /// 是不是主页的两态（主页导航序列只在这两态上允许发）。
+    /// 主页五个页签。
     pub fn is_home(self) -> bool {
-        matches!(self, Self::HomeRecommended | Self::HomeMatch)
+        matches!(self, Self::HomeRecommended | Self::HomeMatch | Self::HomeClub
+            | Self::HomeSigning | Self::HomeShop)
     }
 }
 
@@ -221,8 +228,8 @@ pub fn has_right_edge_peek_card(frame: Frame<'_>) -> bool {
     if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return false;
     }
-    let x0 = ((w as f64 * 0.968) as usize).min(w as usize - 1);
-    let x1 = ((w as f64 * 0.996) as usize).min(w as usize);
+    let x0 = ((w as f64 * 0.970) as usize).min(w as usize - 1);
+    let x1 = w as usize;
     let y0 = ((h as f64 * 0.24) as usize).min(h as usize - 1);
     let y1 = ((h as f64 * 0.80) as usize).min(h as usize);
     if x1 <= x0 || y1 <= y0 {
@@ -247,7 +254,25 @@ pub fn has_right_edge_peek_card(frame: Frame<'_>) -> bool {
         }
         y += 4;
     }
-    total > 0 && card_px * 100 >= total * 30
+    if total > 0 && card_px * 100 >= total * 30 {
+        return true;
+    }
+    // 只露出窄条时，整块均值会被黑底稀释。要求相邻两列大部分高度都有中性卡底。
+    let mut run = 0;
+    for x in x0..x1 {
+        let mut hits = 0;
+        for y in (y0..y1).step_by(4) {
+            let i = (y * w as usize + x) * 4;
+            let px = &bgra[i..i + 3];
+            let lo = *px.iter().min().unwrap();
+            if lo >= 24 && *px.iter().max().unwrap() - lo <= 24 {
+                hits += 1;
+            }
+        }
+        run = if hits * 4 * 10 >= (y1 - y0) * 7 { run + 1 } else { 0 };
+        if run >= 2 { return true; }
+    }
+    false
 }
 
 /// 挑战清单最右侧可见卡（第 3 槽）右上角是否有绿勾（纯像素判定，不依赖模板字体 OCR 读出卡号）。
@@ -376,6 +401,29 @@ pub fn tour_settings_ready(ocr: &OcrResult) -> bool {
 
 /// C# `CnWeeklyBrain.Classify` 的 22 步顺序，逐条照抄。
 pub fn classify(ocr: &OcrResult) -> CwScreen {
+    classify_with_frame(ocr, None)
+}
+
+pub use bot_vision::region::CN_MATCH_TAB as MATCH_TAB;
+
+/// 至少三个位置吻合的标题，再比较五个胶囊的亮度，允许高亮文字漏读。
+fn selected_home_tab(ocr: &OcrResult, frame: Frame<'_>) -> Option<CwScreen> {
+    let (pixels, w, h) = frame?;
+    let tabs = [CwScreen::HomeRecommended, CwScreen::HomeMatch, CwScreen::HomeClub,
+        CwScreen::HomeSigning, CwScreen::HomeShop];
+    if !bot_vision::region::has_cn_home_bar(ocr.words.iter().map(|w| (w.text.as_str(), w.x, w.y))) {
+        return None;
+    }
+    let mut scores = std::array::from_fn::<_, 5, _>(|i| {
+        let x = bot_vision::region::cn_tab_x(i);
+        (bot_vision::median_luma(pixels, w, h, x - 0.041, x + 0.041, 0.055, 0.102), i)
+    });
+    scores.sort_unstable();
+    let (best, index) = scores[4];
+    (best >= 85 && best - scores[3].0 >= 40).then_some(tabs[index])
+}
+
+pub fn classify_with_frame(ocr: &OcrResult, frame: Frame<'_>) -> CwScreen {
     // ① 阵容奖励选择
     if crate::cn_reward::is_squad_reward_pick(ocr) {
         return CwScreen::SquadRewardPick;
@@ -414,7 +462,7 @@ pub fn classify(ocr: &OcrResult) -> CwScreen {
     let challenge_body = contains(ocr, "挑战清单") || has_challenge_list_card_numbers(ocr);
     let difficulty_body = contains(ocr, "选择比赛难度") || has_cn_difficulty_card_row(ocr);
     let reward_popup_body = contains(ocr, "主要奖励")
-        && (contains(ocr, "活动说明") || contains(ocr, "活动时间"));
+        && (contains(ocr, "活动说明") || contains(ocr, "活动时间") || contains(ocr, "活动类型"));
     let sign_confirm_body = contains(ocr, "签下确认");
     let coach_select_body = contains(ocr, "请选择您的教练") || has_coach_rating_row(ocr);
     let coach_detail_body = contains(ocr, "确认选择") || contains(ocr, "球队风格熟练度");
@@ -425,6 +473,12 @@ pub fn classify(ocr: &OcrResult) -> CwScreen {
     }
     // ⑥ 盖层门控：有业务页 + 有推进键 → 交共享流程按 A（这里返回 None）
     let popup_on_top = center_popup_word(ocr);
+    if let Some(tab) = selected_home_tab(ocr, frame) {
+        if popup_on_top || contains(ocr, "付款确认") || contains(ocr, "取消") {
+            return CwScreen::None;
+        }
+        return tab;
+    }
     if popup_on_top
         && (squad_body
             || event_home_body
@@ -490,8 +544,19 @@ pub fn classify(ocr: &OcrResult) -> CwScreen {
         return CwScreen::EventsList;
     }
     if has_top_tabs(ocr) {
-        if contains(ocr, "好友对战") || contains(ocr, "我的联赛") || contains(ocr, "比赛活动") {
+        if contains(ocr, "好友对战") || contains(ocr, "我的联赛")
+            || contains(ocr, "比赛活动") || contains(ocr, "天梯巅峰赛")
+        {
             return CwScreen::HomeMatch;
+        }
+        if contains(ocr, "特惠商城") || contains(ocr, "心仪积分兑换") {
+            return CwScreen::HomeShop;
+        }
+        if contains(ocr, "定向引援") || contains(ocr, "卡种介绍") {
+            return CwScreen::HomeSigning;
+        }
+        if contains(ocr, "球队外观") || contains(ocr, "收藏展馆") {
+            return CwScreen::HomeClub;
         }
         if contains(ocr, "活动中心") || contains(ocr, "我的球队") || contains(ocr, "设置") {
             return CwScreen::HomeRecommended;
@@ -551,13 +616,41 @@ fn cards_with_slot(ocr: &OcrResult) -> Vec<(i64, usize, f64)> {
         .iter()
         .filter_map(|w| challenge_card_number(w).map(|i| (w.x, i)))
         .collect();
-    words.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    words.sort_by(|a, b| a.0.total_cmp(&b.0));
     words.dedup_by_key(|(_, index)| *index);
     words
         .into_iter()
         .enumerate()
         .map(|(slot, (x, index))| (index, slot, x))
         .collect()
+}
+
+/// 1280 宽时卡号中心位于 156、540、924。漏字时按物理槽位还原连续编号，
+/// 避免把读出的唯一一个 05 当成左边第一个槽。编号冲突时等待下一帧。
+fn challenge_slots(ocr: &OcrResult, frame: Frame<'_>) -> Vec<(i64, usize, f64)> {
+    let read = cards_with_slot(ocr);
+    let Some((pixels, w, h)) = frame else { return read };
+    if !contains(ocr, "挑战清单") { return read; }
+    let mut first = None;
+    for &(id, _, x) in &read {
+        let slot = ((x - 0.122) / 0.30).round() as i64;
+        if !(0..3).contains(&slot) || (x - 0.122 - 0.30 * slot as f64).abs() > 0.05 {
+            continue;
+        }
+        let base = id - slot;
+        if base < 1 || first.is_some_and(|n| n != base) { return vec![]; }
+        first = Some(base);
+    }
+    let Some(base) = first else { return vec![] };
+    let mut slots = Vec::new();
+    for i in 0..3 {
+        let x = 0.20 + i as f64 * 0.30;
+        if bot_vision::median_luma(pixels, w, h, x - 0.07, x + 0.07, 0.69, 0.79) < 24 {
+            break;
+        }
+        slots.push((base + i as i64, i, x - 0.078));
+    }
+    slots
 }
 
 /// 每张卡的左右边界（`left/right`）。末张用「上一张到这一张的距离」推。
@@ -588,7 +681,7 @@ fn card_bounds(cards: &[(i64, usize, f64)]) -> Vec<(f64, f64)> {
 
 /// 扫描挑战清单：锁 = 灰像素 ≥25，勾 = 绿像素 ≥40（实机标定见 C# 注释）。
 pub fn scan_challenge_cards(ocr: &OcrResult, frame: Frame<'_>) -> Vec<CwChallengeCard> {
-    let cards = cards_with_slot(ocr);
+    let cards = challenge_slots(ocr, frame);
     let bounds = card_bounds(&cards);
     let mut out = Vec::new();
     for (i, (index, slot, _)) in cards.iter().enumerate() {
@@ -622,7 +715,7 @@ pub fn detect_focused_challenge_card(ocr: &OcrResult, frame: Frame<'_>) -> Optio
     let Some((bgra, w, h)) = frame else {
         return None;
     };
-    let cards = cards_with_slot(ocr);
+    let cards = challenge_slots(ocr, frame);
     let bounds = card_bounds(&cards);
     let mut scored: Vec<(i64, i32)> = Vec::new();
     for (i, (index, _, _)) in cards.iter().enumerate() {
@@ -726,7 +819,7 @@ pub fn scan_coach_cards(ocr: &OcrResult) -> Vec<(usize, i64)> {
         .iter()
         .filter_map(|w| coach_rating(w).map(|r| (w.x, r)))
         .collect();
-    words.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    words.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(usize, i64)> = Vec::new();
     for (_, r) in words {
         if out.iter().any(|(_, v)| *v == r) {
@@ -759,8 +852,7 @@ pub fn find_ok_button(ocr: &OcrResult) -> Option<bot_vision::OcrWord> {
         .filter(|w| norm(w).eq_ignore_ascii_case("ok"))
         .max_by(|a, b| {
             a.confidence
-                .partial_cmp(&b.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&b.confidence)
         })
 }
 
@@ -1013,12 +1105,12 @@ pub fn detect_selected_cn_difficulty(ocr: &OcrResult, frame: Frame<'_>) -> Optio
         return None;
     }
     let mut sorted: Vec<f64> = scores.iter().map(|(_, a)| *a).collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let median = sorted[sorted.len() / 2];
     let threshold = 112.0_f64.max(median + 22.0);
     let best = scores
         .iter()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
     if best.1 >= threshold {
         Some(best.0.to_string())
     } else {

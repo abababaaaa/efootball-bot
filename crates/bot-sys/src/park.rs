@@ -307,6 +307,7 @@ mod win {
         pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         pub fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
         pub fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, alpha: u8, flags: u32) -> i32;
+        pub fn GetLayeredWindowAttributes(hwnd: isize, cr_key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -819,7 +820,12 @@ fn check_and_correct(inner: &Arc<Mutex<Inner>>, _check_drift: bool) -> bool {
         unsafe {
             let cur_ex = win::GetWindowLongPtrW(g.hwnd, GWL_EXSTYLE);
             let want = WS_EX_LAYERED | WS_EX_TRANSPARENT;
-            if (cur_ex & want) != want {
+            let mut alpha: u8 = 0;
+            let mut flags: u32 = 0;
+            let alpha_reset = (cur_ex & WS_EX_LAYERED) != 0
+                && win::GetLayeredWindowAttributes(g.hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                && ((flags & LWA_ALPHA) == 0 || alpha != 0);
+            if (cur_ex & want) != want || alpha_reset {
                 let _ = win::SetWindowLongPtrW(g.hwnd, GWL_EXSTYLE, cur_ex | want);
                 let _ = win::SetLayeredWindowAttributes(g.hwnd, 0, 0, LWA_ALPHA);
                 let _ = win::SetWindowPos(
@@ -833,7 +839,7 @@ fn check_and_correct(inner: &Arc<Mutex<Inner>>, _check_drift: bool) -> bool {
                 );
                 g.corrections += 1;
                 info = Some(format!(
-                    "看门狗：游戏重置了窗口样式，已恢复后台透明穿透（第 {} 次）",
+                    "看门狗：游戏重置了窗口样式或透明度，已恢复后台透明穿透（第 {} 次）",
                     g.corrections
                 ));
             }

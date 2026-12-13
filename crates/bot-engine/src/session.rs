@@ -700,7 +700,9 @@ mod tests {
             evidence: String::new(),
             words: 0,
             dets: 0,
+            hold: None,
             blind: false,
+            ..Default::default()
         }
     }
 

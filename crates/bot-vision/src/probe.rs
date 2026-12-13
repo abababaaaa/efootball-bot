@@ -43,6 +43,11 @@ pub struct ProbeResult {
     /// 边框，实测只有 0.00~0.13（`tools/probe_border_dark.py` 56 张实机帧标定）。
     /// 分类器用它把「比赛帧 + YOLO 把比分板/小地图检成确认键」从弹窗链上摘掉。
     pub mask_dark_ratio: f32,
+    /// 屏幕正中是否存在灰白/半透明圆角弹窗大框（不依赖 OCR，抗半透明淡入帧）。
+    pub has_center_dialog_panel: bool,
+    pub lineup_panels: bool,
+    pub broadcast_score: bool,
+    pub campaign_next: bool,
 }
 
 #[inline]
@@ -248,9 +253,133 @@ pub fn count_green(bgra: &[u8], w: u32, h: u32) -> f32 {
     }
 }
 
-/// 一次性算完三个探针（避免重复遍历）。
+/// 快速检测屏幕正中是否存在灰白/半透明圆角弹窗大框（耗时 < 0.2ms，抗淡入半透明帧）。
+///
+/// 判据：
+/// 1. 四周存在明显暗遮罩（`mask_dark_ratio >= 0.45`），排除正常菜单和比赛球场；
+/// 2. 左右外缘（x < 0.14 与 x > 0.86，y 0.20..0.80）整体偏暗（均值 < 65），排除整页白底文档；
+/// 3. 正中弹窗核心带（x 0.24..0.76，y 0.50..0.82 下半部白底区，避开弹窗顶部红/彩图横幅）
+///    有 >= 42% 的均匀灰白像素（min >= 155 且饱和度差 <= 35）。
+pub fn has_center_dialog_panel(bgra: &[u8], w: u32, h: u32, mask_dark: f32) -> bool {
+    if mask_dark < 0.45 || w < 64 || h < 64 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return false;
+    }
+    let fw = w as usize;
+    let fh = h as usize;
+    let step = 8usize;
+
+    // 1) 左右外缘必须暗（排除整幅白底说明页）
+    let mut side_sum = 0u64;
+    let mut side_cnt = 0u64;
+    let y0 = (fh * 20) / 100;
+    let y1 = (fh * 80) / 100;
+    let left_end = (fw * 14) / 100;
+    let right_start = (fw * 86) / 100;
+    let mut y = y0;
+    while y < y1 {
+        let row = y * fw * 4;
+        let mut x = 0usize;
+        while x < left_end {
+            let p = row + x * 4;
+            side_sum += (bgra[p] as u64 + bgra[p + 1] as u64 + bgra[p + 2] as u64) / 3;
+            side_cnt += 1;
+            x += step;
+        }
+        let mut x2 = right_start;
+        while x2 < fw {
+            let p = row + x2 * 4;
+            side_sum += (bgra[p] as u64 + bgra[p + 1] as u64 + bgra[p + 2] as u64) / 3;
+            side_cnt += 1;
+            x2 += step;
+        }
+        y += step;
+    }
+    if side_cnt == 0 || (side_sum / side_cnt) > 68 {
+        return false;
+    }
+
+    // 2) 正中弹窗主体下半区（避开上方红色/图片横幅）应是大面积均匀浅灰白
+    let cx0 = (fw * 24) / 100;
+    let cx1 = (fw * 76) / 100;
+    let cy0 = (fh * 48) / 100;
+    let cy1 = (fh * 83) / 100;
+    let mut white_hits = 0u64;
+    let mut total = 0u64;
+    let mut cy = cy0;
+    while cy < cy1 {
+        let row = cy * fw * 4;
+        let mut cx = cx0;
+        while cx < cx1 {
+            let p = row + cx * 4;
+            let b = bgra[p];
+            let g = bgra[p + 1];
+            let r = bgra[p + 2];
+            let min_c = r.min(g).min(b);
+            let max_c = r.max(g).max(b);
+            if min_c >= 155 && (max_c - min_c) <= 35 {
+                white_hits += 1;
+            }
+            total += 1;
+            cx += step;
+        }
+        cy += step;
+    }
+    total > 0 && (white_hits as f32 / total as f32) >= 0.42
+}
+
+/// 入场动画的两块阵容面板。两侧须同时出现深蓝面板和橙黄渐变底线，中央留缝。
+fn lineup_panels(frame: &[u8], w: u32, h: u32) -> bool {
+    if w < 320 || h < 180 || frame.len() / 4 < w as usize * h as usize { return false; }
+    let pixel = |x: u32, y: u32| {
+        let i = (y as usize * w as usize + (x * w / 100) as usize) * 4;
+        (frame[i+2], frame[i+1], frame[i])
+    };
+    let amber = |(r,g,b): (u8,u8,u8)| r > 195 && g >= 95 && b < 80;
+    (h * 82 / 100..=h * 84 / 100).any(|y| {
+        if !amber(pixel(35, y)) || !amber(pixel(65, y)) || amber(pixel(50, y)) { return false; }
+        [15, 25, 40, 60, 75, 85].into_iter().all(|x| {
+            let (r,g,b) = pixel(x, h * 81 / 100);
+            amber(pixel(x, y)) && r < 80 && b > r.saturating_add(15) && g < 110
+        })
+    })
+}
+
+/// 活动路线页右下白色按钮，检测两侧及上下边界。只与活动标题组合使用。
+fn campaign_next(frame: &[u8], w: u32, h: u32) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    if w < 320 || h < 180 || frame.len() / 4 < w * h { return false; }
+    let white = |x: usize, y: usize| {
+        let i = (y * h / 100 * w + x * w / 100) * 4;
+        frame[i..i+3].iter().all(|&v| v > 210)
+    };
+    [80, 82, 92, 94].into_iter().all(|x| {
+        white(x, 81) && white(x, 84) && !white(x, 77) && !white(x, 88)
+    })
+}
+
+/// 转播比分条和技术统计：宽黄条必须紧邻深蓝底，排除通栏纯色和局部按钮。
+fn broadcast_score(frame: &[u8], w: u32, h: u32) -> bool {
+    if w < 320 || h < 180 || frame.len() / 4 < w as usize * h as usize { return false; }
+    let row = |percent: usize| {
+        let base = (h as usize * percent / 100) * w as usize;
+        let mut yellow = 0;
+        let mut navy = 0;
+        for x in (10..=90).step_by(4) {
+            let i = (base + w as usize * x / 100) * 4;
+            let (b,g,r) = (frame[i],frame[i+1],frame[i+2]);
+            yellow += usize::from(r > 180 && g > 175 && b < 70);
+            navy += usize::from(r < 32 && g < 36 && b > 38);
+        }
+        (yellow, navy)
+    };
+    (row(89).0 >= 17 && row(92).0 >= 17 && row(85).1 >= 11)
+        || (row(23).0 >= 17 && row(26).0 >= 17 && row(30).1 >= 7 && row(19).1 >= 7)
+}
+
+/// 一次性算完所有探针（保留旧签名兼容）。
 pub fn probe_all(bgra: &[u8], w: u32, h: u32) -> ProbeResult {
     let c = corner_has_content(bgra, w, h);
+    let mask_dark = mask_dark_ratio(bgra, w, h);
     ProbeResult {
         corner_content_ratio: c.corner_content_ratio,
         mean_luma: mean_luma(bgra, w, h),
@@ -259,8 +388,84 @@ pub fn probe_all(bgra: &[u8], w: u32, h: u32) -> ProbeResult {
         dark_pitch_ratio: count_dark_pitch(bgra, w, h),
         badge_ratio: badge_ratio(bgra, w, h),
         blue_advance_ratio: blue_advance_ratio(bgra, w, h),
-        mask_dark_ratio: mask_dark_ratio(bgra, w, h),
+        mask_dark_ratio: mask_dark,
+        lineup_panels: lineup_panels(bgra, w, h),
+        broadcast_score: broadcast_score(bgra, w, h),
+        campaign_next: campaign_next(bgra, w, h),
+        has_center_dialog_panel: has_center_dialog_panel(bgra, w, h, mask_dark),
     }
+}
+
+/// UI 区域 dHash 静帧容忍的最大汉明距离（64-bit 中允许 ≤ 3 位因背景流光抖动）。
+pub const UI_DHASH_STILL_MAX_DIST: u32 = 3;
+
+/// 两个 64-bit dHash 的汉明距离。
+#[inline]
+pub fn dhash_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// 抗背景动画干扰的 **UI 区域 64-bit 差异哈希（dHash）**。
+///
+/// 只采样游戏固定 UI 承载区，彻底忽略动态球场草地与菜单流光背景：
+/// - 顶栏导航/标题区（`y ∈ [0.02, 0.12]`, `x ∈ [0.04, 0.96]`）：2 行 × 8 比较 = 16 bit
+/// - 中央弹窗/菜单核心区（`y ∈ [0.30, 0.72]`, `x ∈ [0.24, 0.76]`）：4 行 × 8 比较 = 32 bit
+/// - 底栏操作键区（`y ∈ [0.84, 0.97]`, `x ∈ [0.05, 0.95]`）：2 行 × 8 比较 = 16 bit
+///
+/// 合计仅采样 72 个像素点（耗时 < 5 微秒），页面任何切换/光标移动/弹窗出现都会引起
+/// 汉明距离大幅跳变，而静态页面背景粒子微闪的汉明距离通常 ≤ 2。
+pub fn ui_dhash(bgra: &[u8], w: u32, h: u32) -> u64 {
+    if w < 32 || h < 32 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return 0;
+    }
+    let wf = (w - 1) as f64;
+    let hf = (h - 1) as f64;
+
+    let sample_luma = |nx: f64, ny: f64| -> u32 {
+        let x = (nx * wf).round() as usize;
+        let y = (ny * hf).round() as usize;
+        let i = (y * (w as usize) + x) * 4;
+        // 近似亮度 (R*3 + G*6 + B)
+        (bgra[i + 2] as u32) * 3 + (bgra[i + 1] as u32) * 6 + (bgra[i] as u32)
+    };
+
+    // 8 条水平扫描线（覆盖顶栏 2 条、中央 4 条、底栏 2 条），每条 9 点生成 8 个梯度 bit
+    const BANDS: [(f64, f64, f64); 8] = [
+        // (y, x0, x1)
+        (0.05, 0.04, 0.96),
+        (0.10, 0.04, 0.96),
+        (0.34, 0.24, 0.76),
+        (0.46, 0.24, 0.76),
+        (0.58, 0.24, 0.76),
+        (0.70, 0.24, 0.76),
+        (0.87, 0.05, 0.95),
+        (0.94, 0.05, 0.95),
+    ];
+
+    let mut hash: u64 = 0;
+    let mut bit: u32 = 0;
+    for &(ny, x0, x1) in &BANDS {
+        let step = (x1 - x0) / 8.0;
+        let mut prev = sample_luma(x0, ny);
+        for k in 1..=8 {
+            let cur = sample_luma(x0 + step * (k as f64), ny);
+            // 亮度差 > 15（约 1.5 灰阶）才置 1，抑制暗部微小量化噪声
+            if cur > prev + 15 {
+                hash |= 1u64 << bit;
+            }
+            prev = cur;
+            bit += 1;
+        }
+    }
+    hash
+}
+
+/// 一次性计算全套像素探针 + 白底判据 + UI 区域 dHash。
+pub fn probe_all_with_dhash(bgra: &[u8], w: u32, h: u32) -> (ProbeResult, bool, u64) {
+    let p = probe_all(bgra, w, h);
+    let light = is_mostly_light(bgra, w, h);
+    let dh = ui_dhash(bgra, w, h);
+    (p, light, dh)
 }
 
 /// 右上角 AI 徽标区的非黑像素占比（C# `CornerHasContent` 的连续形态）。
@@ -440,6 +645,23 @@ mod tests {
             v.extend_from_slice(&[b, g, r, 255]);
         }
         v
+    }
+
+    #[test]
+    fn lineup_needs_two_separate_stripes_over_dark_panels() {
+        let mut f = solid(640, 360, 70, 45, 30);
+        let stripe = |buf: &mut [u8], xs: std::ops::Range<usize>, green| {
+            for x in xs {
+                let i = (298 * 640 + x) * 4;
+                buf[i..i+3].copy_from_slice(&[0, green, 255]);
+            }
+        };
+        stripe(&mut f, 55..300, 140);
+        assert!(!lineup_panels(&f, 640, 360));
+        stripe(&mut f, 340..585, 255);
+        assert!(lineup_panels(&f, 640, 360));
+        stripe(&mut f, 300..340, 200);
+        assert!(!lineup_panels(&f, 640, 360));
     }
 
     #[test]

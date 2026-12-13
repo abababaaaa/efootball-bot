@@ -581,7 +581,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: crate::ModuleConfig::default(),
+            dets: &[], config: crate::ModuleConfig::default(),
         }
     }
 

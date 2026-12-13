@@ -64,11 +64,8 @@ const MODERN_DIFF_BACK_ROUNDS: [u32; 2] = [4, 7];
 const STUCK_CONFIRM_STREAK: u32 = 12;
 
 /// 国服主页导航序列：上×2 归位页签行 → 左×4 回最左「推荐」→ 右进「比赛」页签
-/// → 下（默认焦点落在天梯巅峰赛卡）→ 右（我的联赛卡）→ A。
-///
-/// 正式版原注释：「任意焦点/页签状态皆可达，到头多按无害」—— 每一步都是饱和方向键，
-/// 所以不依赖进入时的焦点位置。
-pub const HOME_NAV: [ActionKind; 10] = [
+/// → 下（落最左「比赛活动」卡）→ 右×2（经「天梯巅峰赛」到「我的联赛」卡）→ A。
+pub const HOME_NAV: [ActionKind; 11] = [
     ActionKind::Up,
     ActionKind::Up,
     ActionKind::Left,
@@ -78,8 +75,19 @@ pub const HOME_NAV: [ActionKind; 10] = [
     ActionKind::Right,
     ActionKind::Down,
     ActionKind::Right,
+    ActionKind::Right,
     ActionKind::Confirm,
 ];
+
+/// 是否处于国服「我的联赛」主页（左上「前往比赛」+ 赛程表/兑换积分/赛季纪录/我的联赛积分，且非天梯页）。
+pub fn is_cn_myleague_home(ocr: &OcrResult) -> bool {
+    ocr.contains("前往比赛")
+        && !has_peak_ladder_evidence(ocr)
+        && (ocr.contains("赛程表")
+            || ocr.contains("兑换积分")
+            || ocr.contains("赛季纪录")
+            || ocr.contains("我的联赛积分"))
+}
 
 /// 国服天梯巅峰赛的页级判据。只用于「别的模块残留页」，**不含主页底部那张卡**
 /// （主界面底部「天梯巅峰赛」在 y≈0.79，天梯选择页的「天梯巅峰赛-手动/教练」在 y≈0.605，
@@ -170,7 +178,7 @@ pub fn detect_difficulty_options(ocr: &OcrResult) -> Vec<String> {
             found.push((name.to_string(), w.y));
         }
     }
-    found.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    found.sort_by(|a, b| a.1.total_cmp(&b.1));
     found.into_iter().map(|(n, _)| n).collect()
 }
 
@@ -393,7 +401,8 @@ pub enum CnMlPhase {
 
 pub struct CnMyLeague {
     phase: CnMlPhase,
-    queue: std::collections::VecDeque<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
     cooldown: u32,
     effects: Vec<SideEffect>,
     /// 主页导航连败次数。
@@ -422,7 +431,8 @@ impl CnMyLeague {
     pub fn new() -> Self {
         Self {
             phase: CnMlPhase::Home,
-            queue: std::collections::VecDeque::new(),
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
             cooldown: 0,
             effects: Vec::new(),
             home_attempts: 0,
@@ -461,9 +471,7 @@ impl CnMyLeague {
     /// 导航会在第 2 枚之后就开始倒计时，最后那枚 A 之后的 3 秒缩水成 1 秒，页面还没变
     /// 就重发一次。
     fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
-        for a in seq {
-            self.queue.push_back(*a);
-        }
+        self.queue.replace_on(self.queue_screen, seq.iter().copied());
         self.cooldown = frames(wait_ms);
         self.next()
     }
@@ -478,7 +486,7 @@ impl CnMyLeague {
     }
 
     fn next(&mut self) -> StepOutcome {
-        match self.queue.pop_front() {
+        match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
             None => StepOutcome::Wait,
         }
@@ -486,8 +494,8 @@ impl CnMyLeague {
 
     /// 队列优先 / 冷却递减。`None` = 本拍可以继续走业务判定。
     fn gate(&mut self) -> Option<StepOutcome> {
-        if !self.queue.is_empty() {
-            return Some(self.next());
+        if let Some(action) = self.queue.peek_for(self.queue_screen) {
+            return Some(StepOutcome::Act(action));
         }
         if self.cooldown > 0 {
             self.cooldown -= 1;
@@ -714,6 +722,10 @@ impl CnMyLeague {
         if is_peak_ladder_mode_dialog(ctx.ocr) {
             return Some("天梯参赛模式弹窗".into());
         }
+        let cw = crate::cn_weekly_brain::classify_with_frame(ctx.ocr, ctx.frame);
+        if cw != crate::cn_weekly_brain::CwScreen::None {
+            return Some(format!("国服周活动·{}", cw.label()));
+        }
         let wk = crate::weekly_brain::classify(ctx.ocr, ctx.frame);
         if wk != crate::weekly_brain::WkScreen::None {
             return Some(format!("周活动·{}", wk.label()));
@@ -723,6 +735,11 @@ impl CnMyLeague {
 }
 
 impl Scenario for CnMyLeague {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+        self.purchase.on_action_receipt(action, receipt);
+    }
+
     fn id(&self) -> &'static str {
         bot_core::catalog::ids::CN_MY_LEAGUE
     }
@@ -757,6 +774,23 @@ impl Scenario for CnMyLeague {
             return StepOutcome::Done(reason);
         }
 
+        let key_popup = is_key_match_popup(ctx.ocr);
+        let navigating = self.phase == CnMlPhase::Navigating;
+        if self.queue_screen != ctx.screen || ctx.screen.is_in_match_like()
+            || matches!(ctx.screen, Screen::FullTime | Screen::CnMatchPause)
+            || crate::is_cn_skip_confirm_dialog(ctx.ocr) || ctx.ocr.contains("对局获胜")
+            || key_popup != (self.phase == CnMlPhase::KeyMatchPopup)
+            || (navigating && (is_cn_myleague_home(ctx.ocr) || ctx.screen.is_popup_like()
+                || matches!(ctx.screen, Screen::DifficultyPage | Screen::MatchStartPage)))
+        {
+            self.queue.clear();
+            self.cooldown = 0;
+            if navigating || self.phase == CnMlPhase::KeyMatchPopup {
+                self.phase = CnMlPhase::Home;
+            }
+        }
+        self.queue_screen = ctx.screen;
+
         // 比赛中：右上角「跳过比赛」横幅亮绿勾且非庆祝「累计进球」时按 Start（Menu）唤出跳过确认；
         // A 是传球、鼠标会落到球场，绝不能发 Confirm。
         if ctx.screen == Screen::InMatch {
@@ -768,7 +802,7 @@ impl Scenario for CnMyLeague {
             if crate::is_in_match_cutscene_skip(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
-            return StepOutcome::Wait;
+            return StepOutcome::Yield;
         }
 
         // 国服赛中暂停 / 跳过确认 / 「对局获胜」横幅：
@@ -796,14 +830,14 @@ impl Scenario for CnMyLeague {
             self.purchase.reset_after_match();
         }
 
-        // 队列 / 冷却优先：一段导航发完之前不要重新判页，否则会在同一拍里插进新序列。
+        if key_popup {
+            self.next_match_is_key = true;
+        }
+        // 只有当前弹窗自身的操作可以在弹窗上续发。
         if let Some(out) = self.gate() {
             return out;
         }
-
-        // ---- ① 关键比赛弹窗（最先判：它的按钮带「确定/取消」，会被任何确认页规则吃掉）----
-        if is_key_match_popup(ctx.ocr) {
-            self.next_match_is_key = true;
+        if key_popup {
             return self.key_match_ladder(ctx);
         }
         // 已进入比赛流程（难度页 / 起始页 / 比赛 / 终场）= 弹窗这一关过去了：阶梯清零。
@@ -832,6 +866,27 @@ impl Scenario for CnMyLeague {
         // ---- ③b 联赛物品购买（继承自正式版 `MyLeagueScenario`，配置勾选时介入）----
         if let Some(out) = self.purchase.step(ctx.screen, ctx.ocr, ctx.frame) {
             return out;
+        }
+
+        // ---- ③c 我的联赛主页：先饱和上左归位到左上角「前往比赛」再按 A（防焦点停在赛季纪录/兑换积分上误点）----
+        if is_cn_myleague_home(ctx.ocr) {
+            self.phase = CnMlPhase::Home;
+            if ctx.streak <= 3 {
+                self.info("我的联赛主页：饱和归位左上角「前往比赛」（动作：🎮↑↑↑←←←A）");
+                return self.begin(
+                    &[
+                        ActionKind::Up,
+                        ActionKind::Up,
+                        ActionKind::Up,
+                        ActionKind::Left,
+                        ActionKind::Left,
+                        ActionKind::Left,
+                        ActionKind::Confirm,
+                    ],
+                    3200,
+                );
+            }
+            return self.confirm_like(ctx, "我的联赛·前往比赛", Some((0.130, 0.240)));
         }
 
         // ---- ④ 起始页：底栏印「RT 下一步」，走国服键序 ----
@@ -905,7 +960,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         }
     }
 
@@ -1005,6 +1060,32 @@ mod tests {
     }
 
     #[test]
+    fn arriving_early_invalidates_the_home_sequence() {
+        let mut m = CnMyLeague::new();
+        m.home_nav();
+        assert!(!m.queue.is_empty());
+        let entry = ocr(vec![word("选择赛事等级", 0.5, 0.10)]);
+        let _ = m.step(&ctx(&entry, Screen::InMatch));
+        assert!(m.queue.is_empty());
+        assert_eq!(m.cooldown, 0);
+    }
+
+    #[test]
+    fn deferred_exit_retries_both_backs() {
+        let mut m = CnMyLeague::new();
+        let o = plain(&[]);
+        let c = ctx(&o, Screen::MainMenu);
+        m.queue_screen = c.screen;
+        m.begin(&[ActionKind::Back; 2], 100);
+        m.on_action_receipt(ActionKind::Back, bot_engine::ActionReceipt::Deferred);
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Back));
+        m.on_action_receipt(ActionKind::Back, bot_engine::ActionReceipt::Sent);
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Back));
+        m.reset();
+        assert!(m.queue.is_empty());
+    }
+
+    #[test]
     fn home_navigation_queues_the_documented_sequence() {
         let o = ocr(vec![
             word("推荐", 0.25, 0.06),
@@ -1036,6 +1117,7 @@ mod tests {
                 ActionKind::Left,
                 ActionKind::Right,
                 ActionKind::Down,
+                ActionKind::Right,
                 ActionKind::Right,
                 ActionKind::Confirm,
             ],
@@ -1136,7 +1218,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         };
         let mut m = CnMyLeague::new();
         assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Back));
@@ -1147,7 +1229,7 @@ mod tests {
         let o = plain(&["下一步"]);
         let c = ctx(&o, Screen::InMatch);
         let mut m = CnMyLeague::new();
-        assert_eq!(m.step(&c), StepOutcome::Wait, "比赛中没有「跳过比赛」就不按");
+        assert_eq!(m.step(&c), StepOutcome::Yield, "比赛中没有「跳过比赛」就不按");
         assert!(m.in_match());
     }
 
@@ -1174,7 +1256,7 @@ mod tests {
         );
         // 进球庆祝「累计进球」同屏时禁止误触 Start
         let o_goal = plain(&["跳过比赛", "累计进球"]);
-        assert_eq!(m.step(&ctx(&o_goal, Screen::InMatch)), StepOutcome::Wait);
+        assert_eq!(m.step(&ctx(&o_goal, Screen::InMatch)), StepOutcome::Yield);
         // 「确认跳过」→ UpConfirm；「对局获胜」→ Confirm（绝不按 Back）
         let o_confirm_skip = plain(&["确认跳过", "关闭"]);
         assert_eq!(

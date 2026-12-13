@@ -144,6 +144,75 @@ impl OcrThrottle {
         }
     }
 
+    /// 使用感知哈希（dHash）汉明距离判静帧：允许背景微弱流光（`dist <= max_still_dist`）
+    /// 仍视为静帧并触发指数退避，同时页面/按钮一变化立即归零复位。
+    pub fn decide_dhash(
+        &mut self,
+        now_ms: u64,
+        in_match: bool,
+        dhash: u64,
+        max_still_dist: u32,
+        force: bool,
+    ) -> ThrottleDecision {
+        let never_read = !self.ever_read;
+        let still = self.ever_read
+            && self.last_fingerprint != FINGERPRINT_UNKNOWN
+            && (dhash ^ self.last_fingerprint).count_ones() <= max_still_dist;
+
+        if still {
+            self.backoff = (self.backoff * 2).min(8);
+        } else {
+            self.backoff = 1;
+            self.last_fingerprint = dhash;
+        }
+
+        if force || never_read {
+            self.backoff = 1;
+            self.last_read_ms = now_ms;
+            self.last_fingerprint = dhash;
+            self.ever_read = true;
+            return ThrottleDecision {
+                should_read: true,
+                effective_interval_ms: 0,
+            };
+        }
+
+        let base = if in_match {
+            self.in_match_interval_ms
+        } else {
+            self.base_interval_ms
+        };
+        let with_empty = if self.empty_rounds >= 1 {
+            (base * 3).min(5000)
+        } else {
+            base
+        };
+        let effective = with_empty.saturating_mul(self.backoff as u64);
+
+        if now_ms.saturating_sub(self.last_read_ms) < effective {
+            return ThrottleDecision {
+                should_read: false,
+                effective_interval_ms: effective,
+            };
+        }
+
+        self.last_read_ms = now_ms;
+        ThrottleDecision {
+            should_read: true,
+            effective_interval_ms: effective,
+        }
+    }
+
+    /// 仅更新 `empty_rounds`，保留 `last_fingerprint` 与静帧退避状态：
+    /// 静态菜单读出文字后不应立即清空指纹，否则静帧退避永远不会生效。
+    pub fn note_result_keep_still(&mut self, had_text_or_box: bool) {
+        if had_text_or_box {
+            self.empty_rounds = 0;
+        } else {
+            self.empty_rounds = self.empty_rounds.saturating_add(1);
+        }
+    }
+
     /// 复位（切模块 / 手动重置时用）。
     pub fn reset(&mut self) {
         self.backoff = 1;

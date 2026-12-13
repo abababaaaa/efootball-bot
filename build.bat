@@ -4,49 +4,27 @@ REM   build.bat         -> release build, exe copied to dist\Ebot-r.exe
 REM   build.bat debug   -> debug build
 REM   build.bat test    -> run all unit tests
 setlocal
-set "TC=C:\rust-gnu-ascii"
-set "MINGW=C:\mingw64-portable\mingw64\bin"
-set "TARGET=C:\efootball-dx-ascii"
-
-if exist "%TC%\bin\cargo.exe" (
-  set "CARGO=%TC%\bin\cargo.exe"
-  set "PATH=%TC%\bin;%MINGW%;%PATH%"
-  set "RUSTFLAGS=-L native=C:/cargo-libs-ascii"
-) else (
-  where cargo.exe >nul 2>nul
-  if errorlevel 1 (
-    echo [ERROR] cargo.exe not found in %TC%\bin or PATH.
-    exit /b 1
-  )
-  set "CARGO=cargo.exe"
-  for /f "delims=" %%S in ('rustc --print sysroot') do set "SYSROOT=%%S"
-  if defined SYSROOT set "PATH=%SYSROOT%\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained;%PATH%"
-  set "TARGET=%LOCALAPPDATA%\EfootballBeta\target"
-)
-
-set "CARGO_TARGET_DIR=%TARGET%"
-
 cd /d "%~dp0"
-
-if /i "%~1"=="test" (
-  echo [1/1] cargo test --workspace
-  call "%CARGO%" test --manifest-path Cargo.toml --workspace
-  exit /b %ERRORLEVEL%
-)
-
+set "CARGO_TARGET_DIR=%LOCALAPPDATA%\EfootballBeta\target-msvc"
+set "CARGO_INCREMENTAL=1"
+set "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe"
+if /i "%~1"=="test" goto tests
 set "PROFILE=release"
-if /i "%~1"=="debug" set "PROFILE=debug"
-
-echo [1/2] cargo build %PROFILE%
-call "%CARGO%" build --manifest-path Cargo.toml -p bot-console --profile %PROFILE%
+if /i "%~1"=="debug" set "PROFILE=dev"
+cargo build -p bot-console --profile %PROFILE%
 if errorlevel 1 exit /b 1
-
-echo [2/2] copy to dist\Ebot-r.exe
+if "%PROFILE%"=="dev" exit /b 0
 if not exist dist mkdir dist
-copy /y "%TARGET%\%PROFILE%\bot-console.exe" "dist\Ebot-r.exe" >nul
-if errorlevel 1 exit /b 1
+if exist "dist\Ebot-r.exe.old" del /f /q "dist\Ebot-r.exe.old" >nul 2>&1
+copy /y "%CARGO_TARGET_DIR%\release\bot-console.exe" "dist\Ebot-r.exe" >nul 2>&1
+if errorlevel 1 (
+    if not exist "dist\_old" mkdir "dist\_old"
+    move /y "dist\Ebot-r.exe" "dist\Ebot-r.exe.old" >nul 2>&1
+    if errorlevel 1 move /y "dist\Ebot-r.exe" "dist\_old\Ebot-r-running-%RANDOM%.exe" >nul 2>&1
+    copy /y "%CARGO_TARGET_DIR%\release\bot-console.exe" "dist\Ebot-r.exe" >nul
+)
+exit /b %ERRORLEVEL%
 
-for %%F in ("dist\Ebot-r.exe") do echo     %%~fF  %%~zF bytes
-echo.
-echo Done. Run dist\Ebot-r.exe
-endlocal
+:tests
+cargo test --workspace
+exit /b %ERRORLEVEL%

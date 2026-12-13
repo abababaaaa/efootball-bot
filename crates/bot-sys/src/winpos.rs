@@ -62,13 +62,43 @@ pub fn move_onscreen(hwnd: isize) -> Result<(i32, i32), String> {
         return Err("GetWindowRect 失败（窗口可能已关闭）".into());
     }
 
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
     let mut work = Rect {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
-    let have_work = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work, 0) } != 0;
+    let mut have_work = false;
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon != 0 {
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+            work = mi.rc_work;
+            have_work = true;
+        }
+    }
+    if !have_work {
+        have_work = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work, 0) } != 0;
+    }
     if !have_work {
         work = Rect {
             left: 0,
@@ -127,11 +157,22 @@ pub fn is_fullscreen(hwnd: isize) -> bool {
         bottom: i32,
     }
 
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
     }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
     if hwnd == 0 {
         return false;
@@ -144,6 +185,22 @@ pub fn is_fullscreen(hwnd: isize) -> bool {
     };
     if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
         return false;
+    }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon != 0 {
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+            let m = mi.rc_monitor;
+            return wr.left <= m.left
+                && wr.top <= m.top
+                && wr.right >= m.right
+                && wr.bottom >= m.bottom;
+        }
     }
     let sw = unsafe { GetSystemMetrics(0) };
     let sh = unsafe { GetSystemMetrics(1) };

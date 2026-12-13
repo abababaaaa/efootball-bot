@@ -108,8 +108,7 @@ pub fn home(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::c(ui::ACCENT))
                                 .child("Ebot-r 正式版"),
-                        )
-                        .child(ui::tag_pill(crate::APP_VERSION, ui::Tone::Info)),
+                        ),
                 )
                 .child(
                     div()
@@ -1013,9 +1012,9 @@ fn display_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 ui::Tone::Danger
             },
             if crate::vision_client::find_vision_svc().is_some() {
-                "离线 PP-OCRv6 + YOLO26n（vision-svc.exe 已内嵌就绪，纯本地推理不联网、无需安装第三方依赖）。"
+                "离线纯 Rust PP-OCRv6 + YOLO26n（进程内原生推理，零子进程、无需 ONNX Runtime 或第三方依赖）。"
             } else {
-                "未找到 vision-svc.exe，视觉识别将不可用，请重新下载或构建完整版。"
+                "未找到离线模型文件，视觉识别将不可用，请重新下载或构建完整版。"
             },
         ))
         .child(
@@ -1467,7 +1466,8 @@ pub fn update(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         _ => ui::card()
             .gap(px(10.))
             .child(ui::card_title("更新日志"))
-            .child(ui::note("暂无更新记录（Rust 重写版尚未接线自动更新后端）"))
+            .child(ui::note(app.pending_update.as_ref().and_then(|info| info.body.clone())
+                .unwrap_or_else(|| "点击顶栏版本号查看更新详情和 GitHub 发布记录。".into())))
             .into_any_element(),
     }
 }

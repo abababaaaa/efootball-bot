@@ -26,7 +26,7 @@
 //!
 //! 主干流程：主页 → 开赛 → 比赛 → 结算 → 回主页 → 记账 → 停止条件。
 
-use std::collections::VecDeque;
+
 
 use bot_core::catalog::ids;
 use bot_engine::decide::{ActionKind, Screen};
@@ -116,7 +116,7 @@ pub struct MyLeague {
     /// 连续重启失败次数（≥3 熔断）。
     skip_fail_streak: u32,
     /// 主菜单 / 比赛大厅进入「我的联赛」的导航按键队列。
-    nav_queue: VecDeque<ActionKind>,
+    nav_queue: crate::GuardedQueue,
     /// 主菜单 / 比赛大厅导航后的冷却拍数。
     nav_cooldown: u32,
 }
@@ -167,7 +167,7 @@ impl MyLeague {
             skip_countdown_logged: false,
             skip_count: 0,
             skip_fail_streak: 0,
-            nav_queue: VecDeque::new(),
+            nav_queue: crate::GuardedQueue::new(),
             nav_cooldown: 0,
         }
     }
@@ -527,9 +527,25 @@ impl MyLeague {
             }
         })
     }
+
+    fn navigate(&mut self, screen: Screen, down: usize, right: usize) -> StepOutcome {
+        self.nav_queue.replace_on(screen, std::iter::repeat_n(ActionKind::Down, down)
+            .chain([ActionKind::Left; 6])
+            .chain(std::iter::repeat_n(ActionKind::Right, right))
+            .chain([ActionKind::Confirm]));
+        self.nav_cooldown = 3;
+        self.nav_queue.peek_for(screen).map_or(StepOutcome::Wait, StepOutcome::Act)
+    }
 }
 
 impl Scenario for MyLeague {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.nav_queue.on_receipt(action, receipt);
+        self.purchase.on_action_receipt(action, receipt);
+        self.swap.on_action_receipt(action, receipt);
+        self.post_match.on_action_receipt(action, receipt);
+    }
+
     fn id(&self) -> &'static str {
         if self.swap_test_only {
             ids::INTL_SWAP_TEST
@@ -621,6 +637,10 @@ impl Scenario for MyLeague {
 
         // 先看实际界面，再决定阶段（界面是权威，阶段只是记忆）
         let hud = Self::looks_like_match_hud(ctx.ocr);
+        if hud || !matches!(ctx.screen, Screen::MainMenu | Screen::MatchHub) {
+            self.nav_queue.clear();
+            self.nav_cooldown = 0;
+        }
         if hud || ctx.screen == Screen::InMatch {
             self.phase = MlPhase::InMatch;
             self.in_match_frames = self.in_match_frames.saturating_add(1);
@@ -639,7 +659,8 @@ impl Scenario for MyLeague {
                 } else {
                     self.skip_delay_s.min(300)
                 };
-                let needed_frames = (delay_s as u32).saturating_mul(5);
+                // 与其他模块统一按 900ms/拍换算（旧实现按 200ms 乘 5 会把 15s 拖成 ~67.5s）
+                let needed_frames = ((delay_s as u32).saturating_mul(1000)).div_ceil(900);
                 if self.in_match_frames <= needed_frames {
                     if !self.skip_countdown_logged {
                         self.skip_countdown_logged = true;
@@ -663,8 +684,10 @@ impl Scenario for MyLeague {
             if crate::is_in_match_cutscene_skip(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
-            // 比赛里**不按键**：方向键会真的操控球员
-            return StepOutcome::Wait;
+            // 仅已确认的比赛允许快进，重启期间保持静默。
+            return if ctx.screen == Screen::InMatch && !self.skip_requested {
+                StepOutcome::Yield
+            } else { StepOutcome::Wait };
         }
 
         // 记录关键比赛正向证据（弹窗/主页预告/受限难度页副标题）：宁可多打一场也不误弃关键场
@@ -683,6 +706,7 @@ impl Scenario for MyLeague {
         // 放在比赛内早退**之后**是刻意的：地图页永远不该在比赛中出现，
         // 真出现了说明识别出了问题，此时按 Y/↑ 会操控球员。
         if let Some(out) = self.step_post_match(ctx) {
+            self.nav_queue.clear();
             return out;
         }
 
@@ -701,6 +725,7 @@ impl Scenario for MyLeague {
         // 而主页判定正是靠这几个词 —— 认成主页会在文档上空按 A（实机卡死 41 分钟）。
         // `streak < 1` 等一拍也是正式版的写法：白屏过渡帧也会命中「大部分是亮底」。
         if Self::is_league_info_page(ctx) {
+            self.nav_queue.clear();
             // 错误点只在第一次命中时报一次（正式版 `_streak == 0` 时打 Error）——
             // 顺序是「先报点、再等一拍」：C# 的日志打在 `RunOnceAsync` 的界面记忆段，
             // 而等待发生在 `MatchBrain.Decide`，日志先于决策。
@@ -763,6 +788,7 @@ impl Scenario for MyLeague {
         //   终场/难度/赛前）。命中就跳过引导，保住「半途启动直接续接」；
         // - `is_other`：别的模块的残留页。命中就 B 退回。
         if let Some(out) = self.step_home_guide(ctx) {
+            self.nav_queue.clear();
             return out;
         }
 
@@ -773,6 +799,7 @@ impl Scenario for MyLeague {
         // 物品页」五段导航，物品页上 Y 是排序。先购买的话 Y 会按在物品页上，
         // 两边都乱。而且阵容里有人满级不换，接下来的比赛评分会一路掉。
         if let Some(out) = self.step_swap(ctx) {
+            self.nav_queue.clear();
             return out;
         }
 
@@ -784,11 +811,12 @@ impl Scenario for MyLeague {
         // 返回 `None` 表示它不介入（没配目标 / 已满足 / 本场已放弃），
         // 这时才轮到难度核验与开赛。
         if let Some(out) = self.purchase.step(ctx.screen, ctx.ocr, ctx.frame) {
+            self.nav_queue.clear();
             return out;
         }
 
-        // 主菜单 / 比赛大厅进入「我的联赛」的按键队列优先吐完
-        if let Some(a) = self.nav_queue.pop_front() {
+        // 导航只在生成序列的页面续发。
+        if let Some(a) = self.nav_queue.peek_for(ctx.screen) {
             return StepOutcome::Act(a);
         }
         if self.nav_cooldown > 0 {
@@ -810,35 +838,16 @@ impl Scenario for MyLeague {
                 {
                     return StepOutcome::Act(ActionKind::Confirm);
                 }
-                let off = crate::hub_tile::find_tile_offset(ctx.ocr, "我的联赛").unwrap_or(2);
-                for _ in 0..6 {
-                    self.nav_queue.push_back(ActionKind::Left);
-                }
-                for _ in 0..off {
-                    self.nav_queue.push_back(ActionKind::Right);
-                }
-                self.nav_queue.push_back(ActionKind::Confirm);
-                self.nav_cooldown = 3;
-                StepOutcome::Act(self.nav_queue.pop_front().unwrap_or(ActionKind::Confirm))
+                let Some(off) = crate::hub_tile::find_tile_offset(ctx.ocr, "我的联赛") else {
+                    return StepOutcome::Wait;
+                };
+                self.navigate(ctx.screen, 0, off as usize)
             }
             Screen::MainMenu | Screen::LeaguePage | Screen::DifficultyPage => {
                 // 若在顶层主菜单（底部「比赛 / 我的球队 / 合约」卡片行可读）：先进「比赛」大厅
                 if ctx.screen == Screen::MainMenu {
                     if let Some(off) = crate::hub_tile::find_main_menu_match_offset(ctx.ocr) {
-                        for _ in 0..5 {
-                            self.nav_queue.push_back(ActionKind::Down);
-                        }
-                        for _ in 0..6 {
-                            self.nav_queue.push_back(ActionKind::Left);
-                        }
-                        for _ in 0..off {
-                            self.nav_queue.push_back(ActionKind::Right);
-                        }
-                        self.nav_queue.push_back(ActionKind::Confirm);
-                        self.nav_cooldown = 3;
-                        return StepOutcome::Act(
-                            self.nav_queue.pop_front().unwrap_or(ActionKind::Confirm),
-                        );
+                        return self.navigate(ctx.screen, 5, off as usize);
                     }
                 }
 
@@ -946,6 +955,26 @@ mod tests {
     use bot_vision::OcrWord;
     use crate::ModuleConfig;
 
+    #[test]
+    fn arriving_at_hub_revokes_menu_navigation() {
+        let mut m = ml();
+        m.navigate(Screen::MainMenu, 5, 1);
+        m.on_action_receipt(ActionKind::Down, bot_engine::ActionReceipt::Deferred);
+        let o = ocr_with(&[]);
+        let c = ctx(&o, Screen::MatchHub, ModuleConfig::default());
+        assert_eq!(m.step(&c), StepOutcome::Wait);
+        assert!(m.nav_queue.is_empty());
+    }
+
+    #[test]
+    fn missing_tile_waits_without_navigation() {
+        let o = ocr_with(&[]);
+        let mut m = ml();
+        let c = ctx(&o, Screen::MatchHub, ModuleConfig::default());
+        assert_eq!(m.step(&c), StepOutcome::Wait);
+        assert!(m.nav_queue.is_empty());
+    }
+
     fn ml() -> MyLeague {
         MyLeague::new()
     }
@@ -958,7 +987,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         }
     }
 
@@ -1000,7 +1029,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((frame.0.as_slice(), frame.1, frame.2)),
-            config: cfg,
+            dets: &[], config: cfg,
         }
     }
     #[test]
@@ -1381,7 +1410,7 @@ mod tests {
         let o_match = ocr_with(&["0-0"]);
         let c_match = ctx(&o_match, Screen::InMatch, cfg);
         for _ in 0..6 {
-            assert_eq!(me.step(&c_match), StepOutcome::Wait);
+            assert!(matches!(me.step(&c_match), StepOutcome::Wait | StepOutcome::Yield));
         }
         let effects = me.take_effects();
         assert!(

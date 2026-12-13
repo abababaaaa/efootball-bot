@@ -78,7 +78,9 @@ impl EngineIo for ScriptedIo {
             evidence: format!("脚本帧 #{i}"),
             words: 0,
             dets: 0,
+            hold: None,
             blind: false,
+            ..Default::default()
         })
     }
 

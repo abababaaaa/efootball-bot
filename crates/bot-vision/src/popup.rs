@@ -179,7 +179,8 @@ pub fn find_buttons(
         return Vec::new();
     };
     let mut out: Vec<PopupButton> = Vec::new();
-    for word in ocr.words.iter() {
+    let merged = ocr.merged_words();
+    for word in merged.iter() {
         let norm = word.norm().norm().to_string();
         if norm.is_empty() {
             continue;
@@ -229,7 +230,7 @@ pub fn find_buttons(
             None => out.push(button),
         }
     }
-    out.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| a.y.total_cmp(&b.y));
     out
 }
 
@@ -249,8 +250,7 @@ pub fn focused(buttons: &[PopupButton]) -> Option<usize> {
     blue_order.sort_by(|&a, &b| {
         buttons[b]
             .blue_ratio
-            .partial_cmp(&buttons[a].blue_ratio)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&buttons[a].blue_ratio)
     });
     let top_blue = buttons[blue_order[0]].blue_ratio;
     let second_blue = if blue_order.len() >= 2 {
@@ -360,11 +360,85 @@ pub fn describe(buttons: &[PopupButton]) -> String {
         .join(" / ")
 }
 
+/// 来自 YOLO 的弹窗空间线索（均为归一化 `[x, y, w, h]` 左上角+宽高）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PopupHints {
+    /// 弹窗大框（`dialog_box`）：用于隔离底层半透明背景透出的菜单/返回干扰字。
+    pub dialog_box: Option<[f64; 4]>,
+    /// 焦点选中框（`focus_ring`）：用于辅助判断当前光标停在「确定」还是「取消」上。
+    pub focus_box: Option<[f64; 4]>,
+}
+
+fn filter_ocr_in_box(ocr: &OcrResult, rect: [f64; 4]) -> OcrResult {
+    const PAD: f64 = 0.02;
+    let x0 = (rect[0] - PAD).max(0.0);
+    let y0 = (rect[1] - PAD).max(0.0);
+    let x1 = (rect[0] + rect[2] + PAD).min(1.0);
+    let y1 = (rect[1] + rect[3] + PAD).min(1.0);
+    let words = ocr
+        .words
+        .iter()
+        .filter(|w| {
+            let cy = w.center_y();
+            w.x >= x0 && w.x <= x1 && cy >= y0 && cy <= y1
+        })
+        .cloned()
+        .collect();
+    OcrResult {
+        words,
+        width: ocr.width,
+        height: ocr.height,
+    }
+}
+
+fn focused_by_box(buttons: &[PopupButton], focus_box: Option<[f64; 4]>) -> Option<usize> {
+    let rect = focus_box?;
+    const PAD: f64 = 0.02;
+    let x0 = (rect[0] - PAD).max(0.0);
+    let y0 = (rect[1] - PAD).max(0.0);
+    let x1 = (rect[0] + rect[2] + PAD).min(1.0);
+    let y1 = (rect[1] + rect[3] + PAD).min(1.0);
+    let hits: Vec<usize> = buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.x >= x0 && b.x <= x1 && b.y >= y0 && b.y <= y1)
+        .map(|(i, _)| i)
+        .collect();
+    if hits.len() == 1 {
+        Some(hits[0])
+    } else {
+        None
+    }
+}
+
 /// 决定弹窗该怎么按。
 ///
 /// 返回 `(动作, 理由)`，理由直接进日志 —— 复盘时「为什么按了上」比「按了上」重要。
 pub fn decide(ocr: Option<&OcrResult>, frame: Option<(&[u8], u32, u32)>) -> (PopupAction, String) {
-    if let Some(ocr) = ocr {
+    decide_with_hints(ocr, frame, PopupHints::default())
+}
+
+/// 统一弹窗小管家：结合 YOLO 提供的 `dialog_box`（隔离背景字）与 `focus_box`（焦点辅助）判定动作。
+pub fn decide_with_hints(
+    ocr: Option<&OcrResult>,
+    frame: Option<(&[u8], u32, u32)>,
+    hints: PopupHints,
+) -> (PopupAction, String) {
+    // 若 YOLO 框出了弹窗大框，优先只看弹窗内部的 OCR 文字，彻底隔离半透明背景的「返回/取消」干扰。
+    let scoped_ocr = match (ocr, hints.dialog_box) {
+        (Some(raw), Some(dbox)) => {
+            let filtered = filter_ocr_in_box(raw, dbox);
+            if filtered.words.is_empty() {
+                None
+            } else {
+                Some(filtered)
+            }
+        }
+        _ => None,
+    };
+    let effective_ocr = scoped_ocr.as_ref().or(ocr);
+
+    if let Some(ocr) = effective_ocr {
         if is_replace_dialog(ocr) {
             return (
                 PopupAction::UpThenConfirm,
@@ -373,7 +447,7 @@ pub fn decide(ocr: Option<&OcrResult>, frame: Option<(&[u8], u32, u32)>) -> (Pop
         }
         if is_skip_match_dialog(ocr) {
             let buttons = find_buttons(Some(ocr), frame);
-            if let Some(fi) = focused(&buttons) {
+            if let Some(fi) = focused(&buttons).or_else(|| focused_by_box(&buttons, hints.focus_box)) {
                 if buttons[fi].is_confirm {
                     return (
                         PopupAction::PressConfirm,
@@ -387,10 +461,10 @@ pub fn decide(ocr: Option<&OcrResult>, frame: Option<(&[u8], u32, u32)>) -> (Pop
             );
         }
     }
-    if frame.is_none() {
+    if frame.is_none() && hints.focus_box.is_none() {
         return (PopupAction::None, "没有像素帧，高光读不出：不猜".into());
     }
-    let buttons = find_buttons(ocr, frame);
+    let buttons = find_buttons(effective_ocr, frame);
     if buttons.is_empty() {
         return (PopupAction::None, "未识别到按钮词".into());
     }
@@ -408,7 +482,7 @@ pub fn decide(ocr: Option<&OcrResult>, frame: Option<(&[u8], u32, u32)>) -> (Pop
             )
         };
     }
-    let Some(fi) = focused(&buttons) else {
+    let Some(fi) = focused(&buttons).or_else(|| focused_by_box(&buttons, hints.focus_box)) else {
         let confirm_btn = buttons.iter().find(|b| b.is_confirm);
         let cancel_btn = buttons.iter().find(|b| !b.is_confirm);
         let Some(cb) = confirm_btn else {
@@ -695,6 +769,44 @@ mod tests {
         // 2) 蓝底已在「确认跳过」→ 直接 A（不再多按一次上）
         let buf_confirm = make_frame(0.63, 0.69);
         let (act2, note2) = decide(Some(&o), Some((&buf_confirm, 1280, 720)));
+        assert_eq!(act2, PopupAction::PressConfirm, "note={note2}");
+    }
+
+    #[test]
+    fn dialog_box_isolates_background_back_button_on_single_confirm_popup() {
+        // 典型国服「完成挑战5」弹窗：居中弹窗里只有「确定」，但左下角半透明背景透出「返回」
+        let o = ocr(vec![
+            ("完成挑战5", 0.50, 0.56),
+            ("确定", 0.50, 0.76),
+            ("返回", 0.12, 0.90),
+        ]);
+        let buf = vec![40u8; 320 * 180 * 4]; // 无明显亮度的中性底帧
+        let hints = PopupHints {
+            dialog_box: Some([0.21, 0.13, 0.58, 0.73]),
+            focus_box: None,
+        };
+        let (act, note) = decide_with_hints(Some(&o), Some((&buf, 320, 180)), hints);
+        assert_eq!(act, PopupAction::PressConfirm, "背景「返回」应被弹窗大框隔离：{note}");
+        assert!(note.contains("单按钮弹窗"), "应判成单按钮弹窗：{note}");
+    }
+
+    #[test]
+    fn focus_box_guides_direction_when_pixel_luma_is_unavailable() {
+        let o = ocr(vec![("确定", 0.50, 0.60), ("取消", 0.50, 0.74)]);
+        // 焦点框套在下方「取消」上 → 即使无像素帧也应精准判出 UpThenConfirm
+        let hints_cancel = PopupHints {
+            dialog_box: Some([0.25, 0.25, 0.50, 0.60]),
+            focus_box: Some([0.38, 0.70, 0.24, 0.08]),
+        };
+        let (act1, note1) = decide_with_hints(Some(&o), None, hints_cancel);
+        assert_eq!(act1, PopupAction::UpThenConfirm, "note={note1}");
+
+        // 焦点框套在上方「确定」上 → 直接 PressConfirm
+        let hints_confirm = PopupHints {
+            dialog_box: Some([0.25, 0.25, 0.50, 0.60]),
+            focus_box: Some([0.38, 0.56, 0.24, 0.08]),
+        };
+        let (act2, note2) = decide_with_hints(Some(&o), None, hints_confirm);
         assert_eq!(act2, PopupAction::PressConfirm, "note={note2}");
     }
 }

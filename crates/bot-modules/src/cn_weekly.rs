@@ -6,8 +6,7 @@
 //!
 //! 1. **主页到不了活动列表**。国服主页是「页签 + 卡行」，占位版只按一次 A，
 //!    而 A 落在哪张卡上取决于游戏记住的焦点位置（实机 2026-11-05：三拍导航
-//!    永远到不了目的地）。正式版用「上×2 → 左×4 → 右 → 下×N → 左×M → A」的
-//!    饱和归位序列，并把 `(N,M)` 做成六档阶梯逐轮换，新版 UI 改卡序也不会死循环。
+//!    永远到不了目的地）。切换页签后重新读图，定位左侧「比赛活动」再点击。
 //! 2. **难度页两个版本**。2026-10-18 旧版没有底行「取消/确认」（A=勾选、RT=确定），
 //!    2026-11-04 起是国际服同款底行。占位版只有横排游标一套配方。
 //! 3. **巡回赛主要奖励要靠 i 弹窗核验 x/x**。主页的绿勾只表示「已有奖励被领过」，
@@ -24,7 +23,7 @@
 //!   就会「全满 → 退列表 → 槽位+1 → 又是同一张卡 → 全满」无限打转
 //!   （实机 2026-11-20：槽位从 1 涨到 306，空转 7 小时，接力永不触发）。
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use bot_engine::decide::{ActionKind, Screen};
 use bot_engine::SideEffect;
@@ -44,12 +43,6 @@ const fn frames(ms: u32) -> u32 {
 
 /// 活动列表的卡位上限（正式版 `MaxEventSlots`）。超过它说明「右移只会饱和」。
 pub const MAX_EVENT_SLOTS: i64 = 6;
-
-/// 主页卡行策略阶梯（正式版 `HomeCardStrategies`）：先下 N 次再左 M 次。
-///
-/// 新版 UI 的卡序/行数一变，某一档就到不了目的地；逐轮换档比把某一版布局
-/// 写死成一个魔法序列安全得多。
-pub const HOME_CARD_STRATEGIES: [(u32, u32); 6] = [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (1, 0)];
 
 /// 主页导航连续失败几次后暂停（正式版 `_attempts > 4`）。
 const MAX_HOME_ATTEMPTS: u32 = 4;
@@ -129,7 +122,8 @@ impl CwPhase {
 /// 国服周活动状态机。
 pub struct CnWeekly {
     phase: CwPhase,
-    queue: VecDeque<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
     cooldown: u32,
     effects: Vec<SideEffect>,
     in_match: bool,
@@ -151,6 +145,8 @@ pub struct CnWeekly {
     /// 本轮队列是否来自「主页导航」（若中途已进入活动列表/介绍页，立刻清空残留键，
     /// 避免主页导航里的 `Right` 误按在「对阵电脑 | 对阵玩家」顶栏上切进 PVP）。
     queue_from_home_nav: bool,
+    pending_event_slot: Option<usize>,
+    event_move: Option<(u64, u8)>,
     // ---- 活动槽位 ----
     slot_index: i64,
     /// 活动列表中已检测出右上角绿勾的活动槽位（拉黑，绝不再进入）。
@@ -212,11 +208,17 @@ impl Default for CnWeekly {
     }
 }
 
+fn event_mark(ctx: &ModuleContext<'_>, slot: usize) -> bool {
+    let (left, right) = [(0.08, 0.36), (0.38, 0.67), (0.69, 0.98)][slot.min(2)];
+    crate::weekly::card_mark(ctx, left, right).is_some()
+}
+
 impl CnWeekly {
     pub fn new() -> Self {
         Self {
             phase: CwPhase::Flow,
-            queue: VecDeque::new(),
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
             cooldown: 0,
             effects: Vec::new(),
             in_match: false,
@@ -229,6 +231,8 @@ impl CnWeekly {
             nav_unknown: 0,
             last_unknown_log: None,
             queue_from_home_nav: false,
+            pending_event_slot: None,
+            event_move: None,
             slot_index: 0,
             event_done_slots: BTreeSet::new(),
             squad_configured: false,
@@ -305,10 +309,10 @@ impl CnWeekly {
     /// 导航会在第 2 枚之后就开始倒计时，最后那枚 A 之后的 3 秒缩水成 1 秒，
     /// 页面还没变就重发一次（正是正式版 2026-11-25「连按 A 45 秒被判超时」的成因）。
     fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
+        self.pending_event_slot = None;
+        self.event_move = None;
         self.queue_from_home_nav = false;
-        for a in seq {
-            self.queue.push_back(*a);
-        }
+        self.queue.replace_on(self.queue_screen, seq.iter().copied());
         self.cooldown = frames(wait_ms);
         self.next()
     }
@@ -323,7 +327,7 @@ impl CnWeekly {
     }
 
     fn next(&mut self) -> StepOutcome {
-        match self.queue.pop_front() {
+        match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
             None => StepOutcome::Wait,
         }
@@ -360,29 +364,6 @@ impl CnWeekly {
             self.streak.max(1)
         };
         cn_advance::advance_at(ctx, attempt, what, fallback, words, &mut self.effects)
-    }
-
-    /// 主页导航序列：上×2 → 左×4 → 右 → 下×N → 左×M → A。
-    fn home_nav_sequence(&mut self) -> (Vec<ActionKind>, u32, u32) {
-        let (down, left) = HOME_CARD_STRATEGIES[self.nav_tries % HOME_CARD_STRATEGIES.len()];
-        self.nav_tries += 1;
-        let mut seq = vec![
-            ActionKind::Up,
-            ActionKind::Up,
-            ActionKind::Left,
-            ActionKind::Left,
-            ActionKind::Left,
-            ActionKind::Left,
-            ActionKind::Right,
-        ];
-        for _ in 0..down {
-            seq.push(ActionKind::Down);
-        }
-        for _ in 0..left {
-            seq.push(ActionKind::Left);
-        }
-        seq.push(ActionKind::Confirm);
-        (seq, down, left)
     }
 
     // ---- 控制方式核验（右上角点「小人」）----
@@ -489,13 +470,40 @@ impl CnWeekly {
 
     // ---- 主页 → 活动列表 ----
 
-    fn navigate_to_event_list(&mut self, reason: &str) -> StepOutcome {
-        let (seq, down, left) = self.home_nav_sequence();
-        let n = self.nav_tries;
-        self.info(format!(
-            "主页导航（{reason}·第 {n} 次，下×{down} 左×{left}）：上×2 → 左×4 归位推荐页签 → 右进比赛页签 → 进卡行选「比赛活动」→ A"
-        ));
-        let out = self.begin(&seq, HOME_NAV_WAIT_MS);
+    fn navigate_to_event_list(&mut self, ctx: &ModuleContext<'_>, cw: CwScreen) -> StepOutcome {
+        self.nav_tries += 1;
+        let (label, target) = if cw == CwScreen::HomeMatch {
+            // 下键可能落到天梯。只点左卡标题，不接受中间卡、顶栏或活动说明。
+            let card = ctx.ocr.words_in(0.06, 0.46, 0.33, 0.80);
+            let title = card.iter().copied().find(|w| {
+                let text = w.norm().norm().replace(' ', "");
+                text == "比赛活动" || (text == "比赛" && card.iter().any(|right| {
+                    right.norm().norm() == "活动"
+                        && (right.y - w.y).abs() < 0.02
+                        && (0.0..0.10).contains(&(right.x - w.x))
+                }))
+            });
+            ("比赛活动", title)
+        } else {
+            ("比赛", ctx.ocr.words_in(0.30, 0.025, 0.46, 0.13).into_iter()
+                .find(|w| w.norm().norm().replace(' ', "") == "比赛"))
+        };
+        let point = target.map(|word| (word.x, word.y)).or_else(|| {
+            matches!(cw, CwScreen::HomeClub | CwScreen::HomeSigning | CwScreen::HomeShop)
+                .then_some(brain::MATCH_TAB)
+        });
+        if let Some((x, y)) = point {
+            self.info(format!("主页导航：点击「{label}」({x:.3}, {y:.3})，等待回读"));
+            self.effects.push(SideEffect::Click { x, y, hold_ms: 70, foreground: false });
+            return self.wait(HOME_NAV_WAIT_MS);
+        }
+        if cw == CwScreen::HomeMatch {
+            self.warn("未定位到左侧「比赛活动」，等待重读，跳过确认");
+            return self.wait(900);
+        }
+        // 推荐页漏读顶栏时只切页签，绝不预排下移或确认。
+        use ActionKind::{Left, Right, Up};
+        let out = self.begin(&[Up, Up, Left, Left, Left, Left, Right], 1200);
         self.queue_from_home_nav = true;
         out
     }
@@ -522,7 +530,8 @@ impl CnWeekly {
                 }
             }
         }
-        while self.event_done_slots.contains(&self.slot_index) && self.slot_index <= MAX_EVENT_SLOTS
+        while self.slot_index <= MAX_EVENT_SLOTS && (self.event_done_slots.contains(&self.slot_index)
+            || (self.slot_index < 3 && event_mark(ctx, self.slot_index as usize)))
         {
             self.slot_index += 1;
         }
@@ -544,7 +553,8 @@ impl CnWeekly {
         if self.attempts > 4 {
             if self.slot_index > 0 {
                 let n = self.slot_index;
-                return self.finish_all_events(&format!("槽位 {n} 多次未进入活动卡：可见活动已全部刷完"));
+                self.effects.push(SideEffect::Capture { tag: "event-nav".into(), reason: format!("槽位 {n} 进入失败") });
+                return StepOutcome::Error(format!("活动槽位 {n} 多次未能确认进入，无法判定全部完成"));
             }
             self.warn("活动列表：多次未进入活动卡，B 退回主页重新导航");
             self.set_phase(CwPhase::Flow);
@@ -563,7 +573,49 @@ impl CnWeekly {
             seq.push(ActionKind::Right);
         }
         seq.push(ActionKind::Confirm);
-        self.begin(&seq, ENTER_WAIT_MS)
+        let first = self.begin(&seq, ENTER_WAIT_MS);
+        self.pending_event_slot = Some(slot as usize);
+        first
+    }
+
+    // 按下确认前重读当前活动卡，拒绝在另一页、PVP 页或已打勾的卡上消费旧指令。
+    fn check_event_queue(&mut self, ctx: &ModuleContext<'_>, cw: CwScreen) -> bool {
+        let Some(slot) = self.pending_event_slot else { return true; };
+        let head = self.queue.clone().peek_for(ctx.screen);
+        let confirm = head == Some(ActionKind::Confirm);
+        let same_list = cw == CwScreen::EventsList && !ctx.screen.is_popup_like()
+            && !brain::is_pvp_tab_selected(ctx.frame);
+        let hash = ctx.frame.map(|(pixels,w,h)| bot_vision::ui_dhash(pixels,w,h));
+        // 右移后必须看到卡行发生变化。保持队列不动，给界面三拍完成动画。
+        if let (true, Some((before, tries)), Some(current)) = (same_list, self.event_move, hash) {
+            if (before ^ current) & 0x0000_ffff_ffff_0000 != 0 {
+                self.event_move = None;
+            } else if tries < 3 {
+                self.event_move = Some((before, tries + 1));
+                return false;
+            }
+        }
+        // 横向滚动后槽位是逻辑编号，扫描器给出的是视口内编号。
+        if same_list && confirm && event_mark(ctx, slot) {
+            self.slot_index = slot as i64 + 1;
+        }
+        let target_ok = !confirm || (ctx.frame.is_some()
+            && !event_mark(ctx, slot)
+            && !self.event_done_slots.contains(&(slot as i64))
+            && brain::scan_event_list_cards(ctx.frame).iter().any(|&(n, done)| n == slot.min(2) && !done));
+        if same_list && self.event_move.is_none() && target_ok && head.is_some() {
+            if head == Some(ActionKind::Right) {
+                self.event_move = hash.map(|h| (h, 0));
+            }
+
+            return true;
+        }
+        self.queue.clear();
+        self.pending_event_slot = None;
+        self.event_move = None;
+        self.cooldown = 0;
+        self.info("活动列表或目标卡状态已变化，撤销剩余按键并重新定位");
+        false
     }
 
     // ---- 全部刷完 ----
@@ -758,7 +810,7 @@ impl CnWeekly {
             self.set_phase(CwPhase::Flow);
             return StepOutcome::Wait;
         }
-        if ctx.screen == Screen::HasConfirm {
+        if ctx.screen == Screen::HasConfirm && cw != CwScreen::ChallengeList {
             self.attempts += 1;
             if self.attempts > 6 {
                 self.set_phase(CwPhase::Flow);
@@ -797,18 +849,48 @@ impl CnWeekly {
             return self.begin(&[ActionKind::Up, ActionKind::Confirm], SQUAD_WAIT_MS);
         }
 
-        let cards = brain::scan_challenge_cards(ctx.ocr, ctx.frame);
-        let visible: String = cards.iter().map(|c| c.index.to_string()).collect::<Vec<_>>().join(",");
-        if visible != self.ch_last_visible {
-            self.ch_last_visible = visible.clone();
-            self.ch_edge_probes = 0;
+        let mut cards = brain::scan_challenge_cards(ctx.ocr, ctx.frame);
+        // YOLO 绿勾只证明本卡完成，不能推断左侧所有卡均已完成。
+        let mut detected_checks = Vec::new();
+        if !ctx.dets.is_empty() {
+            let lefts: Vec<_> = cards.iter().map(|card| {
+                ctx.ocr.words.iter().find(|w| brain::challenge_card_number(w) == Some(card.index))
+                    .map_or(0.122 + card.slot as f64 * 0.30, |w| w.x) - brain::CHALLENGE_NUMBER_INSET
+            }).collect();
+            for (i, card) in cards.iter_mut().enumerate() {
+                let left = lefts[i];
+                let right = lefts.get(i + 1).copied().unwrap_or(left + 0.30);
+                match crate::weekly::card_mark(ctx, left, right) {
+                    Some(bot_engine::DetClass::LockIcon) => card.locked = true,
+                    Some(bot_engine::DetClass::CheckMark) => detected_checks.push(card.index),
+                    _ => {}
+                }
+            }
         }
+        let focused = brain::detect_focused_challenge_card(ctx.ocr, ctx.frame);
+        let has_peek = brain::has_right_edge_peek_card(ctx.frame);
+        let visible = format!("{:?} 焦点={focused:?} 右侧露卡={has_peek}",
+            cards.iter().map(|c| (c.index, c.checked)).collect::<Vec<_>>());
+        if visible != self.ch_last_visible {
+            self.ch_last_visible = visible;
+            self.ch_edge_probes = 0;
+            // 移动后至少复核两次同一组卡号、焦点和勾选状态。
+            return self.wait(450);
+        }
+        if cards.is_empty() || focused.is_none() {
+            self.attempts += 1;
+            if self.attempts >= 5 {
+                return self.refresh_challenge_list("卡号或白色焦点不明确，拒绝盲按确认");
+            }
+            return self.wait(600);
+        }
+        self.attempts = 0;
         for c in &cards {
             if c.checked {
                 self.ch_local_done.insert(c.index);
             }
         }
-        let is_done = |c: &brain::CwChallengeCard| -> bool {
+        let previously_done = |c: &brain::CwChallengeCard| -> bool {
             c.checked
                 || self.ch_local_done.contains(&c.index)
                 || self.ch_blocked.contains(&c.index)
@@ -818,67 +900,41 @@ impl CnWeekly {
         // 2. 若本页所有卡均无绿勾：默认打第一张未锁卡；
         // 3. 若本页范围内全部有绿勾（或末张卡已有绿勾）：先向右翻页确认是否有屏外卡，
         //    无页面变化即确认全部完成，退回活动列表切下一个大活动。
-        let last_checked_pos = cards.iter().rposition(|c| is_done(c));
+        let last_checked_pos = cards.iter().rposition(&previously_done);
+        let is_done = |c: &brain::CwChallengeCard| previously_done(c) || detected_checks.contains(&c.index);
         let target = match last_checked_pos {
             Some(pos) => cards[pos + 1..]
                 .iter()
                 .find(|c| !c.locked && !is_done(c)),
             None => cards.iter().find(|c| !c.locked && !is_done(c)),
         };
-        let has_peek = brain::has_right_edge_peek_card(ctx.frame);
-        let rightmost_checked = brain::rightmost_challenge_card_checked(ctx.frame);
-        // 视觉兜底：即使模板数字 OCR 漏读最后一张卡号，只要视觉确认「最右可见卡已打钩且右侧无半边卡」，
-        // 也按全部打完流程走「右滑一次确认不动 → B 退出」，绝不卡死在清单页！
-        let all_visible_done = target.is_none() || (rightmost_checked && !has_peek);
-        if all_visible_done {
-            if ctx.frame.is_some() && !has_peek {
-                // 先视觉判断最右卡已打钩且无半边卡，再向右滑动 1 次确认画面不动，随后立刻 B 退出！
-                if self.ch_edge_probes == 0 {
-                    self.ch_edge_probes = 1;
-                    self.info(format!(
-                        "挑战清单：最右可见卡 [{visible}] 已打钩且右侧无半边卡，向右滑动一次确认画面是否不动"
-                    ));
-                    return self.begin_one(ActionKind::Right, 1200);
-                }
-                self.success(format!(
-                    "挑战清单：向右确认画面未动且末卡已打钩（[{visible}]），判定本活动全部完成，B 退出"
-                ));
+        let Some(target) = target else {
+            let at_end = !has_peek && cards.last().is_some_and(|c| Some(c.index) == focused);
+            if at_end && self.ch_edge_probes >= 2 && cards.iter().all(|c| is_done(c)) {
+                self.event_done_slots.insert(self.slot_index);
+                self.success("挑战清单末卡已选中，连续两次右移无变化，右侧无露卡，退出当前活动");
                 self.reset_challenge_state();
                 self.set_phase(CwPhase::Retreating);
                 return self.begin_one(ActionKind::Back, BACK_WAIT_MS);
             }
-            if self.ch_edge_probes < MAX_CHALLENGE_EDGE_PROBES {
-                self.ch_edge_probes += 1;
-                let n = self.ch_edge_probes;
-                let focused = brain::detect_focused_challenge_card(ctx.ocr, ctx.frame);
-                let cursor_slot = focusedslot(&cards, focused);
-                let scroll_steps = if has_peek {
-                    (cards.len() as i64 - cursor_slot).clamp(1, 3) as usize
-                } else {
-                    1
-                };
-                self.info(format!(
-                    "可见卡 [{visible}] 均已有绿勾/已锁{}：右移×{scroll_steps} 翻页查看右侧卡片（第 {n} 次）",
-                    if has_peek { "且右侧仍有半边卡" } else { "" }
-                ));
-                let seq = vec![ActionKind::Right; scroll_steps];
-                return self.begin(&seq, 2200);
+            if self.ch_edge_probes >= MAX_CHALLENGE_EDGE_PROBES {
+                return self.refresh_challenge_list("右侧仍有卡片或焦点不在末卡，翻页没有进展");
             }
-            // 向右探测多次页面无变化 → 确认本挑战活动全部打完，退出返回活动列表换下一个大活动
-            self.success(format!(
-                "挑战清单全部完成（可见卡 [{visible}] 右移无新卡），退出返回活动列表"
-            ));
-            self.reset_challenge_state();
-            self.set_phase(CwPhase::Retreating);
-            return self.begin_one(ActionKind::Back, BACK_WAIT_MS);
+            self.ch_edge_probes += 1;
+            self.info(format!("挑战清单：右移一格后复核（{}）", self.ch_last_visible));
+            return self.begin_one(ActionKind::Right, 900);
+        };
+        if focused != Some(target.index) {
+            if self.ch_edge_probes >= MAX_CHALLENGE_EDGE_PROBES {
+                return self.refresh_challenge_list("未能移动到未完成的挑战卡");
+            }
+            self.ch_edge_probes += 1;
+            let action = if focused < Some(target.index) { ActionKind::Right } else { ActionKind::Left };
+            return self.begin_one(action, 800);
         }
-        let target = target.unwrap();
         if self.ch_stale_a >= MAX_CHALLENGE_STALE_A {
             return self.refresh_challenge_list("连续按 A 未进入挑战卡");
         }
-        let focused = brain::detect_focused_challenge_card(ctx.ocr, ctx.frame);
-        let cursor_slot = focusedslot(&cards, focused);
-        let steps = target.slot as i64 - cursor_slot;
         self.ch_stale_a += 1;
         if self.ch_current_card == target.index && !self.ch_match_since_enter {
             self.ch_repeat_enters += 1;
@@ -897,26 +953,9 @@ impl CnWeekly {
         self.ch_match_since_enter = false;
         self.ch_current_card = target.index;
         self.ch_cur_plays = 0;
-        let idx = target.index;
-        self.info(if steps > 0 {
-            format!("游标在勾卡上：右移×{steps} 到待挑战卡 {idx:02} → A")
-        } else if steps < 0 {
-            format!("游标在右侧卡上：左移×{} 到待挑战卡 {idx:02} → A", -steps)
-        } else {
-            format!("进入卡 {idx:02}（游标已在待挑战卡上 / 未读出，按 A 试）")
-        });
-        let mut seq = Vec::new();
-        if steps > 0 {
-            for _ in 0..steps {
-                seq.push(ActionKind::Right);
-            }
-        } else if steps < 0 {
-            for _ in 0..(-steps) {
-                seq.push(ActionKind::Left);
-            }
-        }
-        seq.push(ActionKind::Confirm);
-        self.begin(&seq, SQUAD_WAIT_MS)
+        self.reset_reward_check_state();
+        self.info(format!("焦点已在未打勾的挑战卡 {:02}，确认进入", target.index));
+        self.begin_one(ActionKind::Confirm, SQUAD_WAIT_MS)
     }
 
     fn handle_challenge_retreat(&mut self, ctx: &ModuleContext<'_>, cw: CwScreen) -> StepOutcome {
@@ -970,6 +1009,10 @@ impl CnWeekly {
     // ---- 主要奖励核验（主页勾 → i 弹窗 x/x）----
 
     fn tour_reward_check_step(&mut self, ctx: &ModuleContext<'_>) -> Option<StepOutcome> {
+        if self.reward_stage == 4 {
+            self.reward_stage = 0;
+            return Some(self.begin_one(ActionKind::Left, 1200));
+        }
         if self.reward_stage == 3 {
             self.reward_stage = 0;
             let sig = brain::card_signature(ctx.ocr);
@@ -1045,7 +1088,8 @@ impl CnWeekly {
             self.info(format!(
                 "主要奖励未拿满（{how}），左移回前往比赛继续刷；本场结束后再复核"
             ));
-            self.queue.push_back(ActionKind::Left);
+            // 弹窗关闭后由活动页重新定位，不能跨页续发 Left。
+            self.reward_stage = 4;
         }
         back
     }
@@ -1219,19 +1263,18 @@ impl CnWeekly {
 
     fn phase_flow(&mut self, ctx: &ModuleContext<'_>, cw: CwScreen) -> StepOutcome {
         match cw {
-            CwScreen::HomeRecommended | CwScreen::HomeMatch => {
+            CwScreen::HomeRecommended | CwScreen::HomeMatch | CwScreen::HomeClub
+            | CwScreen::HomeSigning | CwScreen::HomeShop => {
+                if self.streak == 0 {
+                    return StepOutcome::Wait;
+                }
                 self.attempts += 1;
                 if self.attempts > MAX_HOME_ATTEMPTS {
                     self.attempts = 0;
                     self.error("主页导航多轮未进入比赛活动，暂停 8s 后重试（若反复出现请回报日志）");
                     return self.wait(STUCK_PAUSE_MS);
                 }
-                let reason = if cw == CwScreen::HomeMatch {
-                    "比赛页签"
-                } else {
-                    "推荐页签"
-                };
-                self.navigate_to_event_list(reason)
+                self.navigate_to_event_list(ctx, cw)
             }
             CwScreen::EventsList => {
                 if self.nav_tries > 0 {
@@ -1442,11 +1485,17 @@ impl CnWeekly {
     /// 所以这里绝不能无条件按 B —— 那会把弹窗一直退到活动列表。
     /// 只有在「页面上连推进词都没有」时才算真的未知页，才走 B 逃生。
     fn flow_unknown(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
-        let looks_advanceable = ctx.ocr.contains_any(&cn_advance::ADVANCE_WORDS)
+        if ctx.ocr.contains_any(&cn_advance::ADVANCE_WORDS)
             || ctx.ocr.contains_any(&cn_advance::ENTER_WORDS)
-            || ctx.screen == Screen::HasConfirm
-            || ctx.screen == Screen::FullTime;
-        if looks_advanceable {
+        {
+            return self.cn_advance_here(
+                ctx,
+                "推进/确认弹窗",
+                None,
+                &["确定", "确认", "下一步", "OK", "进入"],
+            );
+        }
+        if ctx.screen == Screen::HasConfirm || ctx.screen == Screen::FullTime {
             return advance(ctx);
         }
         self.escape_unknown(ctx, "国服周活动")
@@ -1583,6 +1632,9 @@ impl CnWeekly {
             | CwScreen::EventIntro
             | CwScreen::HomeRecommended
             | CwScreen::HomeMatch
+            | CwScreen::HomeClub
+            | CwScreen::HomeSigning
+            | CwScreen::HomeShop
             | CwScreen::EventHomeTour
             | CwScreen::PromotionRoadHome
             | CwScreen::ChallengeCardHome
@@ -1667,8 +1719,7 @@ impl CnWeekly {
     }
 
     fn phase_handoff(&mut self, ctx: &ModuleContext<'_>, cw: CwScreen) -> StepOutcome {
-        let neutral =
-            cw == CwScreen::HomeRecommended || cw == CwScreen::HomeMatch || ctx.screen == Screen::MainMenu;
+        let neutral = cw.is_home() || ctx.screen == Screen::MainMenu;
         if neutral {
             self.attempts += 1;
             if self.attempts > 8 {
@@ -1691,19 +1742,19 @@ impl CnWeekly {
     }
 }
 
-/// 焦点卡在清单里的列位（读不出 → 0，等同正式版的 `focused ?? 第一张`）。
-fn focusedslot(cards: &[brain::CwChallengeCard], focused: Option<i64>) -> i64 {
-    let Some(idx) = focused else {
-        return cards.first().map(|c| c.slot as i64).unwrap_or(0);
-    };
-    cards
-        .iter()
-        .find(|c| c.index == idx)
-        .map(|c| c.slot as i64)
-        .unwrap_or(0)
-}
-
 impl Scenario for CnWeekly {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        if action == ActionKind::Right && receipt != bot_engine::ActionReceipt::Sent {
+            self.event_move = None;
+        }
+        if (action == ActionKind::Confirm && receipt == bot_engine::ActionReceipt::Sent)
+            || receipt == bot_engine::ActionReceipt::Invalidated
+        {
+            self.pending_event_slot = None;
+        }
+        self.queue.on_receipt(action, receipt);
+    }
+
     fn id(&self) -> &'static str {
         bot_core::catalog::ids::CN_WEEKLY
     }
@@ -1745,7 +1796,24 @@ impl Scenario for CnWeekly {
         }
 
         // ---- 比赛中 ----
+        let cw = brain::classify_with_frame(ctx.ocr, ctx.frame);
+        if self.queue_screen != ctx.screen || cw != self.last_screen
+            || ctx.screen.is_in_match_like() || ctx.screen == Screen::FullTime
+            || crate::is_cn_skip_confirm_dialog(ctx.ocr) || ctx.ocr.contains("对局获胜")
+        {
+            self.queue.clear();
+            self.queue_from_home_nav = false;
+            self.pending_event_slot = None;
+            self.event_move = None;
+            self.cooldown = 0;
+        }
+        self.queue_screen = ctx.screen;
         if ctx.screen == Screen::InMatch {
+            self.pending_event_slot = None;
+            self.event_move = None;
+            self.queue.clear();
+            self.queue_from_home_nav = false;
+            self.cooldown = 0;
             self.in_match = true;
             if crate::can_skip_cn_match(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Start);
@@ -1753,7 +1821,7 @@ impl Scenario for CnWeekly {
             if crate::is_in_match_cutscene_skip(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
-            return StepOutcome::Wait;
+            return StepOutcome::Yield;
         }
         self.in_match = false;
 
@@ -1771,14 +1839,19 @@ impl Scenario for CnWeekly {
             return StepOutcome::Act(ActionKind::Back);
         }
 
-        // 先把上一拍积压的键发完，再判页面；
-        // 但如果队列来自「主页导航」，而画面已经提前进了活动列表/活动页，必须立即清空队列，
+
+        if !self.check_event_queue(ctx, cw) { return StepOutcome::Wait; }
+        // 主页已切到其他页签时丢弃旧操作，防止在商店、签约等页面误按。
+        if cw.is_home() && !(cw == CwScreen::HomeRecommended && self.queue_from_home_nav) {
+            self.queue.clear();
+            self.queue_from_home_nav = false;
+        }
+        // 如果队列来自主页导航，而画面已经提前进了活动列表/活动页，必须立即清空队列，
         // 绝不能把主页导航残留的 `Right` 喷到「对阵电脑 | 对阵玩家」顶栏上误切 PVP！
         if !self.queue.is_empty() {
             if self.queue_from_home_nav {
-                let cw_now = brain::classify(ctx.ocr);
                 if matches!(
-                    cw_now,
+                    cw,
                     CwScreen::EventsList
                         | CwScreen::EventIntro
                         | CwScreen::Bracket
@@ -1793,7 +1866,7 @@ impl Scenario for CnWeekly {
                     self.cooldown = 0;
                     self.info(format!(
                         "主页导航中途已到达「{}」，清空残留按键防止误切对阵玩家",
-                        cw_now.label()
+                        cw.label()
                     ));
                 } else {
                     return self.next();
@@ -1803,8 +1876,6 @@ impl Scenario for CnWeekly {
             }
         }
         self.queue_from_home_nav = false;
-
-        let cw = brain::classify(ctx.ocr);
 
         // 冷却期内若画面已经切实切换到新的已知业务页，立即提前解除冷却（不必死等页面超时）
         if self.cooldown > 0 {
@@ -1847,12 +1918,13 @@ impl Scenario for CnWeekly {
         }
 
         // ---- 控制方式核验（右上角「小人」）----
-        if self.ensure_ai_control(ctx, cw) {
+        if !matches!(cw, CwScreen::HomeClub | CwScreen::HomeSigning | CwScreen::HomeShop)
+            && self.ensure_ai_control(ctx, cw) {
             return self.wait(1200);
         }
 
         // ---- 起始页：国服键序 RT → A → 鼠标 ----
-        if ctx.ocr.joined_contains("开始比赛") && self.streak >= 1 {
+        if !cw.is_home() && ctx.ocr.joined_contains("开始比赛") && self.streak >= 1 {
             return self.cn_advance_here(
                 ctx,
                 "起始页",
@@ -1867,6 +1939,50 @@ impl Scenario for CnWeekly {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn event_list_skips_marked_first_slot() {
+        let o = ocr(&["对阵电脑", "加入", "返回", "奖励"]);
+        for class in [bot_engine::DetClass::LockIcon, bot_engine::DetClass::CheckMark] {
+            let mut c = ctx(&o, Screen::MainMenu);
+            let dets = [bot_engine::DetBox {
+                class, score: 0.55, x: 0.30, y: 0.18, w: 0.02, h: 0.02,
+            }];
+            c.dets = &dets;
+            let mut m = CnWeekly::new();
+            m.streak = 1;
+            let out = m.enter_event(&c);
+            assert_eq!(out, StepOutcome::Act(ActionKind::Down));
+            assert_eq!(m.slot_index, 1);
+        }
+    }
+
+    #[test]
+    fn challenge_marks_only_skip_the_target_at_threshold() {
+        use bot_engine::DetClass::{CheckMark, LockIcon};
+        let o = ocr_words(vec![
+            word("挑战清单", 0.50, 0.10),
+            big_word("01", 0.122, 0.20), big_word("02", 0.422, 0.20),
+            word("返回", 0.50, 0.93),
+        ]);
+        let mut frame = vec![30; 640 * 360 * 4];
+        paint_focus(&mut frame, 70);
+        for (class, score, x, expected) in [
+            (LockIcon, 0.55, 0.29, ActionKind::Right),
+            (CheckMark, 0.95, 0.29, ActionKind::Right),
+            (LockIcon, 0.54, 0.29, ActionKind::Confirm),
+            (CheckMark, 0.95, 0.58, ActionKind::Confirm),
+        ] {
+            let dets = [bot_engine::DetBox { class, score, x, y: 0.22, w: 0.02, h: 0.02 }];
+            let mut c = ctx(&o, Screen::MainMenu);
+            c.dets = &dets;
+            c.frame = Some((&frame, 640, 360));
+            let mut m = CnWeekly::new();
+            let _ = m.step(&c);
+            let out = run(&mut m, &c);
+            assert_eq!(out, StepOutcome::Act(expected));
+        }
+    }
+
     use super::*;
     use crate::ModuleConfig;
     use bot_vision::{OcrResult, OcrWord};
@@ -1904,7 +2020,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         }
     }
 
@@ -1934,14 +2050,89 @@ mod tests {
     }
 
     #[test]
-    fn the_home_page_runs_the_saturated_navigation() {
-        let o = home_match();
-        let c = ctx(&o, Screen::MainMenu);
+    fn missing_match_label_uses_verified_tab_then_clicks_event_only_after_switch() {
+        let home = ocr_words(vec![
+            word("推荐", 0.272, 0.078), word("俱乐部", 0.5, 0.078),
+            word("签约", 0.614, 0.078), word("商店", 0.728, 0.078),
+        ]);
+        let event = home_match();
+        for (index, expected) in [(2, CwScreen::HomeClub), (3, CwScreen::HomeSigning),
+                                  (4, CwScreen::HomeShop)] {
+            let mut pixels = vec![30u8; 640 * 360 * 4];
+            let x = (bot_vision::region::cn_tab_x(index) * 640.0) as usize;
+            for y in 17..39 {
+                pixels[(y * 640 + x - 40) * 4..(y * 640 + x + 40) * 4].fill(130);
+            }
+            let mut c = ctx(&home, Screen::MainMenu);
+            c.frame = Some((&pixels, 640, 360));
+            assert_eq!(brain::classify_with_frame(&home, c.frame), expected);
+            let mut m = CnWeekly::new();
+            m.queue.replace_on(c.screen, [ActionKind::Confirm]);
+            for page in [&c, &c, &ctx(&event, Screen::MatchHub), &ctx(&event, Screen::MatchHub)] {
+                assert_eq!(m.step(page), StepOutcome::Wait);
+            }
+            let clicks: Vec<_> = m.take_effects().into_iter().filter_map(|e| match e {
+                SideEffect::Click { x, y, .. } => Some((x, y)),
+                _ => None,
+            }).collect();
+            assert_eq!(clicks, [brain::MATCH_TAB, (0.30, 0.55)]);
+        }
+    }
+
+    #[test]
+    fn weekly_cancels_tab_keys_and_targets_left_event_title() {
         let mut m = CnWeekly::new();
-        // 第一拍只记界面；第二拍起真的开始发导航。
-        let out = run(&mut m, &c);
-        assert_eq!(out, StepOutcome::Act(ActionKind::Up));
-        assert_eq!(m.phase(), CwPhase::Flow);
+        let home = ocr_words(vec![
+            word("推荐", 0.20, 0.06), word("签约", 0.45, 0.06),
+            word("商店", 0.70, 0.06), word("活动中心", 0.30, 0.50),
+        ]);
+        assert_eq!(run(&mut m, &ctx(&home, Screen::MainMenu)), StepOutcome::Act(ActionKind::Up));
+        assert!(!m.queue.is_empty());
+        let mut o = home_match();
+        o.words.push(word("天梯巅峰赛", 0.45, 0.70));
+        let c = ctx(&o, Screen::MatchHub);
+        for _ in 0..2 {
+            assert_eq!(m.step(&c), StepOutcome::Wait);
+        }
+        assert!(m.queue.is_empty());
+        let clicks: Vec<_> = m.take_effects().into_iter().filter_map(|e| match e {
+            SideEffect::Click { x, y, .. } => Some((x, y)),
+            _ => None,
+        }).collect();
+        assert_eq!(clicks, [(0.30, 0.55)]);
+    }
+
+    #[test]
+    fn missing_or_misplaced_event_title_never_confirms_ladder() {
+        for x in [0.0, 0.5, 0.85] {
+            let mut o = home_match();
+            if x == 0.0 {
+                o.words.pop();
+            } else {
+                o.words[3].x = x;
+            }
+            o.words.push(word("天梯巅峰赛", 0.45, 0.70));
+            let mut m = CnWeekly::new();
+            for _ in 0..30 {
+                assert_eq!(m.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Wait);
+                assert!(!m.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn split_weekly_title_clicks_left_card() {
+        let mut o = home_match();
+        o.words.pop();
+        o.words.push(word("比赛", 0.10, 0.70));
+        o.words.push(word("活动", 0.15, 0.71));
+        o.words.push(word("天梯巅峰赛", 0.45, 0.70));
+        let mut m = CnWeekly::new();
+        for _ in 0..2 {
+            assert_eq!(m.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Wait);
+        }
+        assert!(m.take_effects().iter().any(|e| matches!(e,
+            SideEffect::Click { x, y, .. } if *x == 0.10 && *y == 0.70)));
     }
 
     #[test]
@@ -2010,6 +2201,81 @@ mod tests {
     }
 
     #[test]
+    fn event_navigation_revokes_a_stale_confirm() {
+        let o = ocr(&["对阵电脑", "加入", "返回", "奖励"]);
+        let mut c = ctx(&o, Screen::MainMenu);
+        let mut m = CnWeekly::new();
+        m.queue_screen = c.screen;
+        for page in [CwScreen::ChallengeList, CwScreen::EventsList] {
+            m.queue.replace_on(c.screen, [ActionKind::Confirm]);
+            m.pending_event_slot = Some(0);
+            assert!(!m.check_event_queue(&c, page));
+            assert!(m.queue.is_empty());
+        }
+        let mut pixels = vec![55u8; 640*360*4];
+        for y in 18..40 { for x in 320..450 {
+            let i = (y * 640 + x) * 4;
+            pixels[i..i+3].fill(255);
+        }}
+        c.frame = Some((&pixels,640,360));
+        m.pending_event_slot = Some(0);
+        m.queue.replace_on(c.screen, [ActionKind::Right]);
+        assert!(!m.check_event_queue(&c, CwScreen::EventsList));
+        assert!(m.queue.is_empty());
+        let valid = vec![55u8; 640*360*4];
+        c.frame = Some((&valid,640,360));
+        m.pending_event_slot = Some(0);
+        m.queue.replace_on(c.screen, [ActionKind::Confirm]);
+        assert!(m.check_event_queue(&c, CwScreen::EventsList));
+        assert_eq!(m.next(), StepOutcome::Act(ActionKind::Confirm));
+        m.pending_event_slot = Some(0);
+        m.event_done_slots.insert(0);
+        m.queue.replace_on(c.screen, [ActionKind::Confirm]);
+        assert!(!m.check_event_queue(&c, CwScreen::EventsList));
+    }
+
+    #[test]
+    fn deferred_event_move_does_not_wait_for_animation() {
+        let mut m = CnWeekly::new();
+        let o = ocr(&["对阵电脑", "进入"]);
+        let pixels = vec![55u8; 640 * 360 * 4];
+        let mut c = ctx(&o, Screen::MainMenu);
+        c.frame = Some((&pixels, 640, 360));
+        m.queue_screen = c.screen;
+        m.pending_event_slot = Some(1);
+        m.queue.replace_on(c.screen, [ActionKind::Right, ActionKind::Confirm]);
+        assert!(m.check_event_queue(&c, CwScreen::EventsList));
+        assert_eq!(m.next(), StepOutcome::Act(ActionKind::Right));
+        m.on_action_receipt(ActionKind::Right, bot_engine::ActionReceipt::Deferred);
+        assert!(m.check_event_queue(&c, CwScreen::EventsList));
+        assert_eq!(m.next(), StepOutcome::Act(ActionKind::Right));
+        m.reset();
+        assert!(m.queue.is_empty());
+        assert!(m.pending_event_slot.is_none());
+    }
+
+    #[test]
+    fn unchanged_event_row_never_consumes_the_queued_confirm() {
+        let o = ocr(&["对阵电脑", "进入"]);
+        let pixels = vec![55u8; 640*360*4];
+        let mut c = ctx(&o, Screen::MainMenu);
+        c.frame = Some((&pixels,640,360));
+        let mut m = CnWeekly::new();
+        m.queue_screen = c.screen;
+        m.pending_event_slot = Some(1);
+        m.queue.replace_on(c.screen, [ActionKind::Right, ActionKind::Confirm]);
+        assert!(m.check_event_queue(&c, CwScreen::EventsList));
+        assert_eq!(m.next(), StepOutcome::Act(ActionKind::Right));
+        for _ in 0..4 { assert!(!m.check_event_queue(&c, CwScreen::EventsList)); }
+        assert!(m.queue.is_empty());
+        m.pending_event_slot = Some(4);
+        m.queue.replace_on(c.screen, [ActionKind::Confirm]);
+        m.event_move = Some((1 << 24, 0));
+        assert!(m.check_event_queue(&c, CwScreen::EventsList));
+        assert_eq!(m.next(), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
     fn events_list_after_home_nav_clears_cooldown_and_enters_promptly() {
         // 复现 2026-12-05 实机截图：主页导航进入「对阵电脑 | 对阵玩家」列表页后，
         // 绝不能因冷却过长白等 26+ 秒直到 45 秒页面超时。
@@ -2028,7 +2294,8 @@ mod tests {
             word("返回", 0.10, 0.93),
         ]);
         let mut m = CnWeekly::new();
-        // 主页发完 10 键导航序列
+        // 推荐页漏读比赛页签，发完切换页签的方向键
+        let _ = m.step(&ctx(&home, Screen::MainMenu));
         let _ = m.step(&ctx(&home, Screen::MainMenu));
         while !m.queue.is_empty() {
             let _ = m.step(&ctx(&home, Screen::MainMenu));
@@ -2086,19 +2353,33 @@ mod tests {
         let out = run(&mut m, &c);
         assert_eq!(out, StepOutcome::Act(ActionKind::Back));
         assert!(m.reward_continue_until_match);
-        // 下一拍左移回「前往比赛」（begin_one 之后队列里还留着这一枚）
-        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Left));
+        assert_eq!(m.step(&c), StepOutcome::Wait);
+        let home = tour_home("冠军杯巡回赛", "1250");
+        m.set_phase(CwPhase::Flow);
+        assert_eq!(run(&mut m, &ctx(&home, Screen::MainMenu)), StepOutcome::Act(ActionKind::Left));
+    }
+
+    fn paint_focus(frame: &mut [u8], left: usize) {
+        for y in 108..250 {
+            for x in left..left + 116 {
+                let i = (y * 640 + x) * 4;
+                frame[i..i + 4].fill(255);
+            }
+        }
     }
 
     #[test]
     fn the_challenge_list_enters_the_first_playable_card() {
         let o = ocr_words(vec![
             word("挑战清单", 0.50, 0.10),
-            big_word("01", 0.20, 0.20),
-            big_word("02", 0.48, 0.20),
+            big_word("01", 0.122, 0.20),
+            big_word("02", 0.422, 0.20),
             word("返回", 0.50, 0.93),
         ]);
-        let c = ctx(&o, Screen::MainMenu);
+        let mut frame = vec![30; 640 * 360 * 4];
+        paint_focus(&mut frame, 70);
+        let mut c = ctx(&o, Screen::MainMenu);
+        c.frame = Some((&frame, 640, 360));
         let mut m = CnWeekly::new();
         let _ = m.step(&c);
         let out = run(&mut m, &c);
@@ -2117,6 +2398,7 @@ mod tests {
             px[2] = 30;
             px[3] = 255;
         }
+        paint_focus(&mut frame, 290);
         // 第一张卡的锁区涂灰（right-0.12 .. right-0.01，y 0.70..0.85）
         let cards_x = [0.20_f64, 0.48, 0.76];
         let right = cards_x[1] - brain::CHALLENGE_NUMBER_INSET;
@@ -2152,7 +2434,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((&frame, wf, hf)),
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         };
         let mut m = CnWeekly::new();
         let _ = m.step(&c);
@@ -2223,6 +2505,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((&frame, wf, hf)),
+            dets: &[],
             config,
         };
         let mut m = CnWeekly::new();
@@ -2268,7 +2551,7 @@ mod tests {
             matches_done: 1,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         };
         let _ = m.step(&c);
         assert!(!m.reward_continue_until_match);
@@ -2326,6 +2609,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
+            dets: &[],
             config,
         };
         let mut m = CnWeekly::new();
@@ -2368,7 +2652,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((&frame, wf, hf)),
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         };
         let mut m = CnWeekly::new();
         let _ = m.step(&c);
@@ -2412,7 +2696,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((&frame, wf, hf)),
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         };
         let mut m = CnWeekly::new();
         let _ = m.step(&c);

@@ -1,0 +1,758 @@
+{
+  "files": 11,
+  "total": 4419,
+  "pages": {
+    "比赛页": 139,
+    "主菜单": 59,
+    "未知": 354,
+    "联赛说明页": 4,
+    "联赛主页": 141,
+    "确认/弹窗": 701,
+    "比赛起始页": 193,
+    "比赛中": 2171,
+    "国服暂停菜单": 321,
+    "全场结束": 335,
+    "标题画面": 1
+  },
+  "rows": [
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "比赛中",
+      "count": 1109
+    },
+    {
+      "from": "比赛中",
+      "action": "RT",
+      "to": "比赛中",
+      "count": 242
+    },
+    {
+      "from": "全场结束",
+      "action": "A",
+      "to": "全场结束",
+      "count": 161
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "A",
+      "to": "国服暂停菜单",
+      "count": 154
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "A",
+      "to": "确认/弹窗",
+      "count": 153
+    },
+    {
+      "from": "未知",
+      "action": "A",
+      "to": "未知",
+      "count": 149
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "点击",
+      "to": "国服暂停菜单",
+      "count": 111
+    },
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "确认/弹窗",
+      "count": 109
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "A",
+      "to": "比赛中",
+      "count": 105
+    },
+    {
+      "from": "全场结束",
+      "action": "点击",
+      "to": "全场结束",
+      "count": 102
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "RT",
+      "to": "确认/弹窗",
+      "count": 76
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "A",
+      "to": "未知",
+      "count": 65
+    },
+    {
+      "from": "未知",
+      "action": "A",
+      "to": "确认/弹窗",
+      "count": 64
+    },
+    {
+      "from": "联赛主页",
+      "action": "点击",
+      "to": "联赛主页",
+      "count": 64
+    },
+    {
+      "from": "比赛中",
+      "action": "Start",
+      "to": "比赛中",
+      "count": 62
+    },
+    {
+      "from": "比赛页",
+      "action": "←",
+      "to": "比赛页",
+      "count": 53
+    },
+    {
+      "from": "比赛中",
+      "action": "Start",
+      "to": "国服暂停菜单",
+      "count": 51
+    },
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "比赛起始页",
+      "count": 51
+    },
+    {
+      "from": "比赛中",
+      "action": "RT",
+      "to": "确认/弹窗",
+      "count": 46
+    },
+    {
+      "from": "比赛中",
+      "action": "RT",
+      "to": "比赛起始页",
+      "count": 42
+    },
+    {
+      "from": "比赛页",
+      "action": "↑",
+      "to": "比赛页",
+      "count": 35
+    },
+    {
+      "from": "比赛起始页",
+      "action": "点击",
+      "to": "比赛中",
+      "count": 35
+    },
+    {
+      "from": "全场结束",
+      "action": "A",
+      "to": "联赛主页",
+      "count": 33
+    },
+    {
+      "from": "比赛中",
+      "action": "RT",
+      "to": "全场结束",
+      "count": 33
+    },
+    {
+      "from": "未知",
+      "action": "←",
+      "to": "未知",
+      "count": 26
+    },
+    {
+      "from": "主菜单",
+      "action": "←",
+      "to": "主菜单",
+      "count": 22
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "点击",
+      "to": "比赛中",
+      "count": 22
+    },
+    {
+      "from": "全场结束",
+      "action": "A",
+      "to": "比赛中",
+      "count": 21
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "点击",
+      "to": "确认/弹窗",
+      "count": 20
+    },
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "未知",
+      "count": 18
+    },
+    {
+      "from": "未知",
+      "action": "A",
+      "to": "比赛中",
+      "count": 18
+    },
+    {
+      "from": "未知",
+      "action": "点击",
+      "to": "未知",
+      "count": 16
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "RT",
+      "to": "比赛中",
+      "count": 15
+    },
+    {
+      "from": "比赛页",
+      "action": "→",
+      "to": "比赛页",
+      "count": 14
+    },
+    {
+      "from": "比赛起始页",
+      "action": "A",
+      "to": "比赛起始页",
+      "count": 14
+    },
+    {
+      "from": "比赛页",
+      "action": "↓",
+      "to": "比赛页",
+      "count": 12
+    },
+    {
+      "from": "比赛起始页",
+      "action": "点击",
+      "to": "比赛起始页",
+      "count": 12
+    },
+    {
+      "from": "比赛起始页",
+      "action": "B",
+      "to": "比赛中",
+      "count": 12
+    },
+    {
+      "from": "比赛起始页",
+      "action": "B",
+      "to": "全场结束",
+      "count": 12
+    },
+    {
+      "from": "比赛页",
+      "action": "A",
+      "to": "比赛页",
+      "count": 11
+    },
+    {
+      "from": "未知",
+      "action": "B",
+      "to": "比赛中",
+      "count": 11
+    },
+    {
+      "from": "比赛起始页",
+      "action": "点击",
+      "to": "未知",
+      "count": 11
+    },
+    {
+      "from": "未知",
+      "action": "RT",
+      "to": "比赛中",
+      "count": 8
+    },
+    {
+      "from": "未知",
+      "action": "→",
+      "to": "未知",
+      "count": 7
+    },
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "全场结束",
+      "count": 7
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "A",
+      "to": "比赛起始页",
+      "count": 7
+    },
+    {
+      "from": "全场结束",
+      "action": "RT",
+      "to": "全场结束",
+      "count": 6
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "A",
+      "to": "联赛主页",
+      "count": 6
+    },
+    {
+      "from": "联赛主页",
+      "action": "RT",
+      "to": "联赛主页",
+      "count": 6
+    },
+    {
+      "from": "联赛主页",
+      "action": "A",
+      "to": "联赛主页",
+      "count": 6
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "←",
+      "to": "确认/弹窗",
+      "count": 6
+    },
+    {
+      "from": "主菜单",
+      "action": "→",
+      "to": "主菜单",
+      "count": 5
+    },
+    {
+      "from": "全场结束",
+      "action": "A",
+      "to": "确认/弹窗",
+      "count": 5
+    },
+    {
+      "from": "联赛主页",
+      "action": "B",
+      "to": "确认/弹窗",
+      "count": 5
+    },
+    {
+      "from": "主菜单",
+      "action": "A",
+      "to": "主菜单",
+      "count": 5
+    },
+    {
+      "from": "比赛中",
+      "action": "RT",
+      "to": "联赛主页",
+      "count": 5
+    },
+    {
+      "from": "比赛起始页",
+      "action": "A",
+      "to": "比赛中",
+      "count": 5
+    },
+    {
+      "from": "联赛主页",
+      "action": "↑",
+      "to": "联赛主页",
+      "count": 5
+    },
+    {
+      "from": "主菜单",
+      "action": "↓",
+      "to": "主菜单",
+      "count": 4
+    },
+    {
+      "from": "未知",
+      "action": "RT",
+      "to": "未知",
+      "count": 4
+    },
+    {
+      "from": "主菜单",
+      "action": "↑",
+      "to": "主菜单",
+      "count": 4
+    },
+    {
+      "from": "未知",
+      "action": "↓",
+      "to": "未知",
+      "count": 4
+    },
+    {
+      "from": "未知",
+      "action": "A",
+      "to": "主菜单",
+      "count": 4
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "B",
+      "to": "确认/弹窗",
+      "count": 4
+    },
+    {
+      "from": "主菜单",
+      "action": "点击",
+      "to": "主菜单",
+      "count": 4
+    },
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "联赛主页",
+      "count": 4
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "↑",
+      "to": "确认/弹窗",
+      "count": 4
+    },
+    {
+      "from": "联赛主页",
+      "action": "RT",
+      "to": "未知",
+      "count": 4
+    },
+    {
+      "from": "比赛页",
+      "action": "←",
+      "to": "主菜单",
+      "count": 3
+    },
+    {
+      "from": "比赛页",
+      "action": "↑",
+      "to": "未知",
+      "count": 3
+    },
+    {
+      "from": "主菜单",
+      "action": "RT",
+      "to": "主菜单",
+      "count": 3
+    },
+    {
+      "from": "比赛起始页",
+      "action": "RT",
+      "to": "比赛起始页",
+      "count": 3
+    },
+    {
+      "from": "全场结束",
+      "action": "A",
+      "to": "未知",
+      "count": 3
+    },
+    {
+      "from": "联赛主页",
+      "action": "B",
+      "to": "未知",
+      "count": 3
+    },
+    {
+      "from": "未知",
+      "action": "B",
+      "to": "未知",
+      "count": 3
+    },
+    {
+      "from": "比赛页",
+      "action": "点击",
+      "to": "比赛页",
+      "count": 2
+    },
+    {
+      "from": "比赛页",
+      "action": "←",
+      "to": "未知",
+      "count": 2
+    },
+    {
+      "from": "主菜单",
+      "action": "A",
+      "to": "未知",
+      "count": 2
+    },
+    {
+      "from": "主菜单",
+      "action": "B",
+      "to": "主菜单",
+      "count": 2
+    },
+    {
+      "from": "比赛中",
+      "action": "A",
+      "to": "比赛页",
+      "count": 2
+    },
+    {
+      "from": "比赛中",
+      "action": "RT",
+      "to": "未知",
+      "count": 2
+    },
+    {
+      "from": "联赛主页",
+      "action": "B",
+      "to": "比赛中",
+      "count": 2
+    },
+    {
+      "from": "比赛起始页",
+      "action": "RT",
+      "to": "比赛中",
+      "count": 2
+    },
+    {
+      "from": "未知",
+      "action": "RT",
+      "to": "确认/弹窗",
+      "count": 2
+    },
+    {
+      "from": "联赛主页",
+      "action": "点击",
+      "to": "比赛起始页",
+      "count": 2
+    },
+    {
+      "from": "联赛主页",
+      "action": "B",
+      "to": "全场结束",
+      "count": 2
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "A",
+      "to": "比赛中",
+      "count": 2
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "点击",
+      "to": "未知",
+      "count": 2
+    },
+    {
+      "from": "主菜单",
+      "action": "↓",
+      "to": "比赛页",
+      "count": 1
+    },
+    {
+      "from": "主菜单",
+      "action": "←",
+      "to": "比赛页",
+      "count": 1
+    },
+    {
+      "from": "主菜单",
+      "action": "A",
+      "to": "比赛页",
+      "count": 1
+    },
+    {
+      "from": "比赛页",
+      "action": "点击",
+      "to": "主菜单",
+      "count": 1
+    },
+    {
+      "from": "主菜单",
+      "action": "←",
+      "to": "联赛说明页",
+      "count": 1
+    },
+    {
+      "from": "联赛说明页",
+      "action": "←",
+      "to": "联赛说明页",
+      "count": 1
+    },
+    {
+      "from": "联赛说明页",
+      "action": "→",
+      "to": "联赛说明页",
+      "count": 1
+    },
+    {
+      "from": "联赛说明页",
+      "action": "↓",
+      "to": "联赛说明页",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "点击",
+      "to": "联赛主页",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "→",
+      "to": "联赛主页",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "↓",
+      "to": "联赛主页",
+      "count": 1
+    },
+    {
+      "from": "主菜单",
+      "action": "B",
+      "to": "比赛起始页",
+      "count": 1
+    },
+    {
+      "from": "比赛起始页",
+      "action": "点击",
+      "to": "主菜单",
+      "count": 1
+    },
+    {
+      "from": "主菜单",
+      "action": "B",
+      "to": "比赛中",
+      "count": 1
+    },
+    {
+      "from": "比赛页",
+      "action": "←",
+      "to": "比赛中",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "←",
+      "to": "主菜单",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "点击",
+      "to": "未知",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "点击",
+      "to": "比赛中",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "B",
+      "to": "确认/弹窗",
+      "count": 1
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "↓",
+      "to": "确认/弹窗",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "点击",
+      "to": "确认/弹窗",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "→",
+      "to": "确认/弹窗",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "RT",
+      "to": "比赛中",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "B",
+      "to": "比赛起始页",
+      "count": 1
+    },
+    {
+      "from": "标题画面",
+      "action": "B",
+      "to": "比赛中",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "RT",
+      "to": "比赛起始页",
+      "count": 1
+    },
+    {
+      "from": "确认/弹窗",
+      "action": "RT",
+      "to": "联赛主页",
+      "count": 1
+    },
+    {
+      "from": "比赛起始页",
+      "action": "B",
+      "to": "未知",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "RT",
+      "to": "全场结束",
+      "count": 1
+    },
+    {
+      "from": "未知",
+      "action": "A",
+      "to": "全场结束",
+      "count": 1
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "↑A",
+      "to": "国服暂停菜单",
+      "count": 1
+    },
+    {
+      "from": "比赛中",
+      "action": "Start",
+      "to": "确认/弹窗",
+      "count": 1
+    },
+    {
+      "from": "比赛中",
+      "action": "Start",
+      "to": "未知",
+      "count": 1
+    },
+    {
+      "from": "联赛主页",
+      "action": "A",
+      "to": "比赛起始页",
+      "count": 1
+    },
+    {
+      "from": "国服暂停菜单",
+      "action": "点击",
+      "to": "联赛主页",
+      "count": 1
+    }
+  ],
+  "readbacks": []
+}

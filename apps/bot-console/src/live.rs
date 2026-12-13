@@ -44,7 +44,7 @@ impl LiveReport {
 }
 
 /// 跑一个后端的 live 自检。
-fn run_backend(backend: &str, models: &std::path::Path, svc: &std::path::Path) -> LiveReport {
+fn run_backend(backend: &str, models: &std::path::Path, _svc: &std::path::Path) -> LiveReport {
     let mut r = LiveReport {
         backend: backend.to_string(),
         frames: 0,
@@ -111,34 +111,17 @@ fn run_backend(backend: &str, models: &std::path::Path, svc: &std::path::Path) -
     }
 
     let t1 = Instant::now();
-    let out = std::process::Command::new(svc)
-        .args([
-            "--models",
-            &models.to_string_lossy(),
-            "--ocr-test",
-            &tmp_png.to_string_lossy(),
-            "--console",
-        ])
-        .output();
-
+    let out = crate::vision_client::run_ocr_on_image_path(models, &tmp_png);
     r.ocr_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     match out {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&o.stderr).to_string();
-            if stderr.contains("panicked") {
-                r.errors.push("vision-svc 崩溃".into());
-            } else {
-                let ocr = parse_ocr(&stdout);
-                r.ocr_words = ocr.words.len();
-
-                // 5) 状态机决策
-                let (decision, _) = decide(&ocr);
-                r.decision = decision;
-            }
+        Ok(ocr) => {
+            r.ocr_words = ocr.words.len();
+            // 5) 状态机决策
+            let (decision, _) = decide(&ocr);
+            r.decision = decision;
         }
-        Err(e) => r.errors.push(format!("调用 vision-svc 失败：{e}")),
+        Err(e) => r.errors.push(format!("纯 Rust OCR 失败：{e}")),
     }
 
     let _ = std::fs::remove_file(&tmp_png);
@@ -256,64 +239,22 @@ fn decide(ocr: &bot_vision::OcrResult) -> (String, bool) {
         matches_done: 0,
         key_matches: 0,
         frame: None,
-        config: ModuleConfig::default(),
+        dets: &[], config: ModuleConfig::default(),
     };
     match s.step(&ctx) {
         StepOutcome::Act(a) => (format!("{a:?}"), true),
+        StepOutcome::Yield => ("Yield".into(), false),
         StepOutcome::Wait => ("Wait".into(), false),
         StepOutcome::Done(r) => (format!("Done({r})"), true),
         StepOutcome::Error(e) => (format!("Error({e})"), false),
     }
 }
 
-/// 解析模型目录与 vision-svc。
+/// 解析模型目录（视觉引擎已内置于进程内，不再依赖外部 vision-svc.exe）。
 fn resolve() -> Result<(PathBuf, PathBuf), String> {
-    // 先触发内嵌资源解压（单 exe 发行时这是唯一来源）
-    let mut models: Vec<PathBuf> = Vec::new();
-    let mut svcs: Vec<PathBuf> = Vec::new();
-
-    // 先触发内嵌资源解压，并把解压结果的**实际路径**作为首选候选
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            if let Ok(m) = crate::embedded::ensure_models(d) {
-                models.push(m);
-            }
-            if let Ok(b) = crate::embedded::ensure_vision_binaries(d) {
-                svcs.push(b.join("vision-svc.exe"));
-            }
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            // 内嵌解压目录
-            for ver in ["v1", "v2"] {
-                if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-                    let p = PathBuf::from(base)
-                        .join("PitchConsole")
-                        .join(format!("models-{ver}"));
-                    models.push(p.clone());
-                    svcs.push(p.join("bin").join("vision-svc.exe"));
-                }
-            }
-            // exe 同目录
-            models.push(d.join("vision").join("models"));
-            models.push(d.join("models"));
-            svcs.push(d.join("vision").join("vision-svc.exe"));
-            svcs.push(d.join("vision-svc.exe"));
-        }
-    }
-
-    let models = models
-        .into_iter()
-        .find(|p| bot_sys::models_present(p))
+    let models = crate::vision_client::find_models_dir()
         .ok_or_else(|| "找不到完整模型目录".to_string())?;
-    let svc = svcs
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| "找不到 vision-svc.exe".to_string())?;
-
-    Ok((models, svc))
+    Ok((models.clone(), models))
 }
 
 /// 跑全部后端的 live 自检。

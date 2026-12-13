@@ -164,11 +164,13 @@ impl ModuleBrain for BrainAdapter {
             matches_done: frame.matches_done,
             key_matches: frame.key_matches,
             frame: frame.frame,
+            dets: frame.dets,
             config: module_config(&self.cfg, self.inner.id()),
         };
 
         match self.inner.step(&ctx) {
             StepOutcome::Act(a) => ModuleStep::Act(a),
+            StepOutcome::Yield => ModuleStep::Yield,
             StepOutcome::Wait => ModuleStep::Wait,
             StepOutcome::Done(r) => ModuleStep::Done(r),
             StepOutcome::Error(e) => ModuleStep::Error(e),
@@ -187,6 +189,10 @@ impl ModuleBrain for BrainAdapter {
 
     fn on_game_restarted(&mut self, success: bool) {
         self.inner.on_game_restarted(success);
+    }
+
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.inner.on_action_receipt(action, receipt);
     }
 
     fn players_maxed(&self) -> u64 {
@@ -239,6 +245,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
+            dets: &[],
         }
     }
 

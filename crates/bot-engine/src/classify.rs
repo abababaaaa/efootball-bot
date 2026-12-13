@@ -36,6 +36,9 @@ use crate::OcrSnapshot;
 /// `bot-vision`（引擎不该拖进整条视觉链），而分类只需要这几个 f32。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ProbeInput {
+    pub lineup_panels: bool,
+    pub broadcast_score: bool,
+    pub campaign_next: bool,
     /// 角区非背景像素占比。用于「整页是否空白（加载中）」。
     pub corner_content_ratio: f32,
     /// 整体平均亮度 0~1。
@@ -70,6 +73,14 @@ pub struct DetCounts {
     pub item_row: usize,
     pub btn_back: usize,
     pub btn_confirm: usize,
+    /// 屏幕正中存在灰白/半透明圆角弹窗大框（来自像素探针，与底层页面正交）。
+    pub center_dialog_panel: bool,
+    /// YOLO 在屏幕中下部（x 0.22..0.78, y 0.52..0.86）检出确认按钮（弹窗内确定键）。
+    pub center_confirm: bool,
+    /// YOLO 在右下角（x >= 0.65, y >= 0.84）检出推进/跳过按钮（赛前/过场蓝条）。
+    pub bottom_right_confirm: bool,
+    /// YOLO 在左下角（x <= 0.35, y >= 0.84）检出返回按钮。
+    pub bottom_left_back: bool,
 }
 
 impl DetCounts {
@@ -147,6 +158,8 @@ impl Default for ClassifyContext {
 pub struct Classified {
     pub screen: Screen,
     pub evidence: String,
+    /// 是否由弱兜底规则命中（如角区兜底 / 单返回图标兜底），供流程平滑器结构化降权，不再解析日志文案。
+    pub weak_fallback: bool,
 }
 
 // ===========================================================================
@@ -234,13 +247,16 @@ fn words_of(ocr: &OcrSnapshot) -> Vec<W> {
 /// 排版行：把 y 相近的词并成一行。
 fn lines_of(ws: &[W]) -> Vec<(f64, String)> {
     let mut sorted: Vec<&W> = ws.iter().collect();
-    sorted.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
-    let mut out: Vec<(f64, String)> = Vec::new();
-    for w in sorted {
-        match out.last_mut() {
-            Some((y, text)) if (w.y - *y).abs() < 0.02 => text.push_str(&w.norm),
-            _ => out.push((w.y, w.norm.clone())),
-        }
+    sorted.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mut out = Vec::new();
+    let mut rest = sorted.as_mut_slice();
+    while let Some(first) = rest.first() {
+        let y = first.y;
+        let len = 1 + rest[1..].iter().take_while(|w| w.y - y < 0.02).count();
+        let (row, next) = rest.split_at_mut(len);
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        out.push((y, row.iter().map(|w| w.norm.as_str()).collect()));
+        rest = next;
     }
     out
 }
@@ -431,7 +447,6 @@ fn clock_generic(text: &str) -> bool {
 }
 
 /// 左上比分框内的队名缩写（2~4 位 ASCII 全大写字母，如 FRA / ALB / GS）。
-#[cfg(test)]
 fn has_team_abbrev(ws: &[W]) -> bool {
     ws.iter().any(|w| {
         if w.x >= 0.45 || w.y >= 0.25 {
@@ -448,7 +463,6 @@ fn has_team_abbrev(ws: &[W]) -> bool {
 /// 含全角冒号、冒号被吞、队名+数字粘连整块、比分/时钟被拆成两个词。
 /// 只给 `InMatch` 分支用 —— 那里画面已由草地探针确认为球场，判宽了不会误伤菜单；
 /// 判窄了就会把 Live Match 当成过场动画每秒连按 A。
-#[cfg(test)]
 fn has_live_match_hud(ws: &[W]) -> bool {
     // 冒号被整条吞掉：`3828` = 38:28，要求秒位 ≤59 且同帧左上确有队名缩写。
     let glued = ws.iter().any(|w| {
@@ -468,7 +482,6 @@ fn has_live_match_hud(ws: &[W]) -> bool {
 /// 左上比分框的「数字排」：同一行两枚 1~2 位纯数字，且该区有队名缩写。
 ///
 /// 覆盖两种 OCR 表现：①时钟被拆成两个词「38」「28」；②比分「2 - 0」被拆成两个词。
-#[cfg(test)]
 fn has_split_hud_row(ws: &[W]) -> bool {
     if !has_team_abbrev(ws) {
         return false;
@@ -539,6 +552,20 @@ pub fn classify(
         return Classified {
             screen: Screen::Loading,
             evidence: format!("空白页（无词、角区 {:.3}）", probe.corner_content_ratio),
+            weak_fallback: false,
+        };
+    }
+
+    // ---- 0b. 匹配中 / 加载中黑底转圈过场（实机：左下角带「< B 返回」，绝非弹窗）----
+    // 绝不能在这里落入弹窗或按 B 返回，否则直接退掉正在匹配的比赛。
+    if probe.mean_luma < 0.14
+        && contains_any(&j, &["匹配中", "正在匹配", "连接服务器", "正在加载"])
+        && !contains_any(&j, &["确定", "确认", "重试", "取消", "下一步"])
+    {
+        return Classified {
+            screen: Screen::Loading,
+            evidence: format!("匹配/加载过场（亮度 {:.2}）", probe.mean_luma),
+            weak_fallback: false,
         };
     }
 
@@ -547,8 +574,32 @@ pub fn classify(
             return Classified {
                 screen: $s,
                 evidence: format!("{} · {} 词", $why, ocr.words.len()),
+                weak_fallback: false,
             }
         };
+    }
+    macro_rules! hit_weak {
+        ($s:expr, $why:expr) => {
+            return Classified {
+                screen: $s,
+                evidence: format!("{} · {} 词", $why, ocr.words.len()),
+                weak_fallback: true,
+            }
+        };
+    }
+
+    // ---- 5. 付款确认弹窗：**必须最先** ----
+    // 弹窗底下就是抽取页（查看全部/名球员词同屏），且含「取消」若落入 HasConfirm 的
+    // 「有取消先上移」规则会把光标挪到上方的金币付款键上按 A（花金币事故）。
+    if contains(&j, "付款确认") {
+        hit!(Screen::PaymentConfirmDialog, "付款确认");
+    }
+
+    // ---- 6. 抽取界面（登录奖励链可误入）----
+    // 「有限次数抽取」唯一；兜底「查看全部」+「名球员」双词同屏。
+    // 内容随活动轮换（European Clubs Midfielders 等标题不参与判定）。处置 = B 退出，绝不消费。
+    if contains(&j, "有限次数抽取") || (contains(&j, "查看全部") && contains(&j, "名球员")) {
+        hit!(Screen::GachaPage, "抽取界面");
     }
 
     // ---- 1. 难度选择页：置顶判定 ----
@@ -609,20 +660,6 @@ pub fn classify(
         if stadium_start || bottom_buttons_start || warmup_start {
             hit!(Screen::MatchStartPage, "比赛起始页");
         }
-    }
-
-    // ---- 5. 付款确认弹窗：**必须最先** ----
-    // 弹窗底下就是抽取页（查看全部/名球员词同屏），且含「取消」若落入 HasConfirm 的
-    // 「有取消先上移」规则会把光标挪到上方的金币付款键上按 A（花金币事故）。
-    if contains(&j, "付款确认") {
-        hit!(Screen::PaymentConfirmDialog, "付款确认");
-    }
-
-    // ---- 6. 抽取界面（登录奖励链可误入）----
-    // 「有限次数抽取」唯一；兜底「查看全部」+「名球员」双词同屏。
-    // 内容随活动轮换（European Clubs Midfielders 等标题不参与判定）。处置 = B 退出，绝不消费。
-    if contains(&j, "有限次数抽取") || (contains(&j, "查看全部") && contains(&j, "名球员")) {
-        hit!(Screen::GachaPage, "抽取界面");
     }
 
     // ---- 7. 登录后公告白页 ----
@@ -719,16 +756,6 @@ pub fn classify(
         hit!(Screen::PurchaseDialog, "覆盖物品弹窗");
     }
 
-    // ---- 15. 主菜单 ----
-    if dets.main_menu >= 1 {
-        hit!(Screen::MainMenu, "YOLO main_menu");
-    }
-
-    // ---- 16. 物品列表页 ----
-    if dets.item_row >= 2 && dets.btn_back >= 1 {
-        hit!(Screen::ItemList, "item_row×2 + btn_back");
-    }
-
     // ---- 17. 全场结束（终场）----
     // 顶部「全场」+ 比分/球员评价页。优先于一切比赛判定 —— 该页右上角有内容、
     // 且可能残留比分形态词，不先判会被误归 InMatch 继续随机点击。
@@ -769,6 +796,89 @@ pub fn classify(
     // 该弹窗也检出确认按钮，直接按 A 会点到「取消」。
     if contains(&j, "取消") && contains_any(&j, &["使用物品", "消耗我的联赛积分"]) {
         hit!(Screen::PurchaseDialog, "购买确认弹窗");
+    }
+
+    // ---- 19b. 居中灰白/半透明弹窗大框（正交覆盖层拦截）----
+    // 放在所有专属弹窗/终场/暂停/比赛起始页之后，且在 CnWeeklyPage / MainMenu / LeaguePage 之前：
+    // 既绝不误抢付款确认、购买确认、终场结算、比赛起始页，又能稳稳拦住盖在周活动/联赛页上的
+    // 半透明或居中完成弹窗（如「完成挑战2/5」+「确定」），不被底下透出的「前往比赛」骗走。
+    if dets.center_dialog_panel
+        && (dets.center_confirm
+            || contains_any(&j, &["确定", "确认", "继续", "完成挑战", "再次进行挑战", "重试"])
+            || has_ok_button(&j, &ws))
+    {
+        hit!(Screen::HasConfirm, "居中弹窗面板 + 确认键");
+    }
+    if (contains(&j, "完成挑战") || contains(&j, "再次进行挑战"))
+        && (contains_any(&j, &["确定", "确认", "继续"]) || has_popup_mask(probe, &t))
+    {
+        hit!(Screen::HasConfirm, "完成挑战弹窗");
+    }
+
+    if contains_any(&j, &["获得的活动积分", "新球员加入"])
+        && (has_ok_button(&j, &ws) || contains_any(&j, &["确定", "确认"]) || dets.btn_confirm > 0)
+    {
+        hit!(Screen::HasConfirm, "活动积分或新球员奖励确认");
+    }
+    if probe.lineup_panels && !dets.center_dialog_panel && !dets.center_confirm
+        && ocr.words.len() >= 16 && !contains_any(&j, &["返回", "购买", "取消", "领取"])
+    {
+        hit!(Screen::InMatch, "赛前双方阵容展示");
+    }
+
+    if probe.broadcast_score && !dets.center_dialog_panel && !dets.center_confirm
+        && !dets.bottom_left_back && !has_popup_mask(probe, &t)
+        && !contains_any(&j, &["返回", "确定", "确认", "取消", "购买", "领取", "活动设置"])
+    {
+        hit!(Screen::InMatch, "转播比分条或技术统计");
+    }
+
+    // ---- 19c. 赛前准备 / 进球庆祝右下角纯蓝「RT 跳过」过场 ----
+    // 放在 MatchStartPage / FullTime / CnMatchPause 之后、排除活动菜单词，
+    // 绝不误抢比赛起始页与终场结算，同时稳稳拦住无绿草地/暗背景的赛前入场与进球庆祝过场。
+    if !dets.center_dialog_panel
+        && !dets.center_confirm
+        && !dets.bottom_left_back
+        && (probe.blue_advance_ratio >= 0.15 || dets.bottom_right_confirm)
+        && !contains_any(
+            &j,
+            &[
+                "确定", "确认", "取消", "付款确认", "购买", "挑战清单", "对阵电脑", "活动设置",
+                "前往比赛", "比赛历史", "主要奖励", "对阵表", "比赛活动",
+            ],
+        )
+        && (contains(&j, "跳过") || contains(&j, "RT") || ocr.words.len() <= 8)
+    {
+        hit!(
+            Screen::InMatch,
+            format!("比赛过场蓝条可跳过（蓝占比 {:.2}）", probe.blue_advance_ratio)
+        );
+    }
+
+    // 挑战清单角落有绿勾，活动信息为白底。两者须先于角区、草地和联赛说明判定。
+    if ctx.cn && (contains(&j, "挑战清单")
+        || (contains(&j, "主要奖励") && contains_any(&j, &["活动说明", "活动时间", "活动类型"]))
+        || (contains(&j, "前往比赛") && contains(&j, "活动设置")
+            && contains_any(&j, &["完成的条件", "首次以后的奖励", "挑战赛"])))
+    {
+        hit!(Screen::CnWeeklyPage, "周活动清单、挑战详情或主要奖励");
+    }
+
+    // ---- 15. 主菜单 ----
+    // 商店礼盒、签约卡面等也会触发角区和草地兜底。先核对国服顶栏。
+    if ctx.cn && bot_vision::region::has_cn_home_bar(ws.iter().map(|w| (w.norm.as_str(), w.x, w.y))) {
+        if contains_any(&j, &["比赛活动", "天梯巅峰赛", "好友对战"]) {
+            hit!(Screen::MatchHub, "国服五栏主页·比赛");
+        }
+        hit!(Screen::MainMenu, "国服五栏主页");
+    }
+    if dets.main_menu >= 1 {
+        hit!(Screen::MainMenu, "YOLO main_menu");
+    }
+
+    // ---- 16. 物品列表页 ----
+    if dets.item_row >= 2 && dets.btn_back >= 1 {
+        hit!(Screen::ItemList, "item_row×2 + btn_back");
     }
 
     // ---- 20. 难度选择页兜底 ----
@@ -954,6 +1064,17 @@ pub fn classify(
         hit!(Screen::MainMenu, "导航条固定词兜底");
     }
 
+    // 所有专属页面均未命中时，再用独立的场景证据接管中途启动。
+    let scene = match_scene_candidate(ocr, probe, dets);
+    if scene && has_live_match_hud(&ws) {
+        hit!(Screen::InMatch, "左上队名和拆分比分 + 全屏场景");
+    }
+    if scene && probe.badge_ratio >= 0.25 && probe.pitch_ratio >= 0.05 && probe.dark_pitch_ratio >= 0.20
+        && probe.mask_dark_ratio < 0.15 && probe.corner_content_ratio >= 0.75
+    {
+        hit!(Screen::InMatch, "中央及下半场草地 + 无遮罩全屏场景");
+    }
+
     // ---- 32. 联赛内部页兜底（v8.0.16 下移到此）----
     // 重训模型把 btn_back 召回提得很高，周活动卡片列表页、国服合约页同样带左下返回按钮
     // —— 旧位置（紧接「前往比赛」之后）会把它们判成 LeaguePage，Decision 再因底栏
@@ -969,10 +1090,21 @@ pub fn classify(
         // btn_back，无「返回」文字却被兜底判成 LeaguePage，导致 MatchTracker 立刻按「回到菜单」
         // 虚计一场。在比赛上下文且右上角有画面内容、又无「返回」词时，放行给下一条角区兜底。
         let in_match_closeup =
-            ctx.allow_corner_in_match && top_right_has_content && !contains(&j, "返回");
+            ctx.allow_corner_in_match && top_right_has_content && !has_popup_mask(probe, &t) && !contains(&j, "返回");
         if !other_module_page && !in_match_closeup && dets.btn_back >= 1 {
-            hit!(Screen::LeaguePage, "btn_back 兜底");
+            hit_weak!(Screen::LeaguePage, "btn_back 兜底");
         }
+    }
+
+    // 宣传活动的背景也有高亮角标。只有标题和操作提示同时成立才交给活动页。
+    if lines.iter().any(|(y, t)| *y < 0.24 && t.to_ascii_lowercase().contains("campaign")) {
+        if !dets.center_dialog_panel && !dets.center_confirm
+            && !contains_any(&j, &["取消", "付款", "购买", "消耗"])
+            && (contains_any(&j, &["继续", "下一步", "确定"]) || has_ok_button(&j, &ws)
+                || (probe.campaign_next && contains_any(&j, &["奖励", "活动期间", "当前位置", "总积分"]))) {
+            hit!(Screen::CampaignGridPage, "活动标题及推进提示");
+        }
+        hit!(Screen::Unknown, "活动页等待操作提示");
     }
 
     // ---- 33. 比赛辅助判据②：右上角有内容 ----
@@ -980,11 +1112,13 @@ pub fn classify(
     // 菜单右上角为纯黑不会命中。
     // 无比赛上下文时不兜底 —— 菜单页右上角也可能有内容，此时宁可判 Unknown 等一拍
     // （逃生/推进逻辑自会处理），绝不把菜单当比赛盲按 A。
-    if top_right_has_content && ctx.allow_corner_in_match {
-        hit!(Screen::InMatch, "右上角有内容（角区兜底）");
+    if top_right_has_content && ctx.allow_corner_in_match && !has_popup_mask(probe, &t)
+        && (scene || (ocr.words.len() <= 8 && probe.corner_content_ratio >= 0.40 && probe.mean_luma >= 0.12))
+        && !dets.center_dialog_panel && !dets.center_confirm && !contains_any(&j, &["返回", "新球员加入", "确认购买"]) {
+        hit_weak!(Screen::InMatch, "右上角有内容（角区兜底）");
     }
 
-    // ---- 34. 无特征（区分纯水印加载页与普通未识别页，供 Decide 执行 20 轮宽限或 A/B 试探）----
+    // ---- 34. 无特征，区分水印加载页与普通未知页 ----
     let watermark = !ocr.words.is_empty() && is_watermark_only(&ws);
     Classified {
         screen: Screen::Unknown,
@@ -993,7 +1127,25 @@ pub fn classify(
         } else {
             format!("无特征界面 · {} 词", ocr.words.len())
         },
+        weak_fallback: false,
     }
+}
+
+/// 仅用于专属页面均未命中的画面。角区和低文字密度只构成候选，
+/// 无比分或球场证据时还需连续新画面的变化才能接管。
+pub fn match_scene_candidate(ocr: &OcrSnapshot, p: &ProbeInput, d: DetCounts) -> bool {
+    let sparse = ocr.words.len() <= 6 && p.mean_luma >= 0.13 && p.badge_ratio > 0.10
+        && p.corner_content_ratio >= 0.45 && p.mask_dark_ratio < 0.52;
+    if p.mostly_light || (!sparse && (p.mask_dark_ratio >= 0.32 || p.mean_luma < 0.13
+        || p.corner_content_ratio < 0.60 || p.badge_ratio < 0.25))
+        || d.center_dialog_panel || d.center_confirm || d.bottom_left_back
+        || d.btn_back > 0 || d.main_menu > 0 || d.item_row > 0 || d.btn_confirm > 0
+        || ocr.words.len() > 18 {
+        return false;
+    }
+    let text = joined(ocr);
+    !text.to_ascii_lowercase().contains("campaign") && !contains_any(&text, &["返回", "取消", "确认", "确定", "领取", "奖励",
+        "购买", "签约", "设置", "活动", "联赛", "新球员", "公告", "登录", "下一步"])
 }
 
 /// 判断整屏 OCR 词是否只剩游戏水印与版本号（对齐 `bot_vision::is_watermark_page`）。
@@ -1037,6 +1189,16 @@ mod tests {
     use super::*;
     use crate::OcrSnapshotWord;
 
+    #[test]
+    fn split_labels_follow_x_within_each_row() {
+        let words = words_of(&ocr(vec![
+            w("确认", 0.6, 0.10), w("支付", 0.2, 0.115), w("取消", 0.1, 0.13),
+        ]));
+        let rows = lines_of(&words);
+        assert_eq!(rows.len(), 2);
+        assert!(line_has(&rows, "支付确认"));
+    }
+
     fn w(text: &str, x: f64, y: f64) -> OcrSnapshotWord {
         OcrSnapshotWord {
             text: text.into(),
@@ -1068,6 +1230,58 @@ mod tests {
         classify(&ocr(words), &probe, DetCounts::default(), ctx, Thresholds::default()).screen
     }
 
+    #[test]
+    fn overlays_beat_history_and_animation() {
+        let mut p = ProbeInput { corner_content_ratio: 0.93, badge_ratio: 0.82,
+            mean_luma: 0.28, broadcast_score: true, ..Default::default() };
+        let cold = ClassifyContext { allow_corner_in_match: false, ..Default::default() };
+        assert_eq!(run(vec![], p, cold), Screen::InMatch);
+        p.broadcast_score = false;
+        let words = vec![w("Together Campaign", 0.2, 0.10)];
+        assert_ne!(run(words.clone(), p, ClassifyContext::default()), Screen::InMatch);
+        assert!(!match_scene_candidate(&ocr(words.clone()), &p, DetCounts::default()));
+        p.campaign_next = true;
+        let mut campaign = words;
+        campaign.push(w("总积分", 0.2, 0.23));
+        assert_eq!(run(campaign.clone(), p, cold), Screen::CampaignGridPage);
+        campaign.push(w("取消",0.55,0.70));
+        assert_ne!(run(campaign, p, cold), Screen::CampaignGridPage);
+        p.campaign_next = false;
+        p.lineup_panels = true;
+        p.mask_dark_ratio = 0.95;
+        let o = ocr(vec![w("阵容", 0.25, 0.2); 20]);
+        assert_eq!(classify(&o, &p, DetCounts::default(), cold, Thresholds::default()).screen, Screen::InMatch);
+        let dialog = DetCounts { center_dialog_panel: true, center_confirm: true, ..Default::default() };
+        assert_eq!(classify(&o, &p, dialog, cold, Thresholds::default()).screen, Screen::HasConfirm);
+    }
+
+    #[test]
+    fn mid_match_entry_needs_more_than_corner_content() {
+        let cold = ClassifyContext { allow_corner_in_match: false, ..Default::default() };
+        let mut p = ProbeInput { corner_content_ratio: 0.92, badge_ratio: 0.85,
+            mean_luma: 0.33, mask_dark_ratio: 0.02, ..Default::default() };
+        assert_eq!(run(vec![], p, cold), Screen::Unknown);
+        assert_eq!(run(vec![w("FRA",0.2,0.1), w("3828",0.3,0.1)], p, cold), Screen::InMatch);
+        p.pitch_ratio = 0.09;
+        p.dark_pitch_ratio = 0.32;
+        assert_eq!(run(vec![], p, cold), Screen::InMatch);
+        p.mask_dark_ratio = 0.9;
+        assert_ne!(run(vec![], p, ClassifyContext::default()), Screen::InMatch);
+        assert!(!match_scene_candidate(&ocr(vec![]), &p, DetCounts::default()));
+    }
+
+    #[test]
+    fn reward_beats_match_history_and_bottom_button() {
+        let dets = DetCounts { bottom_right_confirm: true, btn_confirm: 1, ..Default::default() };
+        for title in ["新球员加入", "获得的活动积分"] {
+            let o = ocr(vec![w(title,0.5,0.45), w("确定",0.5,0.75)]);
+            let mut p = probe_menu();
+            p.badge_ratio = 0.85;
+            assert_eq!(classify(&o, &p, dets, ClassifyContext::default(), Thresholds::default()).screen,
+                Screen::HasConfirm);
+        }
+    }
+
     // ---- 顺序硬约束：每条都是实机事故回归 ----
 
     #[test]
@@ -1093,6 +1307,25 @@ mod tests {
             ClassifyContext::default(),
         );
         assert_eq!(s, Screen::KeyMatchDialog);
+    }
+
+    #[test]
+    fn payment_beats_underlying_stadium_and_difficulty() {
+        let s = run(vec![w("付款确认", 0.5, 0.3), w("选择赛事等级", 0.5, 0.1),
+            w("球场", 0.4, 0.9), w("下一步", 0.9, 0.9)], probe_menu(), ClassifyContext::default());
+        assert_eq!(s, Screen::PaymentConfirmDialog);
+    }
+
+    #[test]
+    fn stale_main_menu_box_cannot_hide_pause_or_result() {
+        let dets = DetCounts { main_menu: 1, ..Default::default() };
+        for (words, expected) in [
+            (vec![w("跳过比赛", 0.2, 0.3), w("比赛回放", 0.2, 0.4)], Screen::CnMatchPause),
+            (vec![w("终场", 0.5, 0.25)], Screen::FullTime),
+        ] {
+            assert_eq!(classify(&ocr(words), &probe_menu(), dets, ClassifyContext::default(),
+                Thresholds::default()).screen, expected);
+        }
     }
 
     #[test]

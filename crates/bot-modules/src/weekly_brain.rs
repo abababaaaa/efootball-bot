@@ -723,7 +723,7 @@ pub fn detect_dropdown_options(ocr: &OcrResult) -> Vec<String> {
             hits.push((diff.to_string(), w.center_y()));
         }
     }
-    hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
     hits.into_iter().map(|h| h.0).collect()
 }
 
@@ -1048,7 +1048,7 @@ pub fn detect_focused_sidebar_item(frame: Frame<'_>, ocr: &OcrResult) -> Option<
             .words
             .iter()
             .filter(|w| w.x < 0.30 && w.norm().contains(key.norm()))
-            .max_by(|a, b| a.h.partial_cmp(&b.h).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| a.h.total_cmp(&b.h))
         else {
             continue;
         };

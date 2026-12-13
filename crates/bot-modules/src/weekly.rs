@@ -24,13 +24,9 @@
 //! `poll_ms = 200` 折算，导航序列的每一枚键各占一拍，序列发完后再等剩余拍数。
 //! 行为等价（C# 的 await 期间同样什么都不做），只是把「时间」换成了「拍数」。
 //!
-//! ## 一处刻意的顺序保护
-//!
-//! `queue` 在界面分类**之前**弹出：一段导航（左×6 → 右×2 → A）发到一半页面变了，
-//! 若先分类再发键，剩下的键会被丢掉，光标停在半路。C# 一次 `DpadRepeat` 同步发完，
-//! Rust 逐拍发就必须守住这个顺序。
+//! 每拍先复核页面分类，切页时撤销旧导航。
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use bot_engine::decide::{ActionKind, Screen};
 use bot_engine::SideEffect;
@@ -115,7 +111,8 @@ pub struct WeeklyEvent {
     phase: WkPhase,
 
     // ---- 导航队列与节奏 ----
-    queue: VecDeque<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
     cooldown: u32,
     effects: Vec<SideEffect>,
     in_match: bool,
@@ -198,11 +195,28 @@ impl Default for WeeklyEvent {
     }
 }
 
+/// 按框中心归属卡片，避免跨边界的图标同时影响两张卡。
+/// 按框中心归属卡片，避免跨边界的图标同时影响两张卡。
+pub(crate) fn card_mark(ctx: &ModuleContext<'_>, left: f64, right: f64) -> Option<bot_engine::DetClass> {
+    use bot_engine::DetClass::{CheckMark, LockIcon};
+    ctx.dets.iter().filter(|d| {
+        matches!(d.class, CheckMark | LockIcon) && d.score >= 0.55
+            && (left as f32..right as f32).contains(&d.cx())
+            && (0.14..=0.85).contains(&d.cy())
+    }).max_by(|a, b| a.score.total_cmp(&b.score)).map(|d| d.class)
+}
+
+fn event_mark(ctx: &ModuleContext<'_>, slot: usize) -> bool {
+    let Some(&right) = brain::CARD_RIGHT_EDGES.get(slot.min(2)) else { return false };
+    card_mark(ctx, right - 0.29, right).is_some()
+}
+
 impl WeeklyEvent {
     pub fn new() -> Self {
         Self {
             phase: WkPhase::Flow,
-            queue: VecDeque::new(),
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
             cooldown: 0,
             effects: Vec::new(),
             in_match: false,
@@ -349,11 +363,9 @@ impl WeeklyEvent {
     /// `wait_ms` 是序列发完之后的等待（对齐 C# 每个分支 `return N`）。序列本身每枚
     /// 键各占一拍，所以冷却 = 序列长度 + 等待拍数。
     fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
-        for a in seq {
-            self.queue.push_back(*a);
-        }
+        self.queue.replace_on(self.queue_screen, seq.iter().copied());
         self.cooldown = frames(wait_ms);
-        match self.queue.pop_front() {
+        match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
             None => {
                 self.cooldown = frames(wait_ms);
@@ -840,7 +852,7 @@ impl WeeklyEvent {
         self.plan_fix_attempts = 0;
         self.completed_retreats = 0;
 
-        let slot = self.resolve_next_event_slot(frame);
+        let slot = self.resolve_next_event_slot(ctx, frame);
         if slot >= MAX_ACTIVITY_SLOTS {
             return self.finish_all_events();
         }
@@ -852,7 +864,6 @@ impl WeeklyEvent {
         seq.push(ActionKind::Confirm);
         self.info(format!("活动列表：进入槽位 {}", slot + 1));
         self.set_phase(WkPhase::IntroPopups);
-        let _ = ctx;
         self.begin(&seq, 2800)
     }
 
@@ -860,13 +871,14 @@ impl WeeklyEvent {
     ///
     /// 打勾的卡顺手记进 `done_slots` —— 与 C# 一致（`ResolveNextEventSlot` 的
     /// `onGreenCheck` 回调）。
-    fn resolve_next_event_slot(&mut self, frame: Frame<'_>) -> usize {
+    fn resolve_next_event_slot(&mut self, ctx: &ModuleContext<'_>, frame: Frame<'_>) -> usize {
         let mut slot = self.slot_index;
         let mut marks: Vec<usize> = Vec::new();
         while slot < MAX_ACTIVITY_SLOTS {
             let blacklisted = self.done_slots.contains(&slot);
             let green = !blacklisted && brain::detect_green_check(frame, slot);
-            if !blacklisted && !green {
+            let marked = slot < 3 && event_mark(ctx, slot);
+            if !blacklisted && !green && !marked {
                 break;
             }
             if green {
@@ -1745,6 +1757,14 @@ impl WeeklyEvent {
 
         // 已通关：勾 / 本运行内通关 / 多次进入未生效被拉黑。
         let idx = cur.index;
+        if let Some(&right) = brain::CHALLENGE_SLOT_RIGHTS.get(cur.slot) {
+            if let Some(mark) = card_mark(ctx, right - 0.29, right) {
+                self.ch_cursor_done = mark == bot_engine::DetClass::CheckMark;
+                self.ch_scan += 1;
+                self.info(format!("卡 {idx} 检出 {mark:?}，右移跳过"));
+                return Some(self.begin_one(ActionKind::Right, 1100));
+            }
+        }
         let local_done = self.ch_local_done.contains(&idx);
         let blocked = self.ch_blocked.contains(&idx);
         if cur.checked || local_done || blocked {
@@ -2087,6 +2107,11 @@ impl WeeklyEvent {
 }
 
 impl Scenario for WeeklyEvent {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+        self.post_match.on_action_receipt(action, receipt);
+    }
+
     fn id(&self) -> &'static str {
         // 注意：本结构体同时被 `intlweekly` 与（未来）`cnweekly` 复用，
         // 但注册表里 `WeeklyEvent::new()` 只接国际服周活动。
@@ -2108,6 +2133,14 @@ impl Scenario for WeeklyEvent {
     }
 
     fn step(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        let frame = ctx.frame;
+        let screen = brain::classify(ctx.ocr, frame);
+        if self.queue_screen != ctx.screen || screen != self.last_screen
+            || ctx.screen.is_in_match_like() || ctx.screen == Screen::FullTime
+        {
+            self.queue.clear();
+        }
+        self.queue_screen = ctx.screen;
         // 倒计时只在「队列已经清空」的拍上走：队列里还剩几个键就说明序列还没发完，
         // 此时开始计时会让最后那枚 A 之后的等待缩水成「预设等待 - 序列长度」。
         if self.queue.is_empty() {
@@ -2132,7 +2165,7 @@ impl Scenario for WeeklyEvent {
             {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
-            return StepOutcome::Wait;
+            return StepOutcome::Yield;
         }
         self.in_match = false;
 
@@ -2142,12 +2175,19 @@ impl Scenario for WeeklyEvent {
         // 放在比赛内早退之后、队列之前是刻意的：地图页上按方向键会被
         // `Flow` 的导航序列当成「找门」动作，把光标推到不可控的位置。
         if let Some(out) = self.step_post_match(ctx) {
+            self.queue.clear();
             return out;
         }
 
-        // 队列在界面分类**之前**弹出：一段导航（左×6 → 右×2 → A）发到一半页面变了，
-        // 若先分类再发键，剩下的键会被丢掉，光标停在半路。
-        if let Some(action) = self.queue.pop_front() {
+        if let Some(action) = self.queue.peek_for(ctx.screen) {
+            if action == ActionKind::Confirm && screen == WkScreen::EventsList
+                && self.phase == WkPhase::IntroPopups && event_mark(ctx, self.slot_index)
+            {
+                self.queue.clear();
+                self.slot_index += 1;
+                self.set_phase(WkPhase::Flow);
+                return StepOutcome::Wait;
+            }
             return StepOutcome::Act(action);
         }
 
@@ -2157,8 +2197,7 @@ impl Scenario for WeeklyEvent {
             return StepOutcome::Wait;
         }
 
-        let frame: Frame<'_> = ctx.frame;
-        let screen = brain::classify(ctx.ocr, frame);
+
 
         // 界面记忆：同一界面连拍计数（C# 的 `_streak`）。
         if screen == self.last_screen {
@@ -2188,6 +2227,64 @@ impl Scenario for WeeklyEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn event_list_skips_marked_first_slot() {
+        let o = ocr(vec![word("对阵AI", 0.37, 0.057)]);
+        for class in [bot_engine::DetClass::LockIcon, bot_engine::DetClass::CheckMark] {
+            let mut c = ctx(&o, Screen::MainMenu);
+            let dets = [bot_engine::DetBox {
+                class, score: 0.55, x: 0.30, y: 0.18, w: 0.02, h: 0.02,
+            }];
+            c.dets = &dets;
+            let mut m = WeeklyEvent::new();
+            let out = m.step(&c);
+            assert_eq!(out, StepOutcome::Act(ActionKind::Down));
+            assert_eq!(m.slot_index, 1);
+        }
+    }
+
+    #[test]
+    fn challenge_marks_only_skip_the_target_at_threshold() {
+        use bot_engine::DetClass::{CheckMark, LockIcon};
+        let o = ocr(vec![
+            word("挑战清单", 0.50, 0.10),
+            big("01", 0.20, 0.25, 0.10), big("02", 0.55, 0.25, 0.10),
+            word("返回", 0.50, 0.93),
+        ]);
+
+        for (class, score, x, expected) in [
+            (LockIcon, 0.55, 0.29, ActionKind::Right),
+            (CheckMark, 0.95, 0.29, ActionKind::Right),
+            (LockIcon, 0.54, 0.29, ActionKind::Confirm),
+            (CheckMark, 0.95, 0.58, ActionKind::Confirm),
+        ] {
+            let dets = [bot_engine::DetBox { class, score, x, y: 0.22, w: 0.02, h: 0.02 }];
+            let mut c = ctx(&o, Screen::MainMenu);
+            c.dets = &dets;
+            let mut m = WeeklyEvent::new();
+            m.challenge_mode = true;
+            m.phase = WkPhase::ChallengeList;
+            m.ch_scan_ready = true;
+            let out = m.step(&c);
+            assert_eq!(out, StepOutcome::Act(expected));
+        }
+    }
+
+    #[test]
+    fn popup_revokes_navigation_and_reset_drops_retry() {
+        let mut w = WeeklyEvent::new();
+        let o = texts(&[]);
+        w.queue_screen = Screen::MainMenu;
+        w.begin(&[ActionKind::Left, ActionKind::Confirm], 0);
+        w.on_action_receipt(ActionKind::Left, bot_engine::ActionReceipt::Deferred);
+        assert_eq!(w.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Act(ActionKind::Left));
+        w.on_action_receipt(ActionKind::Left, bot_engine::ActionReceipt::Sent);
+        let _ = w.step(&ctx(&o, Screen::HasConfirm));
+        assert!(w.queue.is_empty());
+        w.begin(&[ActionKind::Back], 0);
+        w.reset();
+        assert!(w.queue.is_empty());
+    }
     use super::*;
     use crate::ModuleConfig;
     use bot_vision::{OcrResult, OcrWord};
@@ -2220,7 +2317,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         }
     }
 
@@ -2232,7 +2329,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: None,
-            config: cfg,
+            dets: &[], config: cfg,
         }
     }
 
@@ -2413,6 +2510,7 @@ mod tests {
         let mut w = WeeklyEvent::new();
         let out = run(&mut w, &c);
         assert_eq!(out, StepOutcome::Act(ActionKind::Up), "上×4 归位的第一步");
+        w.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
         assert_eq!(w.queue.len(), 6, "剩 3 个 Up + 2 个 Down + Confirm");
     }
 
@@ -2429,6 +2527,7 @@ mod tests {
         let mut w = WeeklyEvent::new();
         let out = run(&mut w, &c);
         assert_eq!(out, StepOutcome::Act(ActionKind::Up));
+        w.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
         assert_eq!(w.queue.len(), 7, "剩 3 Up + 3 Down + Confirm");
     }
 
@@ -2477,7 +2576,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((&bgra, w0, h0)),
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         };
         let mut w = WeeklyEvent::new();
         w.set_phase(WkPhase::LaunchReady);
@@ -2555,7 +2654,7 @@ mod tests {
             matches_done: 0,
             key_matches: 0,
             frame: Some((&bgra, w0, h0)),
-            config: ModuleConfig::default(),
+            dets: &[], config: ModuleConfig::default(),
         };
         let mut w = WeeklyEvent::new();
         w.challenge_mode = true;
@@ -2596,7 +2695,8 @@ mod tests {
         let c = ctx(&o, Screen::HasConfirm);
         let mut w = WeeklyEvent::new();
         assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Up));
-        assert_eq!(w.queue.front(), Some(&ActionKind::Confirm));
+        w.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
+        assert_eq!(w.queue.peek_for(c.screen), Some(ActionKind::Confirm));
     }
 
     #[test]
@@ -2636,7 +2736,7 @@ mod tests {
         let o = OcrResult::empty();
         let c = ctx(&o, Screen::InMatch);
         let mut w = WeeklyEvent::new();
-        assert_eq!(w.step(&c), StepOutcome::Wait);
+        assert_eq!(w.step(&c), StepOutcome::Yield);
 
         let o = texts(&["跳过比赛"]);
         let c = ctx(&o, Screen::InMatch);
@@ -2764,7 +2864,7 @@ mod tests {
         );
         assert_eq!(w.hub_step, 2, "「活动」在第 2 格 → start_slot=1 → hub_step=2");
         // 队列里剩：左×5 → 右×1 → A。
-        let rest: Vec<ActionKind> = w.queue.iter().copied().collect();
+        let rest: Vec<_> = std::iter::from_fn(|| w.queue.peek_for(c.screen)).collect();
         let want = [
             ActionKind::Left,
             ActionKind::Left,
@@ -2806,7 +2906,7 @@ mod tests {
         let mut w = WeeklyEvent::new();
         assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Down), "主菜单先下到卡行");
         // begin() 只吐首键，剩下的 11 键还在队列里：下×4 → 左×6 → A（offset=0 无右键）。
-        let rest: Vec<ActionKind> = w.queue.iter().copied().collect();
+        let rest: Vec<_> = std::iter::from_fn(|| w.queue.peek_for(c.screen)).collect();
         assert_eq!(rest.len(), 11, "下×4 + 左×6 + A");
         assert_eq!(
             rest.iter().filter(|a| **a == ActionKind::Down).count(),

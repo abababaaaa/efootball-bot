@@ -17,16 +17,6 @@
 
 ## 构建与部署约定
 - **每次修改代码后必须执行 Release 构建，并将产物部署至 `dist\Ebot-r.exe`。**
-- 本机离线构建示例（Windows PowerShell 5.1）：
-  ```powershell
-  $env:CARGO_HOME = "C:\Users\lzx02\AppData\Local\Temp\ef-cargo-official"
-  $sysroot = (rustc --print sysroot).Trim()
-  $env:PATH = "$sysroot\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained;$env:PATH"
-  $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\EfootballBeta\target"
-  cargo build --offline -p bot-console --profile release
-  Copy-Item -Force "$env:CARGO_TARGET_DIR\release\bot-console.exe" "dist\Ebot-r.exe"
-  ```
-- 单元测试：
-  ```powershell
-  cargo test --offline -p bot-sys -p bot-vision -p bot-engine -p bot-modules
-  ```
+- **强制使用 Windows x64 MSVC + LLVM LLD（rust-lld.exe）+ Rust 增量编译**，适用于本地开发、测试和正式发布。禁止切回 GNU、link.exe 或关闭增量编译。配置见 rust-toolchain.toml、.cargo/config.toml 和 Cargo.toml。
+- 在仓库根目录执行 ` .\build.bat ` 构建并部署，离线时先设置 `$env:CARGO_NET_OFFLINE="true"`。保留 target-msvc 缓存。
+- 测试执行 ` .\build.bat test `。

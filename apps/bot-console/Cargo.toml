@@ -21,6 +21,11 @@ gpui_ce_kit.workspace = true
 image = { version = "0.25", default-features = false }
 png = "0.17"
 flate2 = "1.1"
+# 进程内视觉推理：首选 ONNX Runtime（动态加载内嵌 onnxruntime.dll，AVX2/oneDNN 极速），
+# 保留 pure-onnx-ocr + tract-onnx 作为零配置兼容兜底。
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic", "std"] }
+pure-onnx-ocr = "0.3"
+tract-onnx = "0.23"
 # 取本程序主窗口的 HWND，交给 DWM 缩略图当目标窗口。
 # gpui 自己实现了 `HasWindowHandle`，但没 re-export 这个 trait，
 # 所以这里要显式依赖它再 `use raw_window_handle::HasWindowHandle`。

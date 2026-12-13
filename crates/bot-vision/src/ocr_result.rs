@@ -96,11 +96,7 @@ impl OcrResult {
         const SAME_LINE_Y: f64 = 0.012;
 
         let mut sorted = self.words.clone();
-        sorted.sort_by(|a, b| {
-            a.center_y()
-                .partial_cmp(&b.center_y())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sorted.sort_by(|a, b| a.center_y().total_cmp(&b.center_y()));
 
         let mut lines: Vec<Vec<OcrWord>> = Vec::new();
         for word in sorted {
@@ -115,7 +111,7 @@ impl OcrResult {
         lines
             .into_iter()
             .map(|mut group| {
-                group.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap_or(std::cmp::Ordering::Equal));
+                group.sort_by(|a, b| a.left().total_cmp(&b.left()));
                 let x0 = group.iter().map(|w| w.left()).fold(f64::INFINITY, f64::min);
                 let x1 = group.iter().map(|w| w.right()).fold(f64::NEG_INFINITY, f64::max);
                 let y = group[0].center_y();

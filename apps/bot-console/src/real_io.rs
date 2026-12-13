@@ -30,7 +30,7 @@ use std::time::Instant;
 use bot_capture::Capturer;
 use bot_engine::{ActionKind, EngineIo, EngineStats, Observation, Screen};
 use bot_input::{Button, DryRunPad, HumanPacing, PadBackend};
-use bot_vision::{probe_all, OcrThrottle};
+use bot_vision::OcrThrottle;
 
 /// 等代理回写 `proxySeenMs` 的超时（毫秒）。
 ///
@@ -66,6 +66,9 @@ pub struct CapturedFrame {
 
 pub struct RealIo {
     capturer: Capturer,
+    capture_watch: CaptureWatch,
+    force_warp: bool,
+    pending_ocr_check: bool,
     pad: Box<dyn PadBackend>,
     pacing: HumanPacing,
     /// 按键抬起后再停多久（拟人随机化，基准见 `set_tap_gap_ms`）。
@@ -95,12 +98,17 @@ pub struct RealIo {
     last_probe: bot_engine::classify::ProbeInput,
     /// 最近一次收到的 YOLO 检测分类计数（置信度 ≥ 0.45）。
     last_dets: bot_engine::classify::DetCounts,
+    /// 最近一次收到的 YOLO 原始检测框（供模块精准定位按钮/选框/弹窗）。
+    last_det_boxes: Vec<bot_engine::DetBox>,
     /// 最近一次 YOLO 返回的原始检测框总数（供界面「检测 N 框」显示）。
     last_det_total: usize,
     /// 最近一次收到有效 YOLO 检测结果的时刻（毫秒，相对 `started`；用于过期清零陈旧框）。
     last_det_at_ms: u64,
+    /// 单调递增的画面帧编号（每次成功抓帧自增，随 Observation 上报引擎）。
+    frame_seq: u64,
     /// 最近一次见到比赛画面或比赛起始页的时刻（90 秒窗口内才允许右上角徽标兜底 `InMatch`）。
     last_match_ctx_ms: Option<u64>,
+    match_motion: MatchMotion,
     /// 最近一次见到启动标题页或未登录页的时刻（100 秒掉线重登窗口，门控登录弹窗链推进）。
     last_login_recovery_ms: Option<u64>,
     /// 当前运行的是否为国服模块（决定是否剔除右上角「跳过比赛✅」横幅绿勾误检）。
@@ -166,6 +174,25 @@ pub struct RealIo {
     last_timing: bot_engine::IoTiming,
     /// 上一次向 vision-svc 提交 OCR/YOLO 的单调毫秒（比赛内节流用）。
     last_vision_submit_ms: Option<u64>,
+    /// 当前帧的 UI 区域 dHash（抗背景流光，见 `bot_vision::ui_dhash`）。
+    last_dhash: u64,
+    /// 上一次真正提交 OCR 时的 dHash：UI 区域没变（汉明距离 ≤ 3）就不重复推理。
+    last_submit_dhash: Option<u64>,
+    /// 刚按过键 / 点过鼠标：下一拍必须立刻重读（动作后闭环验证）。
+    force_ocr: bool,
+    /// 上一发 OCR 用的语义 ROI；ROI 读到 0 词时下一发自动回退全图。
+    last_roi: crate::ort_ocr::OcrRoi,
+    roi_force_full: bool,
+    /// 动作后闭环监听：`(动作时刻 dHash, 动作时刻 ms, 上次轮询 dHash)`。
+    action_watch: Option<(u64, u64, Option<u64>)>,
+    /// 闭环监听预取过一帧（`observe` 应当把它当作新帧，而不是「抓帧超时」）。
+    peeked_new: bool,
+    /// `observe` 抓帧超时（毫秒）：默认 200；闭环监听预取时临时置 0（非阻塞）。
+    grab_timeout_ms: u32,
+    /// 当前帧是否存在居中灰白/半透明圆角弹窗大框。
+    last_center_dialog_panel: bool,
+    /// 当前绑定的游戏窗口句柄（游戏重启后会更新）。
+    active_hwnd: isize,
 }
 
 /// 探针阈值。全部来自 `AppConfig` / 实测经验值。
@@ -301,6 +328,7 @@ impl RealIo {
                             thresholds,
                             hwnd,
                             memory,
+                            false,
                         ));
                     }
                     Err(err) => {
@@ -344,6 +372,7 @@ impl RealIo {
             thresholds,
             hwnd,
             memory,
+            force_warp,
         ))
     }
 
@@ -355,9 +384,13 @@ impl RealIo {
         thresholds: ProbeThresholds,
         hwnd: isize,
         memory: Option<std::path::PathBuf>,
+        force_warp: bool,
     ) -> Self {
         Self {
             capturer,
+            force_warp,
+            capture_watch: Default::default(),
+            pending_ocr_check: false,
             pad: Box::new(DryRunPad::default()),
             pacing,
             tap_gap_ms: 220,
@@ -373,8 +406,10 @@ impl RealIo {
             last_ocr: bot_engine::OcrSnapshot::default(),
             last_probe: bot_engine::classify::ProbeInput::default(),
             last_dets: bot_engine::classify::DetCounts::default(),
+            last_det_boxes: Vec::new(),
             last_det_total: 0,
             last_match_ctx_ms: None,
+            match_motion: Default::default(),
             last_login_recovery_ms: None,
             is_cn: false,
             pad_taken_over: false,
@@ -404,8 +439,19 @@ impl RealIo {
             backend_frames: 0,
             cold_start_ticks: 0,
             last_det_at_ms: 0,
+            frame_seq: 0,
             last_timing: bot_engine::IoTiming::default(),
             last_vision_submit_ms: None,
+            last_dhash: 0,
+            last_submit_dhash: None,
+            force_ocr: true,
+            last_roi: crate::ort_ocr::OcrRoi::Full,
+            roi_force_full: false,
+            action_watch: None,
+            peeked_new: false,
+            grab_timeout_ms: 200,
+            last_center_dialog_panel: false,
+            active_hwnd: hwnd,
         }
     }
 
@@ -520,7 +566,10 @@ impl RealIo {
             exe_dir: exe_dir.to_path_buf(),
             log: Vec::new(),
         };
-        let report = bot_input::ensure_virtual_pad_in_slot0(&mut io, takeover.success, false);
+        let report = bot_input::slot_witness::verify_connected_pad(
+            &mut io,
+            hide_physical && takeover.success,
+        );
         let VigemSlotIo { pad, log, .. } = io;
         if let Some(sink) = self.log_sink.as_mut() {
             for (level, line) in &log {
@@ -819,12 +868,25 @@ impl RealIo {
     /// 为什么不能用 `drain_ocr()` 的现成结果：那是按键**之前**发出去那一发，
     /// 拿它比较「按了有没有反应」等于永远比同一帧 —— 判死就是必然结果。
     fn force_ocr_signature(&mut self) -> Option<String> {
+        if let Ok(Some(frame)) = self.capturer.next_frame(200) {
+            if let Some(vision) = self.vision.as_mut() {
+                let _ = vision.upload_frame(&frame.bgra, frame.w, frame.h);
+            }
+        }
         let vision = self.vision.as_mut()?;
         let words = vision.ocr();
         // 即使返回 0 词也必须更新 `last_ocr`：按键后从文字弹窗切到空白加载/球场画面时，
         // 词表变空正是「按键已生效、画面已推进」的直接证据。
         self.last_ocr = crate::vision_client::to_snapshot(&words);
         Self::liveness_signature_of(&self.last_ocr)
+    }
+
+    /// 发过键/点击后调用：下一拍必须重读，并开始监听「目标 UI 区域变化并稳定」。
+    fn arm_action_watch(&mut self) {
+        self.force_ocr = true;
+        self.pending_ocr_check = self.vision.is_some();
+        let now = self.now_ms();
+        self.action_watch = Some((self.last_dhash, now, None));
     }
 
     /// 抓一帧并跑全套像素探针，返回 `(探针摘要, 诊断文本, 帧指纹, 是否拿到新帧)`。
@@ -850,7 +912,7 @@ impl RealIo {
         let t_frame = Instant::now();
         let frame = self
             .capturer
-            .next_frame(200)
+            .next_frame(self.grab_timeout_ms)
             .map_err(|e| anyhow::anyhow!("抓帧失败：{e}"))?;
         self.last_timing.frame_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
 
@@ -934,8 +996,9 @@ impl RealIo {
 
         // 探针（像素统计）算进「取帧」：包含角区、亮度、草地/暗光草地、右上角徽标、右下角蓝键与整幅白底。
         let t_probe = Instant::now();
-        let probe = probe_all(&f.bgra, f.w, f.h);
-        let mostly_light = bot_vision::is_mostly_light(&f.bgra, f.w, f.h);
+        let (probe, mostly_light, dhash) = bot_vision::probe_all_with_dhash(&f.bgra, f.w, f.h);
+        self.last_dhash = dhash;
+        self.last_center_dialog_panel = probe.has_center_dialog_panel;
         let probe_input = to_probe_input(&probe, mostly_light);
         self.last_probe = probe_input;
         self.last_timing.frame_ms += t_probe.elapsed().as_secs_f64() * 1000.0;
@@ -963,6 +1026,9 @@ fn to_probe_input(
     mostly_light: bool,
 ) -> bot_engine::classify::ProbeInput {
     bot_engine::classify::ProbeInput {
+        lineup_panels: p.lineup_panels,
+        broadcast_score: p.broadcast_score,
+        campaign_next: p.campaign_next,
         corner_content_ratio: p.corner_content_ratio,
         mean_luma: p.mean_luma,
         pitch_ratio: p.pitch_ratio,
@@ -987,14 +1053,63 @@ fn format_probe_evidence(p: &bot_engine::classify::ProbeInput) -> String {
     )
 }
 
-/// 接入共享层的 24 界面 + 34 条有序守卫分类器（对齐正式版 `MatchBrain.Classify`）。
+/// 无帧和静态菜单分开处理。仅比赛中的长时间逐像素重复需要复核。
+#[derive(Default)]
+struct CaptureWatch {
+    unchanged_since: Option<u64>,
+    last_rebuild: Option<u64>,
+}
+
+impl CaptureWatch {
+    fn check(&mut self, now: u64, fresh: bool, same: bool, playing: bool) -> (bool, bool) {
+        if fresh && (!same || !playing) {
+            self.unchanged_since = None;
+            return (false, false);
+        }
+        let age = now.saturating_sub(*self.unchanged_since.get_or_insert(now));
+        let hold = !fresh || age >= 8000;
+        let rebuild = hold && age >= 10000
+            && self.last_rebuild.is_none_or(|at| now.saturating_sub(at) >= 20000);
+        if rebuild { self.last_rebuild = Some(now); }
+        (hold, rebuild)
+    }
+}
+
+/// 只累计连续候选帧之间可观测的 UI 变化。
+#[derive(Default)]
+struct MatchMotion {
+    last: Option<(u64, u64)>,
+    first: Option<u64>,
+}
+
+impl MatchMotion {
+    fn observe(&mut self, hash: u64, now: u64) -> bool {
+        let Some((previous, at)) = self.last else {
+            self.last = Some((hash, now));
+            return false;
+        };
+        if now.saturating_sub(at) > 3500 {
+            self.first = None;
+            self.last = Some((hash, now));
+            return false;
+        }
+        let distinct = |x| bot_vision::dhash_distance(x, hash) > bot_vision::UI_DHASH_STILL_MAX_DIST;
+        if now.saturating_sub(at) < 150 || !distinct(previous) { return false; }
+        // A/B 两张图来回闪烁不能算作第三张独立画面。
+        let ready = self.first.is_some_and(distinct);
+        self.first = Some(previous);
+        self.last = Some((hash, now));
+        ready
+    }
+}
+
 fn classify_frame(
     ocr: &bot_engine::OcrSnapshot,
     probe: &bot_engine::classify::ProbeInput,
     dets: bot_engine::classify::DetCounts,
     ctx: bot_engine::classify::ClassifyContext,
     t: &ProbeThresholds,
-) -> (Screen, String) {
+) -> (Screen, String, bool) {
     let thresholds = bot_engine::classify::Thresholds {
         pitch_min: t.pitch_min,
         dark_pitch_min: t.dark_pitch_min,
@@ -1005,6 +1120,7 @@ fn classify_frame(
     (
         out.screen,
         format!("{} · {}", out.evidence, format_probe_evidence(probe)),
+        out.weak_fallback,
     )
 }
 
@@ -1065,10 +1181,17 @@ fn fingerprint(bgra: &[u8]) -> u64 {
 }
 
 impl EngineIo for RealIo {
+    fn refresh_navigation(&mut self) {
+        self.force_ocr = true;
+        self.roi_force_full = true;
+    }
+
     fn observe(&mut self) -> anyhow::Result<Observation> {
         let (_probe_opt, probe_note, fp, got_new) = self.grab_and_probe()?;
+        let got_new = std::mem::take(&mut self.peeked_new) || got_new;
 
         if self.last_was_black {
+            self.match_motion = Default::default();
             let screen = if self.black_streak >= 3 {
                 Screen::Loading
             } else {
@@ -1080,14 +1203,40 @@ impl EngineIo for RealIo {
                 evidence: probe_note,
                 words: 0,
                 dets: 0,
+                hold: None,
                 blind: true,
+                ..Default::default()
             });
         }
 
         const STALE_LIMIT: u32 = 8;
 
         let is_same = fp == self.last_fingerprint;
-        let stale = is_same && !got_new;
+        let now = self.now_ms();
+        let (wait_frame, rebuild) = self.capture_watch.check(now, got_new, is_same, self.last_screen == Screen::InMatch);
+        if wait_frame {
+            if got_new { self.run_telemetry(self.last_screen, true); }
+            self.force_ocr = true;
+            self.roi_force_full = true;
+            if rebuild {
+                let backend = self.capturer.backend_name();
+                match Capturer::new_with_warp(backend, self.active_hwnd, self.force_warp) {
+                    Ok(cap) => {
+                        self.capturer = cap;
+                        self.last_frame = None;
+                        self.last_dets = Default::default();
+                        self.last_det_boxes.clear();
+                        self.last_det_total = 0;
+                        self.last_submit_dhash = None;
+                        self.match_motion = Default::default();
+                        self.log("Warn", "后台画面长时间未更新，已重建抓图并等待新帧");
+                    }
+                    Err(e) => self.log("Warn", &format!("重建抓图失败，保留原后端：{e}")),
+                }
+            }
+            return Ok(Observation { screen: self.last_screen, hold: Some("等待后台新帧"),
+                evidence: probe_note, ..Default::default() });
+        }
         self.last_fingerprint = fp;
 
         if is_same {
@@ -1096,12 +1245,11 @@ impl EngineIo for RealIo {
             self.stale_streak = 0;
         }
 
-        let force_refresh = self.stale_streak >= STALE_LIMIT;
-        let should_ocr = got_new || self.stale_streak % 3 == 0;
+        if self.stale_streak == STALE_LIMIT { self.force_ocr = true; }
+        let sample_due = got_new || self.stale_streak % 3 == 0;
 
         // 先收割上一发在飞的异步 OCR + YOLO（即使本帧像素未变，上一帧刚提交的推理结果
         // 也往往在本拍到达 —— 必须先收割再判是否复用旧分类，否则静态菜单首帧结果会被吞掉）。
-        let mut got_fresh_perception = false;
         let mut yolo_ms = 0.0;
         if let Some(vision) = self.vision.as_mut() {
             let t_ocr = Instant::now();
@@ -1111,25 +1259,34 @@ impl EngineIo for RealIo {
                 }
             }
             if let Some((words, w, h)) = vision.drain_ocr_full() {
-                // 0 词也是有效感知结论（如切进过场/纯草地球场），必须更新快照清空旧菜单残留词。
-                self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
-                self.ocr_received += 1;
-                got_fresh_perception = true;
+                if words.is_empty() && self.last_roi != crate::ort_ocr::OcrRoi::Full {
+                    // ROI 里什么都没读到：不下结论，下一发自动回退全图（同一模型，用户无感）。
+                    self.roi_force_full = true;
+                    self.force_ocr = true;
+                } else {
+                    // 0 词也是有效感知结论（如切进过场/纯草地球场），必须更新快照清空旧菜单残留词。
+                    self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
+                    self.ocr_received += 1;
+                    if !self.force_ocr { self.pending_ocr_check = false; }
+                }
             }
             let now_det = self.started.elapsed().as_millis() as u64;
             if let Some((boxes, ms)) = vision.drain_detect() {
                 self.last_dets = crate::vision_client::to_det_counts(&boxes);
+                self.last_det_boxes = crate::vision_client::to_det_boxes(&boxes);
                 self.last_det_total = boxes.len();
                 self.last_det_at_ms = now_det;
                 yolo_ms = ms;
-                got_fresh_perception = true;
-            } else if got_new
+            } else if self.last_screen == Screen::InMatch
+                && self.last_probe.pitch_ratio >= 0.08
                 && self.last_det_total > 0
-                && now_det.saturating_sub(self.last_det_at_ms) > 2_500
+                && now_det.saturating_sub(self.last_det_at_ms) > 5_000
             {
-                // 画面已变化且超过 2.5 秒未收到新 YOLO 帧：清掉陈旧检测框，防止历史 `btn_confirm`
-                // 跨页面/跨分钟残留导致比赛画面被持续误判为弹窗。
+                // 仅在已进入稳定草地比赛超过 5 秒且跳过 YOLO 时清空历史检测框，防止残留 `btn_confirm`
+                // 干扰比赛判定；菜单/弹窗态绝不按 2.5s 强行清空，避免纯 Rust YOLO 推理期间
+                // `确认/弹窗 ↔ 未知` 来回横跳把 `streak` 不断归 1。
                 self.last_dets = bot_engine::classify::DetCounts::default();
+                self.last_det_boxes.clear();
                 self.last_det_total = 0;
             }
             // 比赛内（稳定草地画面、无暗遮罩弹窗、无右下推进蓝键）：
@@ -1145,16 +1302,78 @@ impl EngineIo for RealIo {
             } else {
                 true
             };
-            if should_ocr && vision_due {
-                self.last_vision_submit_ms = Some(now_det);
+            // UI 区域 dHash 门控：背景流光不触发推理；UI 真变了 / 刚按过键 / 2.5s 保活才读。
+            let ui_changed = self.last_submit_dhash.map_or(true, |h| {
+                bot_vision::dhash_distance(h, self.last_dhash) > bot_vision::UI_DHASH_STILL_MAX_DIST
+            });
+            // 画面真正切换时立刻作废上一页残留的 YOLO 检测计数，避免「新画面 + 旧按钮」跨帧误判。
+            if ui_changed && self.last_det_total > 0 {
+                self.last_dets = bot_engine::classify::DetCounts::default();
+                self.last_det_boxes.clear();
+                self.last_det_total = 0;
+            }
+            let keepalive = self
+                .last_vision_submit_ms
+                .map_or(true, |t| now_det.saturating_sub(t) >= 2_500);
+            let gate_open = ui_changed || keepalive;
+            if self.force_ocr || (sample_due && vision_due && gate_open) {
+                let was_forced = self.force_ocr;
+                if was_forced || ui_changed {
+                    self.pending_ocr_check = true;
+                }
+                // 语义 ROI：只在「同一个弹窗/推进键反复确认」时裁剪；换页（UI 变）一律全图。
+                let p = self.last_probe;
+                let roi = if self.roi_force_full || ui_changed {
+                    crate::ort_ocr::OcrRoi::Full
+                } else if self.last_screen.is_popup_like() && p.mask_dark_ratio >= 0.55 {
+                    crate::ort_ocr::OcrRoi::PopupCenter
+                } else if self.last_screen == Screen::InMatch && p.blue_advance_ratio > 0.015 {
+                    crate::ort_ocr::OcrRoi::BottomRightAdvance
+                } else {
+                    crate::ort_ocr::OcrRoi::Full
+                };
                 let up_seq = self
                     .last_frame
                     .as_ref()
                     .and_then(|f| vision.upload_frame(&f.bgra, f.w, f.h));
-                vision.submit_ocr_seq(up_seq);
-                if !in_steady_match {
+                let accepted = up_seq.and_then(|seq| vision.submit_ocr_roi(seq, roi));
+                if !in_steady_match && up_seq.is_some() {
                     vision.submit_detect_seq(up_seq);
                 }
+                if let Some(request) = accepted {
+                    self.last_vision_submit_ms = Some(now_det);
+                    self.last_submit_dhash = Some(self.last_dhash);
+                    self.force_ocr = false;
+                    self.roi_force_full = false;
+                    self.last_roi = roi;
+                    let result = if was_forced || ui_changed {
+                        vision.wait_ocr_full(request, 300)
+                    } else {
+                        None
+                    };
+                    if let Some((words, w, h)) = result {
+                        if words.is_empty() && roi != crate::ort_ocr::OcrRoi::Full {
+                            self.roi_force_full = true;
+                            self.force_ocr = true;
+                        } else {
+                            self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
+                            self.ocr_received += 1;
+                            self.pending_ocr_check = false;
+                        }
+                    }
+                } else {
+                    // 上传失败或上一发仍在推理。即使下一拍是静帧也要重试，
+                    // 并保留上次提交的 ROI，以便正确解析尚未返回的结果。
+                    self.force_ocr = true;
+                }
+            }
+            // 同帧 OCR 等待期间已经完成的检测必须在本拍使用，避免多等一个菜单节拍。
+            if let Some((boxes, ms)) = vision.drain_detect() {
+                self.last_dets = crate::vision_client::to_det_counts(&boxes);
+                self.last_det_boxes = crate::vision_client::to_det_boxes(&boxes);
+                self.last_det_total = boxes.len();
+                self.last_det_at_ms = now_det;
+                yolo_ms = ms;
             }
             for line in vision.drain_log() {
                 if let Some(sink) = self.log_sink.as_mut() {
@@ -1166,6 +1385,10 @@ impl EngineIo for RealIo {
             self.last_timing.ocr_ms = 0.0;
         }
         self.last_timing.yolo_ms = yolo_ms;
+        if self.pending_ocr_check && self.vision.is_some() {
+            return Ok(Observation { screen: Screen::Unknown, hold: Some("等待当前画面识别"),
+                evidence: probe_note, ..Default::default() });
+        }
 
         // 冷启动守卫：异步 vision-svc 就绪后首拍刚提交 OCR、尚未收到任何一帧结果时，
         // `self.last_ocr` 是空的；若立刻交给分类器会判成 `Unknown` 并触发模块首拍盲按 B 返回
@@ -1182,20 +1405,12 @@ impl EngineIo for RealIo {
                 evidence: format!("{probe_note} · 等待首次 OCR 就绪（第 {} 拍）", self.cold_start_ticks),
                 words: 0,
                 dets: self.last_det_total,
+                hold: None,
                 blind: false,
+                ..Default::default()
             });
         }
 
-        if stale && !force_refresh && !got_fresh_perception && self.last_screen != Screen::Unknown {
-            return Ok(Observation {
-                screen: self.last_screen,
-                score: 0.9,
-                evidence: format!("{probe_note} · 复用上一轮感知"),
-                words: self.last_ocr.words.len(),
-                dets: self.last_det_total,
-                blind: false,
-            });
-        }
 
         // 构造正式版 `MatchShared` 同口径的时间窗口上下文：
         // - `allow_corner_in_match`：最近 90 秒内见过 `InMatch` 或 `MatchStartPage`；
@@ -1211,21 +1426,63 @@ impl EngineIo for RealIo {
             cn: self.is_cn,
         };
 
-        let (screen, evidence) = classify_frame(
+        let mut dets_for_cls = self.last_dets;
+        dets_for_cls.center_dialog_panel =
+            dets_for_cls.center_dialog_panel || self.last_center_dialog_panel;
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        let (mut screen, mut evidence, mut weak_fallback) = classify_frame(
             &self.last_ocr,
             &self.last_probe,
-            self.last_dets,
+            dets_for_cls,
             ctx,
             &self.probes,
         );
-        if matches!(screen, Screen::InMatch | Screen::MatchStartPage) {
+        if screen == Screen::Unknown && self.ocr_received > 0
+            && bot_engine::classify::match_scene_candidate(&self.last_ocr, &self.last_probe, dets_for_cls)
+        {
+            if !is_same && self.match_motion.observe(self.last_dhash, now) {
+                screen = Screen::InMatch;
+                evidence = format!("连续三帧全屏场景变化，赛中接管 · {probe_note}");
+                weak_fallback = false;
+            } else {
+                self.force_ocr = true;
+                self.roi_force_full = true;
+                self.last_screen = Screen::Unknown;
+                // 待复核画面不交给业务模块执行未知页操作。
+                return Ok(Observation {
+                    screen: Screen::Unknown, score: 0.4, evidence: format!("比赛候选复核 · {probe_note}"),
+                    words: self.last_ocr.words.len(), dets: self.last_det_total, blind: false,
+                    hold: Some("比赛候选复核"),
+                    frame_seq: self.frame_seq,
+                    weak_fallback: false,
+                });
+            }
+        } else {
+            self.match_motion = Default::default();
+        }
+        if screen.is_menu_like() || matches!(screen, Screen::FullTime | Screen::CnWeeklyPage | Screen::TitleScreen | Screen::NotLoggedIn) {
+            self.last_match_ctx_ms = None;
+        }
+        // 依赖历史才命中的画面不能自行续期。仅在窗口过半后复核，避免每帧重复分类。
+        if screen == Screen::MatchStartPage {
             self.last_match_ctx_ms = Some(now);
+        } else if screen == Screen::InMatch
+            && self.last_match_ctx_ms.is_none_or(|at| now.saturating_sub(at) >= 45_000)
+        {
+            let independent = !ctx.allow_corner_in_match || classify_frame(
+                &self.last_ocr, &self.last_probe, dets_for_cls,
+                bot_engine::ClassifyContext { allow_corner_in_match: false, ..ctx },
+                &self.probes,
+            ).0 == Screen::InMatch;
+            if independent {
+                self.last_match_ctx_ms = Some(now);
+            }
         }
         if matches!(screen, Screen::BootSplash | Screen::NotLoggedIn) {
             self.last_login_recovery_ms = Some(now);
         }
         self.last_screen = screen;
-        self.run_telemetry(screen, stale);
+        self.run_telemetry(screen, false);
 
         Ok(Observation {
             screen,
@@ -1237,11 +1494,16 @@ impl EngineIo for RealIo {
             evidence,
             words: self.last_ocr.words.len(),
             dets: self.last_det_total,
+            hold: None,
             blind: self.last_was_black,
+            frame_seq: self.frame_seq,
+            weak_fallback,
         })
     }
 
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
+        // 动作后闭环：下一拍无条件重读（不受 dHash 静帧门控约束）。
+        self.arm_action_watch();
         // 右摇杆拨动走单独通道：它不是「按键」，`Button` 里表达不出来
         // （左摇杆那一枚 `LeftStick` 是「推到底跑动」，语义不同）。
         if let Some(dir) = flick_dir_of(action) {
@@ -1350,6 +1612,7 @@ impl EngineIo for RealIo {
     /// 这是照正式版 `BackgroundMouse` 定的默认路径；只有模块判定「后台连点
     /// 多轮都没推进」时才升级成前台真鼠标。
     fn click_norm(&mut self, x: f64, y: f64, hold_ms: u32) -> anyhow::Result<()> {
+        self.arm_action_watch();
         self.click_norm_mode(x, y, hold_ms, false)
     }
 
@@ -1361,6 +1624,7 @@ impl EngineIo for RealIo {
         hold_ms: u32,
         _foreground: bool,
     ) -> anyhow::Result<()> {
+        self.arm_action_watch();
         let Some(mouse) = self.mouse.as_mut() else {
             anyhow::bail!("没有游戏窗口句柄，无法点击（演练模式只支持手柄动作）");
         };
@@ -1381,6 +1645,7 @@ impl EngineIo for RealIo {
     }
 
     fn key_press(&mut self, vk: i32, hold_ms: u32) -> anyhow::Result<()> {
+        self.arm_action_watch();
         let Some(kb) = self.keyboard.as_ref() else {
             anyhow::bail!("没有游戏窗口句柄，无法发后台键盘（演练模式只支持手柄动作）");
         };
@@ -1424,9 +1689,17 @@ impl EngineIo for RealIo {
         Some((f.bgra.as_slice(), f.w, f.h))
     }
 
+    fn det_boxes(&self) -> &[bot_engine::DetBox] {
+        &self.last_det_boxes
+    }
+
     /// 上一帧是不是全黑（引擎据此挂起整拍决策 / 放弃 GDI+停靠组合）。
     fn last_frame_blind(&self) -> bool {
         self.last_was_black
+    }
+
+    fn active_hwnd(&self) -> isize {
+        self.active_hwnd
     }
 
     /// 当前抓帧后端是不是 GDI PrintWindow 兜底。
@@ -1485,7 +1758,23 @@ impl EngineIo for RealIo {
             .last_frame
             .as_ref()
             .map(|f| (f.bgra.as_slice(), f.w, f.h));
-        let (action, note) = bot_vision::popup::decide(ocr.as_ref(), frame);
+        let dialog_box = self
+            .last_det_boxes
+            .iter()
+            .filter(|d| d.class == bot_engine::DetClass::DialogBox)
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+            .map(|d| [d.x as f64, d.y as f64, d.w as f64, d.h as f64]);
+        let focus_box = self
+            .last_det_boxes
+            .iter()
+            .filter(|d| d.class == bot_engine::DetClass::FocusRing && d.score >= 0.65)
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+            .map(|d| [d.x as f64, d.y as f64, d.w as f64, d.h as f64]);
+        let hints = bot_vision::popup::PopupHints {
+            dialog_box,
+            focus_box,
+        };
+        let (action, note) = bot_vision::popup::decide_with_hints(ocr.as_ref(), frame, hints);
         Some(bot_engine::PopupProbe {
             action: match action {
                 bot_vision::PopupAction::None => bot_engine::PopupAction::None,
@@ -1516,6 +1805,41 @@ impl EngineIo for RealIo {
     /// 就是用户墙上看到的时间 —— 用户设的「09:00 开始」指的就是它。
     fn local_now(&self) -> Option<(i64, u32)> {
         bot_sys::local_day_and_minute()
+    }
+
+    fn ui_settled_after_action(&mut self) -> Option<bool> {
+        let (base, at_ms, prev) = self.action_watch?;
+        let now = self.now_ms();
+        let age = now.saturating_sub(at_ms);
+        if age > 1_500 {
+            // 超过闭环窗口：放弃监听，回到固定节拍兜底。
+            self.action_watch = None;
+            return None;
+        }
+        if age < 120 {
+            return Some(false);
+        }
+        // 非阻塞预取一帧（超时 0）：没有新帧就说明画面没动。
+        let saved = self.grab_timeout_ms;
+        self.grab_timeout_ms = 0;
+        let r = self.grab_and_probe();
+        self.grab_timeout_ms = saved;
+        let got_new = matches!(r, Ok((_, _, _, true))) && !self.last_was_black;
+        if !got_new {
+            return Some(false);
+        }
+        self.peeked_new = true;
+        let cur = self.last_dhash;
+        let changed = bot_vision::dhash_distance(cur, base) > bot_vision::UI_DHASH_STILL_MAX_DIST;
+        let stable = prev.is_some_and(|p| {
+            bot_vision::dhash_distance(cur, p) <= bot_vision::UI_DHASH_STILL_MAX_DIST
+        });
+        if changed && stable {
+            self.action_watch = None;
+            return Some(true);
+        }
+        self.action_watch = Some((base, at_ms, Some(cur)));
+        Some(false)
     }
 
     fn last_timing(&self) -> Option<bot_engine::IoTiming> {
@@ -1710,11 +2034,21 @@ impl EngineIo for RealIo {
             if let Some(new_hwnd) = find_top_window_for_pids(&pids) {
                 for cand in ["wgc", "gdi"] {
                     if let Ok(cap) = Capturer::new_with_warp(cand, new_hwnd, false) {
+                        self.active_hwnd = new_hwnd;
                         self.capturer = cap;
+                        self.capture_watch = Default::default();
+                        self.force_warp = false;
+                        self.force_ocr = true;
+                        self.roi_force_full = true;
+                        self.last_submit_dhash = None;
+                        self.last_screen = Screen::Unknown;
                         self.mouse = Some(bot_input::BackgroundMouse::new(new_hwnd));
                         self.keyboard = Some(bot_input::BackgroundKeyboard::new(new_hwnd));
                         self.last_frame = None;
                         self.last_ocr = bot_engine::OcrSnapshot::default();
+                        self.last_dets = bot_engine::classify::DetCounts::default();
+                        self.last_det_total = 0;
+                        self.match_motion = Default::default();
                         self.last_match_ctx_ms = None;
                         self.last_login_recovery_ms = None;
                         self.log(
@@ -2055,6 +2389,265 @@ impl bot_input::SlotIo for VigemSlotIo {
 mod tests {
     use super::{capture_candidates, dump_due, unique_png_path, write_bgra_png, write_tagged_frame};
 
+    /// 离线全图 OCR + 像素探针，按日期分层抽样。独立截图不能冒充连续视频帧。
+    #[test]
+    #[ignore = "需要本机 dist/captures 历史截图和模型"]
+    fn replay_navigation_captures() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut client = crate::vision_client::VisionClient::new();
+        assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
+        let mut counts = std::collections::BTreeMap::new();
+        let mut samples = 0;
+        for day in std::fs::read_dir(root.join("dist/captures")).unwrap().flatten() {
+            if !day.path().is_dir() { continue; }
+            let mut frames: Vec<_> = std::fs::read_dir(day.path()).unwrap().flatten()
+                .map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+            frames.sort();
+            let n = frames.len().min(64);
+            for i in 0..n {
+                let path = &frames[i * frames.len() / n];
+                let (pixels, w, h) = bot_capture::load_png_bgra(path.to_str().unwrap()).unwrap();
+                let (p, light, _) = bot_vision::probe_all_with_dhash(&pixels, w, h);
+                let seq = client.upload_frame(&pixels, w, h).unwrap();
+                let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
+                let (words, _, _) = client.wait_ocr_full(id, 5000).expect("OCR 超时");
+                let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
+                let (screen, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+                    Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
+                    &super::ProbeThresholds::default());
+                if screen == bot_engine::Screen::Unknown {
+                    let reward = bot_modules::cn_reward::is_squad_reward_pick(
+                        &crate::brain_adapter::snapshot_to_ocr(&snap));
+                    eprintln!("待复核 {} {} 词 阵容奖励={reward}", path.display(), words.len());
+                }
+                *counts.entry(screen.label()).or_insert(0usize) += 1;
+                samples += 1;
+            }
+        }
+        eprintln!("历史截图 {samples}：{counts:?}");
+        assert!(samples > 0);
+    }
+
+    #[test]
+    #[ignore = "EBOT_OCR_TEST_PNG 指向国服比赛页，初始焦点位于天梯巅峰赛"]
+    fn weekly_ladder_focus_capture() {
+        check_weekly_home("EBOT_OCR_TEST_PNG", bot_modules::cn_weekly_brain::CwScreen::HomeMatch);
+    }
+
+    #[test]
+    #[ignore = "需要国服商店、签约和俱乐部完整截图"]
+    fn weekly_other_tabs_capture() {
+        use bot_modules::cn_weekly_brain::CwScreen::*;
+        check_weekly_home("EBOT_SHOP_PNG", HomeShop);
+        check_weekly_home("EBOT_SIGN_PNG", HomeSigning);
+        check_weekly_home("EBOT_CLUB_PNG", HomeClub);
+    }
+
+    #[test]
+    fn capture_watch_distinguishes_missing_static_and_frozen_frames() {
+        let mut w = super::CaptureWatch::default();
+        assert_eq!(w.check(0, false, true, false), (true,false));
+        assert_eq!(w.check(10000, false, true, false), (true,true));
+        assert_eq!(w.check(11000, false, true, false), (true,false));
+        assert_eq!(w.check(12000, true, true, false), (false,false));
+        assert_eq!(w.check(24000, true, true, false), (false,false));
+        assert_eq!(w.check(25000, true, true, true), (false,false));
+        assert_eq!(w.check(33100, true, true, true), (true,false));
+        assert_eq!(w.check(35100, true, true, true), (true,true));
+        assert_eq!(w.check(35500, true, false, true), (false,false));
+    }
+
+    #[test]
+    fn motion_requires_two_distinct_changes_and_expires() {
+        let mut m = super::MatchMotion::default();
+        assert!(!m.observe(0, 0));
+        assert!(!m.observe(0, 400));
+        assert!(!m.observe(1, 800));
+        assert!(!m.observe(255, 1000));
+        assert!(!m.observe(0, 1250));
+        assert!(!m.observe(255, 1400));
+        assert!(m.observe(65535, 1650));
+        assert!(!m.observe(0, 6000));
+    }
+
+    /// 离线独立帧诊断，不连接游戏，不将目录名当成实际决策依据。
+    #[test]
+    #[ignore = "需要本地精华图库及 OCR 模型"]
+    fn curated_frames() {
+        use std::io::Write;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let data = root.join("dataset_work/for_xanylabeling");
+        let mut files: Vec<_> = std::fs::read_dir(data).unwrap().map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+        files.sort();
+        assert_eq!(files.len(), 1085);
+        let mut client = crate::vision_client::VisionClient::new();
+        assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
+        let mut out = std::fs::File::create(root.join("dataset_work/curated-replay.tmp")).unwrap();
+        let mut conflicts = Vec::new();
+        let mut focus_cases = 0;
+        let mut repeated_cases = 0;
+        writeln!(out, "file\tscreen\tpopup\tmatch_hint\tevidence\tcold_screen\tdialog\tcandidate\tcold_evidence").unwrap();
+        for (i, path) in files.iter().enumerate() {
+            let (pixels, w, h) = bot_capture::load_png_bgra(path.to_str().unwrap()).unwrap();
+            let seq = client.upload_frame(&pixels, w, h).unwrap();
+            client.submit_detect_seq(Some(seq));
+            let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
+            let (words, _, _) = client.wait_ocr_full(id, 10000).expect("OCR 超时");
+            let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
+            let ocr = crate::brain_adapter::snapshot_to_ocr(&snap);
+            let (p, light, hash) = bot_vision::probe_all_with_dhash(&pixels, w, h);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let boxes = loop {
+                if let Some((boxes, _)) = client.drain_detect() { break boxes; }
+                assert!(std::time::Instant::now() < deadline, "YOLO 超时");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let mut dets = crate::vision_client::to_det_counts(&boxes);
+            dets.center_dialog_panel |= p.has_center_dialog_panel;
+            let (cold, cold_evidence) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+                dets, bot_engine::ClassifyContext { cn: true, allow_corner_in_match: false, ..Default::default() },
+                &super::ProbeThresholds::default());
+            let (screen, evidence) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+                dets, bot_engine::ClassifyContext { cn: true, ..Default::default() },
+                &super::ProbeThresholds::default());
+            let frame = Some((pixels.as_slice(), w, h));
+            let popup = bot_vision::popup::decide(Some(&ocr), frame).0;
+            let hint = if screen == bot_engine::Screen::InMatch {
+                bot_vision::quick::in_match_advance(Some(&ocr), frame)
+                    .map(|hit| if hit.use_trigger { "RT" } else { "A" }).unwrap_or("-")
+            } else { "-" };
+            writeln!(out, "{}\t{screen:?}\t{popup:?}\t{hint}\t{}\t{cold:?}\t{}\t{}\t{}", path.file_name().unwrap().to_string_lossy(),
+                evidence.replace(['\n','\r','\t'], " "), dets.center_dialog_panel, cold == bot_engine::Screen::Unknown && bot_engine::classify::match_scene_candidate(&snap, &super::to_probe_input(&p, light), dets), cold_evidence.replace(['\n','\r','\t'], " ")).unwrap();
+            // 只在推理完成后查标注。分组含误标，使用目视复核的关键场景做断言。
+            use bot_engine::Screen::*;
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let key = name.split('_').next().unwrap();
+            let expected = match key {
+                "0255" | "0256" | "0260" | "0263" | "0265" | "1032" | "0846" | "0853" => Some(HasConfirm),
+                "0186" | "0241" | "0252" | "0356" | "0379" | "0613" | "0686" | "0911" => Some(InMatch),
+                "0271" | "0275" | "0280" => Some(CampaignGridPage),
+                "0002" | "0004" | "0024" | "0067" => Some(CnWeeklyPage),
+                _ => None,
+            };
+            if expected.is_some_and(|want| cold != want || screen != want) {
+                conflicts.push(format!("{name} 期望 {expected:?}，实际 {cold:?}/{screen:?}"));
+            }
+            if matches!(name.split('_').nth(1), Some("02" | "03" | "04" | "05" | "07" | "09"))
+                && (screen == InMatch || cold == InMatch) {
+                conflicts.push(format!("{name} 非比赛页面被当作比赛"));
+            }
+            if let Some(want) = match key { "0002" => Some(2), "0004" => Some(1),
+                "0024" => Some(4), "0067" => Some(5), _ => None } {
+                let actual = bot_modules::cn_weekly_brain::detect_focused_challenge_card(&ocr, frame);
+                if actual != Some(want) { conflicts.push(format!("{name} 焦点 {actual:?}，应为 {want}")); }
+                focus_cases += 1;
+            }
+            if cold == Unknown && bot_engine::classify::match_scene_candidate(
+                &snap, &super::to_probe_input(&p, light), dets) {
+                let mut motion = super::MatchMotion::default();
+                for at in [0, 450, 900, 1350] { assert!(!motion.observe(hash, at)); }
+                repeated_cases += 1;
+            }
+            if i % 100 == 0 { eprintln!("已验证 {} / {}", i + 1, files.len()); }
+        }
+        drop(out);
+        assert_eq!(focus_cases, 4);
+        assert!(repeated_cases > 0);
+        eprintln!("焦点回放 {focus_cases}，重复帧守卫 {repeated_cases}，冲突 {conflicts:?}");
+        assert!(conflicts.is_empty());
+        std::fs::rename(root.join("dataset_work/curated-replay.tmp"),
+            root.join("dataset_work/curated-replay.tsv")).unwrap();
+    }
+
+    fn check_weekly_home(var: &str, expected: bot_modules::cn_weekly_brain::CwScreen) {
+        use bot_modules::{cn_weekly::CnWeekly, ModuleContext, Scenario, StepOutcome};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut client = crate::vision_client::VisionClient::new();
+        assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
+        let path = std::env::var(var).unwrap();
+        let (pixels, w, h) = bot_capture::load_png_bgra(&path).unwrap();
+        let seq = client.upload_frame(&pixels, w, h).unwrap();
+        let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
+        let (words, _, _) = client.wait_ocr_full(id, 5000).expect("OCR 超时");
+        let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
+        let ocr = crate::brain_adapter::snapshot_to_ocr(&snap);
+        let (p, light, _) = bot_vision::probe_all_with_dhash(&pixels, w, h);
+        let (screen, evidence) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
+            &super::ProbeThresholds::default());
+        let tab = bot_modules::cn_weekly_brain::classify_with_frame(&ocr, Some((&pixels, w, h)));
+        eprintln!("{var} {screen:?} {evidence:?} {tab:?} {:?}", ocr.text_in(0., 0., 1., 0.13));
+        assert_eq!(tab, expected);
+        assert!(matches!(bot_engine::navigation::route(bot_core::catalog::ids::CN_WEEKLY,
+            screen, false, true), bot_engine::navigation::Route::Scenario));
+        let ctx = ModuleContext {
+            screen, ocr: &ocr, streak: 1,
+            matches_done: 0, key_matches: 0, frame: Some((&pixels, w, h)),
+            dets: &[], config: Default::default(),
+        };
+        let mut module = CnWeekly::new();
+        let mut clicks = vec![];
+        for _ in 0..2 {
+            assert_eq!(module.step(&ctx), StepOutcome::Wait);
+            for effect in module.take_effects() {
+                if let bot_engine::SideEffect::Click { x, y, .. } = effect {
+                    clicks.push((x, y));
+                }
+            }
+        }
+        eprintln!("比赛页点击 {clicks:?}");
+        assert_eq!(clicks.len(), 1);
+        let (x, y) = clicks[0];
+        if expected == bot_modules::cn_weekly_brain::CwScreen::HomeMatch {
+            assert!((0.07..0.33).contains(&x) && (0.17..0.81).contains(&y));
+        } else {
+            assert!((x * 1280.0 - 494.0).abs() < 15.0 && (y * 720.0 - 56.0).abs() < 12.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "EBOT_CH_0..4 挑战清单首尾、详情两种焦点、奖励全满弹窗"]
+    fn weekly_challenge_capture() {
+        use bot_modules::{cn_weekly_brain as brain, cn_weekly::CnWeekly, ModuleContext, Scenario, StepOutcome};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut client = crate::vision_client::VisionClient::new();
+        assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
+        let mut m = CnWeekly::new();
+        for i in 0..5 {
+            let path = std::env::var(format!("EBOT_CH_{i}")).unwrap();
+            let (pixels, w, h) = bot_capture::load_png_bgra(&path).unwrap();
+            let seq = client.upload_frame(&pixels, w, h).unwrap();
+            let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
+            let (words, _, _) = client.wait_ocr_full(id, 5000).unwrap();
+            let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
+            let ocr = crate::brain_adapter::snapshot_to_ocr(&snap);
+            let (p, light, _) = bot_vision::probe_all_with_dhash(&pixels, w, h);
+            let (screen, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+                Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
+                &super::ProbeThresholds::default());
+            let frame = Some((&pixels[..], w, h));
+            let ctx = ModuleContext { screen, ocr: &ocr, streak: 1, matches_done: 0,
+                key_matches: 0, frame, dets: &[], config: Default::default() };
+            let cw = brain::classify_with_frame(&ocr, frame);
+            let cards = brain::scan_challenge_cards(&ocr, frame);
+            let peek = brain::has_right_edge_peek_card(frame);
+            let focus = brain::detect_focused_challenge_card(&ocr, frame);
+            let rewards = brain::parse_main_reward_progress(&ocr);
+            if i == 4 { eprintln!("{:?}", ocr.words_in(0., 0.24, 0.86, 0.51)); }
+            eprintln!("{i} {screen:?} {cw:?} {cards:?} {peek} {focus:?} {rewards:?} {:?}",ocr.joined_text());
+            if i == 2 { m = CnWeekly::new(); }
+            for _ in 0..20 {
+                let out = m.step(&ctx);
+                let effects = m.take_effects();
+                if out != StepOutcome::Wait || effects.iter().any(|e| matches!(e,bot_engine::SideEffect::Click{..})) {
+                    eprintln!("=> {out:?} {effects:?}");
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn candidates_start_with_configured() {
         let c = capture_candidates("wgc", false);
@@ -2064,23 +2657,21 @@ mod tests {
     #[test]
     fn candidates_include_fallbacks() {
         let c = capture_candidates("wgc", false);
-        assert!(c.contains(&"dxgi"), "应包含 dxgi 兜底");
+        assert!(c.contains(&"wgc"), "应包含 wgc");
         assert!(c.contains(&"gdi"), "应包含 gdi 兜底");
     }
 
     #[test]
     fn candidates_do_not_duplicate() {
-        // 配置成 dxgi 时不该出现两次
-        let c = capture_candidates("dxgi", false);
-        let count = c.iter().filter(|x| **x == "dxgi").count();
+        let c = capture_candidates("wgc", false);
+        let count = c.iter().filter(|x| **x == "wgc").count();
         assert_eq!(count, 1, "不该重复，实际 {c:?}");
     }
 
     #[test]
     fn unknown_backend_still_gets_fallbacks() {
-        // 配置写错（拼写错误）也要能兜底
         let c = capture_candidates("nonexistent", false);
-        assert!(c.contains(&"dxgi"));
+        assert!(c.contains(&"wgc"));
         assert!(c.contains(&"gdi"));
     }
 

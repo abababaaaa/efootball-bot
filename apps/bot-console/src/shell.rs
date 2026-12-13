@@ -165,11 +165,37 @@ pub fn render_top_bar(
         .child({
             let weak_qq = cx.weak_entity();
             let copied = app.qq_just_copied();
+            let available = app.pending_update.is_some();
+            let version = if app.update_busy {
+                "正在更新".to_owned()
+            } else if available {
+                format!("{}  ·  有更新", crate::APP_VERSION)
+            } else {
+                crate::APP_VERSION.to_owned()
+            };
             h_flex()
                 .gap(px(8.))
                 .mr(px(8.))
                 .items_center()
                 .flex_shrink_0()
+                .child(ui::clickable(
+                    h_flex().h(px(26.)).px(px(10.)).items_center().gap(px(6.))
+                        .rounded(px(ui::R_FULL)).border_1()
+                        .bg(if available { rgb(0x103626) } else { ui::c(ui::BG_CODE) })
+                        .border_color(ui::c(if available { ui::GREEN } else { ui::BORDER_CARD }))
+                        .text_color(if available { rgb(0x83f6ba) } else { ui::c(ui::TEXT) })
+                        .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+                        .when(available, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(rgb(0x53ed99))))
+                        .child(version),
+                    "topbar-version", cx, |me, cx| {
+                        me.release_folds.clear();
+                        me.update_dialog = true;
+                        if me.pending_update.is_none() {
+                            me.check_update(cx);
+                        }
+                        cx.notify();
+                    },
+                ))
                 .child(
                     h_flex()
                         .id("topbar-qq-pill")
@@ -744,4 +770,450 @@ pub fn page_frame(
                 .child(div().w_full().min_w_0().child(body)),
         )
         .into_any_element()
+}
+
+/// 仅展示检查结果，下载和重启仍交给原有更新器。
+pub fn update_dialog(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> gpui::AnyElement {
+    let installed = app.installed_notes.as_ref();
+    let done = installed.is_some();
+    let info = app.pending_update.as_ref().filter(|_| !done);
+    let checking = app.check_rx.is_some();
+    let busy = app.update_busy;
+    let mut repo = app.cfg(cx).Update.Repository.trim().to_owned();
+    if repo.is_empty() {
+        repo = bot_sys::update::DEFAULT_REPOSITORY.into();
+    }
+    let title = match info {
+        _ if done => format!("Ebot-r {} 的更新内容", crate::APP_VERSION),
+        Some(i) if busy => format!("正在更新 Ebot-r v{}", i.version),
+        Some(i) => format!("Ebot-r v{} 可用", i.version),
+        None => "Ebot-r 软件更新".into(),
+    };
+    let mut subtitle = match info.and_then(|i| i.prerelease) {
+        Some(true) => "测试版",
+        Some(false) => "稳定版",
+        None => "版本信息",
+    }
+    .to_owned();
+    if let Some(date) = info
+        .and_then(|i| i.published_at.as_deref())
+        .and_then(|s| s.get(..10))
+    {
+        subtitle.push_str(&format!("  ·  {date} 发布"));
+    }
+    if let Some(n) = installed {
+        subtitle = n
+            .date
+            .as_deref()
+            .and_then(|s| s.get(..10))
+            .map(|s| format!("{s} 发布"))
+            .unwrap_or_else(|| "更新已安装".into());
+    }
+    let tile = |label: &'static str, value: String, accent: bool| {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(7.))
+            .bg(ui::c(ui::BLOCK_BG))
+            .border_1()
+            .border_color(ui::c(if accent { ui::GREEN } else { ui::BORDER_CARD }))
+            .child(ui::note(label))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::c(if accent { ui::GREEN } else { ui::TEXT_STRONG }))
+                    .child(value),
+            )
+    };
+    let next = info
+        .map(|i| format!("v{}", i.version))
+        .unwrap_or_else(|| if checking { "检查中…" } else { "—" }.to_owned());
+    let mut header = v_flex()
+        .flex_shrink_0()
+        .gap(px(16.))
+        .p(px(22.))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(13.))
+                .child(gpui::img(app_logo_image()).size(px(38.)))
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(19.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::c(ui::TEXT_STRONG))
+                                .child(title),
+                        )
+                        .child(ui::note(subtitle)),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(12.))
+                .child(tile(
+                    if done { "更新前" } else { "当前版本" },
+                    installed
+                        .map(|n| n.from.clone().unwrap_or_else(|| "未记录".into()))
+                        .unwrap_or_else(|| crate::APP_VERSION.into()),
+                    false,
+                ))
+                .child("→")
+                .child(tile(
+                    if done { "当前版本" } else { "新版本" },
+                    if done {
+                        crate::APP_VERSION.into()
+                    } else {
+                        next
+                    },
+                    done || info.is_some(),
+                )),
+        );
+    if let Some(i) = info {
+        let mut size = if i.total_bytes > 0 {
+            format!("完整包 {:.1} MB", i.total_bytes as f64 / 1048576.)
+        } else {
+            "大小未知".into()
+        };
+        if i.delta_bytes > 0 && !i.delta_urls.is_empty() {
+            size.push_str(&format!(
+                "  ·  差量 {:.1} MB",
+                i.delta_bytes as f64 / 1048576.
+            ));
+        }
+        header = header.child(
+            h_flex()
+                .flex_wrap()
+                .gap(px(14.))
+                .items_center()
+                .child(ui::note(size))
+                .child(ui::note(if i.expected_sha256.is_some() {
+                    "SHA256 待校验"
+                } else {
+                    "未提供 SHA256"
+                }))
+                .child(ui::note(if i.from_github {
+                    "来自 GitHub"
+                } else {
+                    "来自更新主源"
+                })),
+        );
+    }
+    let body = installed
+        .map(|n| n.body.as_str())
+        .or_else(|| info.and_then(|i| i.body.as_deref()));
+    let notes = if done || info.is_some() {
+        release_reader(body.unwrap_or_default(), app, cx)
+    } else {
+        v_flex()
+            .text_size(px(14.))
+            .child(app.update_status.clone())
+            .into_any_element()
+    };
+    let tag = if done {
+        Some(crate::APP_VERSION.to_string())
+    } else {
+        info.map(|i| format!("v{}", i.version))
+    };
+    let link = match tag {
+        Some(v)
+            if v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) =>
+        {
+            format!("https://github.com/{repo}/releases/tag/{v}")
+        }
+        _ => format!("https://github.com/{repo}/releases"),
+    };
+    let weak = cx.weak_entity();
+    let primary = if done {
+        "关闭"
+    } else if busy {
+        "更新中…"
+    } else if checking {
+        "检查中…"
+    } else if info.is_some() {
+        "重启并更新"
+    } else {
+        "重新检查"
+    };
+    div()
+        .id("update-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui::rgba(0x000000a0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+            let _ = weak.update(cx, |me, cx| {
+                me.update_dialog = false;
+                me.installed_notes = None;
+                me.release_folds.clear();
+                cx.notify();
+            });
+        })
+        .child(
+            v_flex()
+                .id("update-card")
+                .w(px(620.))
+                .max_w(gpui::relative(0.94))
+                .h(px(if done || info.is_some() { 616. } else { 330. }))
+                .max_h(gpui::relative(0.90))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(ui::c(ui::BG_CARD))
+                .border_1()
+                .border_color(ui::c(ui::BORDER_CARD))
+                .text_color(ui::c(ui::TEXT))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(header)
+                .when(busy && !done, |card| {
+                    card.child(
+                        div().w_full().h(px(3.)).bg(ui::c(ui::BORDER_LINE)).child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(app.update_progress as f32 / 100.))
+                                .bg(ui::c(ui::ACCENT)),
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .id(if done {
+                            "installed-notes"
+                        } else {
+                            "release-notes"
+                        })
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .border_t_1()
+                        .border_color(ui::c(ui::BORDER_LINE))
+                        .px(px(22.))
+                        .py(px(16.))
+                        .child(notes),
+                )
+                .when(
+                    info.is_some()
+                        && (busy
+                            || checking
+                            || app.update_status.starts_with('[')
+                            || app.update_status.starts_with("检查更新失败")),
+                    |d| {
+                        d.child(
+                            div()
+                                .px(px(22.))
+                                .pb(px(12.))
+                                .text_size(px(13.))
+                                .child(app.update_status.clone()),
+                        )
+                    },
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(22.))
+                        .py(px(15.))
+                        .bg(ui::c(ui::BLOCK_BG))
+                        .border_t_1()
+                        .border_color(ui::c(ui::BORDER_LINE))
+                        .child(ui::clickable(
+                            div().text_size(px(13.)).child("↗  在 GitHub 上查看"),
+                            "update-releases",
+                            cx,
+                            move |_, cx| cx.open_url(&link),
+                        ))
+                        .child(div().flex_1())
+                        .child(ui::clickable(
+                            ui::btn_primary(primary).min_w(px(96.)),
+                            "update-confirm",
+                            cx,
+                            |me, cx| {
+                                if me.installed_notes.take().is_some() {
+                                    me.update_dialog = false;
+                                    me.release_folds.clear();
+                                    cx.notify();
+                                    return;
+                                }
+                                if me.update_busy || me.check_rx.is_some() {
+                                    return;
+                                }
+                                if me.pending_update.is_some() {
+                                    me.apply_update(cx);
+                                } else {
+                                    me.check_update(cx);
+                                }
+                            },
+                        ))
+                        .when(!done, |d| {
+                            d.child(ui::clickable(
+                                ui::btn_outline(if busy { "后台运行" } else { "稍后" })
+                                    .min_w(px(96.)),
+                                "update-later",
+                                cx,
+                                |me, cx| {
+                                    me.update_dialog = false;
+                                    me.installed_notes = None;
+                                    me.release_folds.clear();
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn release_reader(body: &str, app: &ConsoleApp, cx: &Context<ConsoleApp>) -> gpui::AnyElement {
+    let releases = crate::release_notes::parse(body);
+    let count = releases.len();
+    let mut list = v_flex()
+        .w_full()
+        .gap(px(13.))
+        .text_size(px(13.5))
+        .line_height(px(21.));
+    if count == 0 {
+        return list
+            .child("未附更新说明，可在 GitHub 查看发布记录。")
+            .into_any_element();
+    }
+    // 第一版默认展开，其余默认收起。集合只记录与默认状态不同的项。
+    let open = |index: usize| (index == 0) != app.release_folds.contains(&index);
+    if count > 1 {
+        let all = (0..count).all(open);
+        let changes: usize = releases
+            .iter()
+            .flat_map(|r| &r.groups)
+            .map(|g| g.count())
+            .sum();
+        list = list.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .child(ui::note(format!("{count} 个版本  ·  {changes} 项变更")))
+                .child(div().flex_1())
+                .child(ui::clickable(
+                    ui::btn_small(if all { "全部收起" } else { "全部展开" }),
+                    "release-toggle-all",
+                    cx,
+                    move |me, cx| {
+                        me.release_folds = if all {
+                            [0].into_iter().collect()
+                        } else {
+                            (1..count).collect()
+                        };
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+    for (index, release) in releases.into_iter().enumerate() {
+        if count > 1 {
+            let weak = cx.weak_entity();
+            let n: usize = release.groups.iter().map(|g| g.count()).sum();
+            list = list.child(
+                h_flex()
+                    .id(("release-fold", index))
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(9.))
+                    .p(px(9.))
+                    .rounded(px(6.))
+                    .bg(ui::c(ui::BLOCK_BG))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(ui::c(ui::BG_TILE)))
+                    .child(if open(index) { "⌄" } else { "›" })
+                    .child(release.version)
+                    .child(div().flex_1())
+                    .child(ui::note(format!("{n} 项变更")))
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |me, cx| {
+                            if !me.release_folds.remove(&index) {
+                                me.release_folds.insert(index);
+                            }
+                            cx.notify();
+                        });
+                    }),
+            );
+            if !open(index) {
+                continue;
+            }
+        }
+        for group in release.groups {
+            let n = group.count();
+            let name = if group.name.is_empty() {
+                "更新内容"
+            } else {
+                &group.name
+            };
+            let color = if name.contains("破坏") || name.contains("不兼容") {
+                ui::DANGER
+            } else if name.contains("提示") || name.contains("已知") {
+                ui::WARN
+            } else if name.contains("修复") {
+                0x68acf5
+            } else if name.contains("性能") {
+                0xbb94ed
+            } else {
+                ui::GREEN
+            };
+            if n > 0 || !group.name.is_empty() {
+                let tag = if n == 0 {
+                    name.to_string()
+                } else {
+                    format!("●  {name}  {n}")
+                };
+                list = list.child(h_flex().child(ui::badge(tag, color)));
+            }
+            for (bullet, line) in group.items {
+                let label = line
+                    .strip_prefix("**")
+                    .and_then(|s| s.split_once("**"))
+                    .filter(|(_, rest)| rest.starts_with(['：', ':']) || rest.is_empty());
+                let mut text = v_flex().flex_1().min_w_0().gap(px(2.));
+                let detail = if let Some((title, detail)) = label {
+                    text = text.child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::c(ui::TEXT_STRONG))
+                            .child(title.to_owned()),
+                    );
+                    detail.trim_start_matches(['：', ':']).trim()
+                } else {
+                    &line
+                };
+                if !detail.is_empty() {
+                    text = text.child(
+                        div()
+                            .w_full()
+                            .child(detail.replace("**", "").replace(char::from(96), "")),
+                    );
+                }
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .items_start()
+                        .gap(px(8.))
+                        .when(bullet, |d| {
+                            d.child(div().text_color(ui::c(color)).child("•"))
+                        })
+                        .child(text),
+                );
+            }
+        }
+    }
+    list.into_any_element()
 }

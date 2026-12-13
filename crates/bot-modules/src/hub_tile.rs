@@ -57,7 +57,7 @@ pub fn find_tile_offset(ocr: &OcrResult, target: &str) -> Option<usize> {
     if tiles.len() < 2 {
         return None;
     }
-    tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
     tiles.iter().position(|(_, t)| *t == target)
 }
 
@@ -85,7 +85,7 @@ pub fn is_focused_on_target(ocr: &OcrResult, frame: Option<Frame<'_>>, target: &
     }
 
     let mut sorted = tiles;
-    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     // 一格可能同时有大字和底部标签两个标题词，只取一个避免同格重复计分。
     let mut scores: Vec<(&'static str, i32)> = Vec::new();
@@ -146,7 +146,7 @@ pub fn find_main_menu_match_offset(ocr: &OcrResult) -> Option<usize> {
     if distinct.len() < 3 {
         return None;
     }
-    tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
     tiles.iter().position(|(_, l)| *l == "比赛")
 }
 

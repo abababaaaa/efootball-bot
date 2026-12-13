@@ -92,8 +92,22 @@ pub fn swap_exe(exe_path: &Path, new_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 启动新版本实例（带 `--updated`），必须走 `runas` —— 见 `shell::run_exe_elevated`。
+/// 新版等待旧进程退出，不能跟随旧实例的作业一起退出。
 pub fn launch_new_version(exe_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::shell::is_elevated() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut command = std::process::Command::new(exe_path);
+        if let Some(dir) = exe_path.parent() {
+            command.current_dir(dir);
+        }
+        return command.arg(UPDATED_ARG)
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    }
     crate::shell::run_exe_elevated(exe_path, UPDATED_ARG)
 }
 

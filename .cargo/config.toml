@@ -3,3 +3,11 @@
 # 仅影响本目录构建，不改用户全局配置。
 [source.crates-io]
 registry = "sparse+https://index.crates.io/"
+
+# 强制使用 Rust 自带的 LLVM LLD（Windows COFF）和增量编译。
+[build]
+incremental = true
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+rustflags = ["-C", "linker-flavor=lld-link"]

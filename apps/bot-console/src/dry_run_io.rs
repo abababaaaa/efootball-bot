@@ -45,7 +45,9 @@ impl EngineIo for DryRunIo {
             evidence: evidence.to_string(),
             words: 0,
             dets: 0,
+            hold: None,
             blind: false,
+            ..Default::default()
         })
     }
 

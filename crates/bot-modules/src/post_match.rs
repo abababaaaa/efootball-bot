@@ -22,9 +22,9 @@
 //! `x` = **左侧小图标旁边的数字**（不是「总积分 1/9」里的分母/总数）。读不到就不猜，
 //! 保守直接退出 —— 正式版原文：「p3 数字为易误判项」。
 
-use std::collections::VecDeque;
 
-use bot_engine::decide::ActionKind;
+
+use bot_engine::decide::{ActionKind, Screen};
 use bot_engine::SideEffect;
 use bot_vision::ocr_result::OcrResult;
 
@@ -204,7 +204,8 @@ pub struct PostMatchActivity {
     /// `Y`（回当前位置）只在首次进入时按一次，无论后续推进多少轮（用户 2026-10-22 修正）。
     y_pressed: bool,
     /// 待发出的按键序列与冷却（与 `weekly.rs` / `purchase.rs` 同一套节奏模型）。
-    queue: VecDeque<ActionKind>,
+    queue: crate::GuardedQueue,
+    queue_screen: Screen,
     cooldown: u32,
     effects: Vec<SideEffect>,
     /// 上一次被要求「等多久」（返回给调用方时用于日志/调试）。
@@ -218,6 +219,10 @@ impl Default for PostMatchActivity {
 }
 
 impl PostMatchActivity {
+    pub fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+        self.queue.on_receipt(action, receipt);
+    }
+
     pub fn new(auto_advance: bool) -> Self {
         Self {
             phase: Phase::Idle,
@@ -228,7 +233,8 @@ impl PostMatchActivity {
             missing: 0,
             exit_retries: 0,
             y_pressed: false,
-            queue: VecDeque::new(),
+            queue: crate::GuardedQueue::new(),
+            queue_screen: Screen::Unknown,
             cooldown: 0,
             effects: Vec::new(),
             last_wait_ms: 0,
@@ -277,7 +283,7 @@ impl PostMatchActivity {
 
     /// 压入一段按键并给出「等多久」。返回第一枚要发的键（队空则 `Wait`）。
     fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
-        self.queue.extend(seq.iter().copied());
+        self.queue.replace_on(self.queue_screen, seq.iter().copied());
         // 冷却要覆盖整段序列 + 等待时间：队列里还剩几枚就补几拍，
         // 否则「右移 + 下一步」这种两键序列发完只等一半时间。
         self.cooldown = frames(wait_ms);
@@ -286,7 +292,7 @@ impl PostMatchActivity {
     }
 
     fn next(&mut self) -> StepOutcome {
-        match self.queue.pop_front() {
+        match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
             None => StepOutcome::Wait,
         }
@@ -319,6 +325,14 @@ impl PostMatchActivity {
         // 继续发只会点在别的页面上（正式版没有队列、每帧重新判定，天然免疫）。
         // 反过来如果把队列放在前面，一次 13 拍的动作序列会把「消失计数」整个拖住，
         // 等它发完早就不止 3 帧了。
+        self.queue_screen = match screen {
+            PmScreen::Map => Screen::Unknown,
+            PmScreen::Popup => Screen::HasConfirm,
+            PmScreen::None => {
+                self.queue.clear();
+                Screen::MainMenu
+            }
+        };
         if screen == PmScreen::None {
             if self.phase != Phase::Idle {
                 self.queue.clear();
@@ -333,9 +347,9 @@ impl PostMatchActivity {
         self.missing = 0;
 
         // 队列优先：一段动作没发完就重新判定，会把「序列走一半」当成「页面没变」。
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
-            if let Some(a) = self.queue.pop_front() {
+        if self.cooldown > 0 || !self.queue.is_empty() {
+            self.cooldown = self.cooldown.saturating_sub(1);
+            if let Some(a) = self.queue.peek_for(self.queue_screen) {
                 return Some(StepOutcome::Act(a));
             }
             return Some(StepOutcome::Wait);
@@ -462,6 +476,17 @@ impl PostMatchActivity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_retries_head_and_page_change_drops_plan() {
+        let mut m = PostMatchActivity::new(true);
+        assert_eq!(m.step(PmScreen::Popup, &trade_popup(), "test").unwrap(), StepOutcome::Act(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Deferred);
+        assert_eq!(m.queue.peek_for(m.queue_screen), Some(ActionKind::Up));
+        m.on_action_receipt(ActionKind::Up, bot_engine::ActionReceipt::Sent);
+        let _ = m.step(PmScreen::Map, &map_with(Some("2")), "test");
+        assert!(m.queue.is_empty());
+    }
+
     use super::*;
     use bot_vision::{OcrResult, OcrWord};
 

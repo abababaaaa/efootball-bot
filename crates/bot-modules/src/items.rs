@@ -394,8 +394,7 @@ pub fn scan_item_rows(ocr: &bot_vision::OcrResult) -> Vec<MlItemRow> {
         .collect();
     lines.sort_by(|a, b| {
         a.y
-            .partial_cmp(&b.y)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&b.y)
     });
     lines
         .into_iter()
@@ -527,7 +526,7 @@ fn row_median(bgra: &[u8], w: u32, h: u32, cy: f64, line_h: f64) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    vals.sort_by(|a, b| a.total_cmp(b));
     vals[vals.len() / 2]
 }
 
@@ -555,8 +554,7 @@ pub fn detect_focused_item_text(
     }
     lines.sort_by(|a, b| {
         a.y
-            .partial_cmp(&b.y)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&b.y)
     });
 
     let mut scored: Vec<(f64, f64, String)> = lines
@@ -586,11 +584,11 @@ pub fn detect_focused_item_text(
         return None;
     }
     // 取白底组里最靠上的一行（标题在上、副标题在下）。
-    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
     bright
         .iter()
         .filter_map(|i| scored.get(*i))
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|s| s.2.clone())
 }
 
