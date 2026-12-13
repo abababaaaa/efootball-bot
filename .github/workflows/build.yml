@@ -87,6 +87,7 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease }}
 
       - name: Build delta patch from previous Rust release
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
@@ -101,14 +102,24 @@ jobs:
           if (-not $prevTag) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
           $prev = $prevTag.TrimStart('v')
           New-Item -ItemType Directory -Force prev | Out-Null
-          gh release download $prevTag --pattern "Ebot-r.exe" --dir prev --clobber 2>$null
+          try {
+            gh release download $prevTag --pattern "Ebot-r.exe" --dir prev --clobber
+          } catch {
+            Write-Host "下载上一版 $prevTag 失败：$_"
+          }
           if (-not (Test-Path 'prev/Ebot-r.exe')) {
             Write-Host "上一版 $prevTag 没有 Ebot-r.exe 资产，跳过差量补丁"
             exit 0
           }
           $name = "Ebot-r-$prev-to-$cur.ebdp"
-          & .\release-artifact\Ebot-r.exe --make-delta prev\Ebot-r.exe release-artifact\Ebot-r.exe "release-artifact\$name"
-          if ($LASTEXITCODE -ne 0) { throw "make-delta failed: $LASTEXITCODE" }
+          $outPath = "release-artifact\$name"
+          # Ebot-r.exe 是 Windows GUI 子系统程序，必须用 Start-Process -Wait 同步等待其退出。
+          $proc = Start-Process -FilePath '.\release-artifact\Ebot-r.exe' `
+            -ArgumentList @('--make-delta', 'prev\Ebot-r.exe', 'release-artifact\Ebot-r.exe', $outPath) `
+            -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0 -or -not (Test-Path $outPath)) {
+            throw "make-delta failed: exit=$($proc.ExitCode) exists=$(Test-Path $outPath)"
+          }
           gh release upload '${{ github.ref_name }}' "release-artifact/$name" --clobber
           Write-Host "delta patch uploaded: $name"
 

@@ -37,9 +37,9 @@ $meta = $jsonLine | ConvertFrom-Json
 
 Write-Host "[2/3] 校验差量补丁本地回放..."
 $verifyExe = Join-Path $OutDir "_verify_tmp.exe"
-& $NewExe --apply-delta $OldExe $patchPath $verifyExe
-if ($LASTEXITCODE -ne 0) {
-    throw "差量回放校验失败！"
+$verifyProc = Start-Process -FilePath $NewExe -ArgumentList @('--apply-delta', $OldExe, $patchPath, $verifyExe) -Wait -PassThru -NoNewWindow
+if ($verifyProc.ExitCode -ne 0 -or -not (Test-Path $verifyExe)) {
+    throw "差量回放校验失败（exit=$($verifyProc.ExitCode)）！"
 }
 Remove-Item $verifyExe -Force -ErrorAction SilentlyContinue
 

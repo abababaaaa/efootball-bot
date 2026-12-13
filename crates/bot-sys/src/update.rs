@@ -372,7 +372,8 @@ pub fn build_download_urls(
 ) -> Vec<String> {
     let gh = format!("https://github.com/{repository}/releases/download/v{version}/{file_name}");
     let mut urls: Vec<String> = Vec::new();
-    if !primary_base.is_empty() && file_name.to_ascii_lowercase().ends_with(".exe") {
+    let lower_name = file_name.to_ascii_lowercase();
+    if !primary_base.is_empty() && (lower_name.ends_with(".exe") || lower_name.ends_with(".ebdp")) {
         urls.push(format!("{}/{file_name}", primary_base.trim_end_matches('/')));
     }
     for u in with_mirrors(&gh, default_mirror) {
@@ -506,9 +507,22 @@ impl Default for CheckOptions {
 /// 同步阻塞，最长约 10 + 15 秒（两个源各自超时）；调用方必须放后台线程。
 pub fn check(options: &CheckOptions, current: &str) -> Check {
     match check_primary(options, current) {
-        Some(result) => result,
-        None => check_github(options, current),
+        PrimaryOutcome::Resolved(result) => result,
+        PrimaryOutcome::StaleUpToDate(fallback_msg) => match check_github(options, current) {
+            Check::Available(info) => Check::Available(info),
+            // 主源清单滞后于本机版本（例如 CI 未同步到 R2），静默尝试 GitHub 兜底；
+            // 若 GitHub 连不上或无更新，仍沿用主源的 UpToDate，不误报网络错误。
+            Check::UpToDate(_) | Check::Error(_) => Check::UpToDate(fallback_msg),
+        },
+        PrimaryOutcome::Unavailable => check_github(options, current),
     }
+}
+
+enum PrimaryOutcome {
+    Resolved(Check),
+    /// 主源返回的清单版本严格旧于本机版本（主源滞后），带默认 UpToDate 文案。
+    StaleUpToDate(String),
+    Unavailable,
 }
 
 /// 判断资产文件名是否属于 Rust 测试版（`PitchConsole`）更新通道。
@@ -541,10 +555,10 @@ fn same_version(a: &str, b: &str) -> bool {
 ///
 /// 返回 `None` 只有三种情况：主源未配置、不可达（如尚未部署 Rust 专属清单）、清单损坏——
 /// 这三种才该去问 GitHub。
-fn check_primary(options: &CheckOptions, current: &str) -> Option<Check> {
+fn check_primary(options: &CheckOptions, current: &str) -> PrimaryOutcome {
     let base = options.primary_base_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return None;
+        return PrimaryOutcome::Unavailable;
     }
     // Rust 测试版独立清单名，避免读到 C# 正式版的 `latest.json` 后跨技术栈覆盖本体。
     let name = if options.include_prerelease {
@@ -553,21 +567,27 @@ fn check_primary(options: &CheckOptions, current: &str) -> Option<Check> {
         "latest-rust.json"
     };
     let url = format!("{base}/{name}");
-    let text = http::get(&url, "").ok()?.body;
-    let manifest = parse_manifest(&text)?;
+    let Ok(resp) = http::get(&url, "") else {
+        return PrimaryOutcome::Unavailable;
+    };
+    let text = resp.body;
+    let Some(manifest) = parse_manifest(&text) else {
+        return PrimaryOutcome::Unavailable;
+    };
     if parse_version(&manifest.version).is_none() {
-        return None;
+        return PrimaryOutcome::Unavailable;
     }
     if let Some(raw_file) = manifest.file.as_deref() {
         if !is_rust_channel_asset(raw_file) {
-            return None;
+            return PrimaryOutcome::Unavailable;
         }
     }
     if !is_newer(&manifest.version, current) {
-        return Some(Check::UpToDate(format!(
-            "已是最新版本 {}",
-            format_version(current)
-        )));
+        let msg = format!("已是最新版本 {}", format_version(current));
+        if is_newer(current, &manifest.version) {
+            return PrimaryOutcome::StaleUpToDate(msg);
+        }
+        return PrimaryOutcome::Resolved(Check::UpToDate(msg));
     }
     let file = safe_file_name(manifest.file.as_deref(), "Ebot-r.exe");
     let matched_delta = manifest
@@ -589,7 +609,7 @@ fn check_primary(options: &CheckOptions, current: &str) -> Option<Check> {
         ),
         None => (Vec::new(), 0, None, None),
     };
-    Some(Check::Available(UpdateInfo {
+    PrimaryOutcome::Resolved(Check::Available(UpdateInfo {
         name: format!("v{}", manifest.version),
         urls: build_download_urls(
             &options.repository,
@@ -959,7 +979,25 @@ mod tests {
             primary_base_url: String::new(),
             ..Default::default()
         };
-        assert!(check_primary(&opts, "7.5.4").is_none());
+        assert!(matches!(
+            check_primary(&opts, "7.5.4"),
+            PrimaryOutcome::Unavailable
+        ));
+    }
+
+    #[test]
+    fn delta_ebdp_assets_use_primary_base_first() {
+        let urls = build_download_urls(
+            "owner/repo",
+            "https://bucket.example",
+            "8.1.0",
+            "Ebot-r-8.0.2-to-8.1.0.ebdp",
+            None,
+        );
+        assert_eq!(
+            urls[0],
+            "https://bucket.example/Ebot-r-8.0.2-to-8.1.0.ebdp"
+        );
     }
 
     #[test]

@@ -6258,6 +6258,8 @@ const CONSOLE_MODES: &[&str] = &[
     "--perf-offline",
     "--replay",
     "--paths",
+    "--make-delta",
+    "--apply-delta",
     "--update-check",
     "--apply-test",
     "--kernel-test",
