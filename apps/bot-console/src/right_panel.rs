@@ -134,6 +134,7 @@ pub fn render_collapsed(cx: &Context<ConsoleApp>) -> impl IntoElement {
         .id("rp-expand")
         .cursor_pointer()
         .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+        .active(|s| s.opacity(0.82))
         .on_click(move |_, _, cx| {
             let _ = weak.update(cx, |me, cx| me.toggle_right_panel(cx));
         })
@@ -226,7 +227,12 @@ fn render_preview(data: &RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl I
                         .justify_center()
                         .id("rp-collapse")
                         .cursor_pointer()
-                        .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)).border_color(gpui::rgb(ui::LOG_TAG)))
+                        .hover(|s| {
+                            s.bg(ui::c(ui::BTN_BG_HOVER))
+                                .border_color(ui::c(ui::BTN_BORDER_HOVER))
+                                .shadow(ui::shadow_btn_hover())
+                        })
+                        .active(|s| s.opacity(0.82))
                         .on_click({
                             let me = cx.weak_entity();
                             move |_, _, cx| {
@@ -542,7 +548,11 @@ fn render_logs(
                     ui::c(ui::TEXT_MUTED)
                 })
                 .when(active, |d| d.bg(ui::ca(ui::WASH_STRONG)))
-                .when(!active, |d| d.hover(|s| s.bg(ui::ca(ui::WASH))));
+                .when(!active, |d| {
+                    d.group_hover("ui-btn", |s| {
+                        s.bg(ui::ca(ui::WASH)).text_color(ui::c(ui::TEXT_STRONG))
+                    })
+                });
             ui::clickable(
                 btn.child(*label),
                 SharedString::from(format!("rp-log-mode-{ix}")),

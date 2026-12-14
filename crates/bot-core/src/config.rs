@@ -66,7 +66,7 @@ impl Default for TimingConfig {
             DpadHoldMs: 140,
             OcrIntervalMs: 900,
             PageTimeoutS: 45,
-            LoadingTimeoutS: 120,
+            LoadingTimeoutS: 300,
             MatchTimeoutMin: 30,
             ResultAKeyCount: 24,
             HumanJitterMs: 90,
@@ -767,6 +767,11 @@ impl AppConfig {
                     if !text.contains("\"SchemaVersion\"") {
                         cfg.SchemaVersion = 1;
                     }
+                    // 旧版未暴露在 UI 中的默认加载宽限为 120 秒，现统一升级为 300 秒（5 分钟）；
+                    // 用户若手工改过其他自定义值则保持不动。
+                    if cfg.Timing.LoadingTimeoutS == 120 {
+                        cfg.Timing.LoadingTimeoutS = 300;
+                    }
                     cfg.Pad.Backend = cfg.Pad.Backend.normalize();
                     cfg.pad_validate();
                     return (cfg, None);
@@ -913,7 +918,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (cfg, warn) = AppConfig::load(&dir);
         assert_eq!(cfg, AppConfig::default());
+        assert_eq!(cfg.Timing.LoadingTimeoutS, 300);
         assert!(warn.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_migrates_legacy_loading_timeout_120_to_300_and_preserves_custom() {
+        let dir = std::env::temp_dir().join(format!("beta-cfg-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = AppConfig::config_path(&dir);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+
+        std::fs::write(&cfg_path, r#"{"Timing":{"LoadingTimeoutS":120}}"#).unwrap();
+        let (cfg, warn) = AppConfig::load(&dir);
+        assert!(warn.is_none());
+        assert_eq!(cfg.Timing.LoadingTimeoutS, 300);
+
+        std::fs::write(&cfg_path, r#"{"Timing":{"LoadingTimeoutS":180}}"#).unwrap();
+        let (cfg_custom, warn2) = AppConfig::load(&dir);
+        assert!(warn2.is_none());
+        assert_eq!(cfg_custom.Timing.LoadingTimeoutS, 180);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

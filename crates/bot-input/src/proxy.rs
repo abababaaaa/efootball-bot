@@ -26,10 +26,14 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{compiler_fence, fence, AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// 进程内共享内存写侧互斥锁：串行化 `ProxyPad` 正常写入与退出兜底 `clear_takeover`，
+/// 防止极端超时场景下两个写者并发交错修改 `seq` 与状态载荷。
+static SHM_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::{Button, PadBackend};
 
@@ -194,6 +198,24 @@ fn current_pid() -> u32 {
     0
 }
 
+/// 未对齐 `i64` 安全写入（`PadSharedV1` 是 `#pragma pack(push, 1)`，
+/// `OFF_SEQ=12` / `OFF_HEARTBEAT=20` / `OFF_PROXY_SEEN=52` 仅 4 字节对齐，
+/// 直接用 `write_volatile::<i64>` 在 Rust 中属于对齐 UB）。
+#[inline]
+unsafe fn write_i64_unaligned(ptr: *mut u8, v: i64) {
+    compiler_fence(Ordering::SeqCst);
+    std::ptr::write_unaligned(ptr as *mut i64, v);
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
+unsafe fn read_i64_unaligned(ptr: *const u8) -> i64 {
+    compiler_fence(Ordering::SeqCst);
+    let v = std::ptr::read_unaligned(ptr as *const i64);
+    compiler_fence(Ordering::SeqCst);
+    v
+}
+
 /// XInput 进程内代理后端。
 pub struct ProxyPad {
     map: Mapping,
@@ -250,12 +272,12 @@ impl ProxyPad {
         pad.write_u32(OFF_VERSION, VERSION);
         pad.write_u32(OFF_SIZE, STRUCT_SIZE as u32);
         pad.write_u32(OFF_WRITER_PID, current_pid());
-        // 先清状态、清 PANIC，再置 ACTIVE —— 与正式版 Connect() 的
-        // `ResetAll(); SetActive(true);` 同序。
+        // 先清状态、清 PANIC、写入首帧心跳并拉起心跳线程，最后再置 ACTIVE：
+        // 若心跳线程创建失败提前返回 Err，共享内存中不会残留 ACTIVE 位。
         pad.write_u32(OFF_FLAGS, 0);
         pad.write_u32(OFF_TARGET_MASK, target_mask);
         pad.reset_all();
-        pad.set_active(true, false);
+        pad.write_i64(OFF_HEARTBEAT, now_ms() as i64);
 
         // 心跳：代理侧 `heartbeatMs` 超过 1500ms 没更新就完全透传。
         let stop = pad.stop.clone();
@@ -266,14 +288,14 @@ impl ProxyPad {
                 let base = base as *mut u8;
                 while !stop.load(Ordering::Relaxed) {
                     unsafe {
-                        let p = base.add(OFF_HEARTBEAT) as *mut i64;
-                        std::ptr::write_volatile(p, now_ms() as i64);
+                        write_i64_unaligned(base.add(OFF_HEARTBEAT), now_ms() as i64);
                     }
                     thread::sleep(Duration::from_millis(HEARTBEAT_MS));
                 }
             })
             .map_err(|e| format!("启动心跳线程失败：{e}"))?);
 
+        pad.set_active(true, false);
         pad.connected = true;
         Ok(pad)
     }
@@ -290,7 +312,7 @@ impl ProxyPad {
 
     fn write_i64(&mut self, off: usize, v: i64) {
         unsafe {
-            std::ptr::write_volatile(self.map.base.add(off) as *mut i64, v);
+            write_i64_unaligned(self.map.base.add(off), v);
         }
     }
 
@@ -299,8 +321,10 @@ impl ProxyPad {
     /// 16 字节是 `buttons(2) + lt(1) + rt(1) + lx/ly/rx/ry(8)` 加上两侧对齐，
     /// 与 C# `Publish()` 完全一致；读侧只校验 seq，不关心里面几个字节。
     fn publish(&mut self) {
+        let _guard = SHM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.seq = self.seq.wrapping_add(1);
         self.write_i64(OFF_SEQ, self.seq); // odd: 写在中
+        fence(Ordering::Release);
         unsafe {
             let b = self.map.base;
             std::ptr::write_volatile(b.add(OFF_BUTTONS) as *mut u16, self.buttons);
@@ -311,12 +335,14 @@ impl ProxyPad {
             std::ptr::write_volatile(b.add(OFF_RX) as *mut i16, self.rx);
             std::ptr::write_volatile(b.add(OFF_RY) as *mut i16, self.ry);
         }
+        fence(Ordering::Release);
         self.seq = self.seq.wrapping_add(1);
         self.write_i64(OFF_SEQ, self.seq); // even: 稳定
     }
 
     /// 接管开关。`panic == true` 时同时置 PANIC 位（代理侧立即全松手）。
     pub fn set_active(&mut self, active: bool, panic: bool) {
+        let _guard = SHM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut f = self.read_u32(OFF_FLAGS);
         if active {
             f |= FLAG_ACTIVE;
@@ -336,9 +362,7 @@ impl ProxyPad {
     /// 返回 false 通常意味着：DLL 没投进游戏目录、被 Steam 文件校验覆盖、
     /// 或游戏启动得比投放早（DLL 已加载成旧版本）。
     pub fn proxy_seen(&self, within_ms: u64) -> bool {
-        let seen = unsafe {
-            std::ptr::read_volatile(self.map.base.add(OFF_PROXY_SEEN) as *const i64)
-        };
+        let seen = unsafe { read_i64_unaligned(self.map.base.add(OFF_PROXY_SEEN)) };
         seen > 0 && now_ms().saturating_sub(seen as u64) <= within_ms
     }
 
@@ -459,9 +483,19 @@ pub fn clear_takeover(name: &str) -> Result<(), String> {
                 ));
             }
 
+            let _guard = SHM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let read_u32 = |off: usize| std::ptr::read_volatile(base.add(off) as *const u32);
             // 只处理自己人（magic/version 对上），避免误伤别的程序的同名映射。
             if read_u32(OFF_MAGIC) == MAGIC && read_u32(OFF_VERSION) == VERSION {
+                // 严格按 seqlock 顺序：seq 置奇数 → Release 栅栏 → 写全零状态 → Release 栅栏 → seq 置偶数。
+                let seq = read_i64_unaligned(base.add(OFF_SEQ));
+                let odd_seq = if (seq & 1) == 0 {
+                    seq.wrapping_add(1)
+                } else {
+                    seq.wrapping_add(2)
+                };
+                write_i64_unaligned(base.add(OFF_SEQ), odd_seq);
+                fence(Ordering::Release);
                 std::ptr::write_volatile(base.add(OFF_BUTTONS) as *mut u16, 0u16);
                 std::ptr::write_volatile(base.add(OFF_LT), 0u8);
                 std::ptr::write_volatile(base.add(OFF_RT), 0u8);
@@ -469,14 +503,9 @@ pub fn clear_takeover(name: &str) -> Result<(), String> {
                 std::ptr::write_volatile(base.add(OFF_LY) as *mut i16, 0i16);
                 std::ptr::write_volatile(base.add(OFF_RX) as *mut i16, 0i16);
                 std::ptr::write_volatile(base.add(OFF_RY) as *mut i16, 0i16);
-                // seq 递增两次（奇数→写→偶数），与 publish 同款，读侧不会看到半截状态。
-                let seq = std::ptr::read_volatile(base.add(OFF_SEQ) as *const i64);
-                std::ptr::write_volatile(base.add(OFF_SEQ) as *mut i64, seq.wrapping_add(1));
-                std::ptr::write_volatile(base.add(OFF_SEQ) as *mut i64, seq.wrapping_add(2));
-                std::ptr::write_volatile(
-                    base.add(OFF_HEARTBEAT) as *mut i64,
-                    now_ms() as i64,
-                );
+                fence(Ordering::Release);
+                write_i64_unaligned(base.add(OFF_SEQ), odd_seq.wrapping_add(1));
+                write_i64_unaligned(base.add(OFF_HEARTBEAT), now_ms() as i64);
                 let flags = read_u32(OFF_FLAGS) | FLAG_PANIC;
                 std::ptr::write_volatile(base.add(OFF_FLAGS) as *mut u32, flags & !FLAG_ACTIVE);
             }

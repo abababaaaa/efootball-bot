@@ -54,4 +54,4 @@ pub use modelpack::{
     describe_missing, find_complete_models_dir, missing_models, models_present, REQUIRED_MODELS,
 };
 pub use single_instance::{activate_existing, acquire, SingleInstance, MUTEX_NAME};
-pub use winpos::{is_fullscreen, move_onscreen};
+pub use winpos::{bring_current_process_window_to_front, is_fullscreen, move_onscreen};

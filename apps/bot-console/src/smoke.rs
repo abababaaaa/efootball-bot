@@ -174,7 +174,7 @@ pub fn run(module_id: &str) -> SmokeReport {
         ocr_interval_ms: 200,
         ocr_interval_in_match_ms: 400,
         page_timeout_s: 60,
-        loading_timeout_s: 120,
+        loading_timeout_s: 300,
         match_timeout_min: 60,
         tap_hold_ms: 60,
         poll_ms: 100,

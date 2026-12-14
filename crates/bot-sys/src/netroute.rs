@@ -1,6 +1,7 @@
 //! 网络监测扩展：强制 P2P（Windows 防火墙规则）、更新服 CloudFront hosts 优选、
 //! 以及游戏进程实时连接与延迟探针（对齐 C# `ForcedP2P.cs` / `UpdateHostsOptimizer.cs` / `InGameConnectionMonitor.cs`）。
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -74,20 +75,47 @@ fn rule_exists(name: &str) -> bool {
     ok
 }
 
+/// 游戏主进程名（国际服 / Steam / 国服）。
+pub const GAME_PROCESS_NAMES: [&str; 4] = [
+    "eFootball.exe",
+    "eFootballSteam.exe",
+    "eFootball2024.exe",
+    "eFootballOnline.exe",
+];
+
+/// 常见加速器 / 代理进程（用于冲突提示与加速隧道 UDP 端口识别）。
+pub const ACCELERATOR_PROCESSES: [(&str, &str); 20] = [
+    ("uu.exe", "网易 UU"),
+    ("accservice.exe", "网易 UU"),
+    ("uu_launcher.exe", "网易 UU 加速器"),
+    ("uu_ball.exe", "网易 UU"),
+    ("xlacc.exe", "迅游加速器"),
+    ("xunyou.exe", "迅游加速器"),
+    ("xyclient.exe", "迅游加速器"),
+    ("xydaemon.exe", "迅游加速器"),
+    ("leishen.exe", "雷神加速器"),
+    ("qiyou.exe", "奇游加速器"),
+    ("clash-verge.exe", "Clash"),
+    ("mihomo.exe", "Clash/Mihomo"),
+    ("clash.exe", "Clash"),
+    ("Clash for Windows.exe", "Clash"),
+    ("v2ray.exe", "V2Ray"),
+    ("v2rayN.exe", "V2RayN"),
+    ("sing-box.exe", "sing-box"),
+    ("wireguard.exe", "WireGuard"),
+    ("netch.exe", "Netch"),
+    ("ExitLag.exe", "ExitLag"),
+];
+
 /// 检查常见加速器进程（避免开启强制 P2P 与加速器冲突）。
 pub fn running_accelerators() -> Vec<String> {
-    const PROCS: [(&str, &str); 6] = [
-        ("uu_launcher.exe", "网易 UU 加速器"),
-        ("xunyou.exe", "迅游加速器"),
-        ("leishen.exe", "雷神加速器"),
-        ("qiyou.exe", "奇游加速器"),
-        ("clash-verge.exe", "Clash"),
-        ("mihomo.exe", "Clash/Mihomo"),
-    ];
     let mut found = Vec::new();
-    for (exe, label) in PROCS {
+    for (exe, label) in ACCELERATOR_PROCESSES {
         if !crate::gamepath::pids_of(exe).is_empty() {
-            found.push(label.to_string());
+            let s = label.to_string();
+            if !found.contains(&s) {
+                found.push(s);
+            }
         }
     }
     found
@@ -453,8 +481,60 @@ fn query_pid_endpoints(_pids: &[u32]) -> (Vec<(Ipv4Addr, u16)>, Vec<u16>) {
     (Vec::new(), Vec::new())
 }
 
-/// 探测当前运行中的国际服/国服游戏连接与实时延迟。
-pub fn probe_game_connections() -> InGameSnapshot {
+/// 查询当前运行中的游戏进程 PID 与其绑定的本地 UDP 端口集合（供 Npcap 进程归属过滤）。
+pub fn game_udp_ports() -> (Vec<u32>, HashSet<u16>) {
+    let mut pids = Vec::new();
+    for exe in GAME_PROCESS_NAMES {
+        for pid in crate::gamepath::pids_of(exe) {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    if pids.is_empty() {
+        return (pids, HashSet::new());
+    }
+    let (_, udp_ports) = query_pid_endpoints(&pids);
+    (pids, udp_ports.into_iter().collect())
+}
+
+/// 查询当前运行中的加速器/代理进程名称与其绑定的本地 UDP 端口集合（用于识别加速隧道流量）。
+pub fn accelerator_udp_ports() -> (Vec<String>, HashSet<u16>) {
+    let mut names = Vec::new();
+    let mut pids = Vec::new();
+    for (exe, label) in ACCELERATOR_PROCESSES {
+        let found = crate::gamepath::pids_of(exe);
+        if !found.is_empty() {
+            let s = label.to_string();
+            if !names.contains(&s) {
+                names.push(s);
+            }
+            for pid in found {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    if pids.is_empty() {
+        return (names, HashSet::new());
+    }
+    let (_, udp_ports) = query_pid_endpoints(&pids);
+    (names, udp_ports.into_iter().collect())
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64))
+}
+
+/// 轻量查询当前游戏进程的 TCP 已建立公网远端与本地 UDP 端口（不做阻塞测速，供连接表回落模式使用）。
+pub fn query_game_tcp_endpoints() -> (bool, String, Vec<(Ipv4Addr, u16)>, Vec<u16>) {
     let intl_pids = crate::gamepath::pids_of(crate::gamepath::profile(true).process_name);
     let cn_pids = crate::gamepath::pids_of(crate::gamepath::profile(false).process_name);
     let (pids, server_label) = if !intl_pids.is_empty() {
@@ -462,16 +542,33 @@ pub fn probe_game_connections() -> InGameSnapshot {
     } else if !cn_pids.is_empty() {
         (cn_pids, "国服 (eFootballOnline.exe)".to_string())
     } else {
+        let (extra_pids, _) = game_udp_ports();
+        if extra_pids.is_empty() {
+            return (false, "未检测到运行中的游戏进程".into(), Vec::new(), Vec::new());
+        }
+        (extra_pids, "游戏进程".to_string())
+    };
+    let (remotes, udp_ports) = query_pid_endpoints(&pids);
+    let public_remotes: Vec<(Ipv4Addr, u16)> = remotes
+        .into_iter()
+        .filter(|(ip, _)| is_public_ipv4(*ip))
+        .collect();
+    (true, server_label, public_remotes, udp_ports)
+}
+
+/// 探测当前运行中的国际服/国服游戏连接与实时延迟。
+pub fn probe_game_connections() -> InGameSnapshot {
+    let (running, server_label, remotes, udp_ports) = query_game_tcp_endpoints();
+    if !running {
         return InGameSnapshot {
             game_running: false,
-            server_label: "未检测到运行中的游戏进程".into(),
+            server_label,
             detail: "请先启动国际服或国服客户端".into(),
             ..Default::default()
         };
-    };
+    }
 
-    let (remotes, udp_ports) = query_pid_endpoints(&pids);
-    // 优先选对战/大厅端口（5735/5736/30000..35000），其次任意已建立的远端连接
+    // 优先选对战/大厅端口（5735/5736/30000..35000），其次任意已建立的公网远端连接
     let chosen = remotes
         .iter()
         .find(|(_, p)| *p == 5736 || *p == 5735 || (30000..=35000).contains(p))
@@ -481,7 +578,7 @@ pub fn probe_game_connections() -> InGameSnapshot {
     let (remote_ip, remote_port, rtt_ms) = if let Some((ip, port)) = chosen {
         let rtt = tcp_probe_ms(ip, port, 700)
             .or_else(|| tcp_probe_ms(ip, 443, 700))
-            .or_else(|| crate::netprobe::icmp_ping(&ip.to_string(), 700).ms());
+            .or_else(|| crate::netprobe::icmp_ping_once(&ip.to_string(), 700).ms());
         (Some(ip.to_string()), port, rtt)
     } else {
         (None, 0, None)

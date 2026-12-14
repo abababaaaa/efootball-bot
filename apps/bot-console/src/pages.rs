@@ -299,6 +299,7 @@ fn module_card(
 
     div()
         .id(SharedString::from(format!("card-{}", card.label)))
+        .group("home-card")
         .w_full()
         .min_h(px(54.))
         .px(px(12.))
@@ -311,13 +312,23 @@ fn module_card(
         } else {
             ui::c(ui::BORDER_CARD)
         })
-        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(12.))
         .cursor_pointer()
-        .when(!active, |d| d.hover(|s| s.bg(ui::c(ui::CARD_HOVER))))
-        .when(active, |d| d.bg(ui::c(ui::CARD_ACTIVE)))
+        .when(!active, |d| {
+            d.hover(|s| {
+                s.bg(ui::c(ui::CARD_HOVER))
+                    .border_color(ui::c(ui::BTN_BORDER_HOVER))
+                    .shadow(ui::shadow_raised())
+            })
+            .active(|s| s.bg(ui::c(ui::CARD_ACTIVE)).opacity(0.9))
+        })
+        .when(active, |d| {
+            d.bg(ui::c(ui::CARD_ACTIVE))
+                .shadow(ui::shadow_raised())
+                .active(|s| s.opacity(0.9))
+        })
         .child(ui::icon_tile(card.icon))
         .child(
             v_flex()
@@ -341,10 +352,14 @@ fn module_card(
                 ),
         )
         .child(
-            Icon::new(IconName::ChevronRight)
-                .with_size(px(14.))
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
-                .text_color(ui::c(ui::TEXT_DIM)),
+                .text_color(ui::c(if active { ui::ACCENT } else { ui::TEXT_DIM }))
+                .group_hover("home-card", |s| s.text_color(ui::c(ui::TEXT_STRONG)))
+                .child(Icon::new(IconName::ChevronRight).with_size(px(14.))),
         )
         .on_click(move |_, _, cx| {
             let _ = weak.update(cx, |me, cx| {
@@ -1682,7 +1697,7 @@ fn network_ingame_monitor(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElem
     // 最近 40 次采样的延迟柱状条
     let mut bars = h_flex().w_full().h(px(48.)).gap(px(2.5)).items_end();
     for &ms in &snap.curve {
-        let (h, col) = if ms > 0 {
+        let (h, col) = if ms >= 0 {
             let ratio = (ms as f32 / 180.0).clamp(0.15, 1.0);
             let c = if ms <= 60 {
                 ui::GREEN

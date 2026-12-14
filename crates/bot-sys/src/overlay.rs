@@ -94,6 +94,8 @@ pub struct OverlayHost {
     shared: Arc<Mutex<HudSnapshot>>,
     #[cfg(target_os = "windows")]
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
+    #[cfg(target_os = "windows")]
+    started: Arc<std::sync::atomic::AtomicBool>,
     visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -109,6 +111,8 @@ impl OverlayHost {
             shared: Arc::new(Mutex::new(HudSnapshot::default())),
             #[cfg(target_os = "windows")]
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
+            #[cfg(target_os = "windows")]
+            started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -117,71 +121,57 @@ impl OverlayHost {
         self.visible.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(target_os = "windows")]
+    fn post_sync(&self) {
+        let h = self.hwnd.load(std::sync::atomic::Ordering::Acquire);
+        if h != 0 {
+            unsafe {
+                win::PostMessageW(h as *mut core::ffi::c_void, win::WM_APP_SYNC, 0, 0);
+            }
+        }
+    }
+
     pub fn update(&self, snap: HudSnapshot) {
         if let Ok(mut g) = self.shared.lock() {
             *g = snap;
         }
         #[cfg(target_os = "windows")]
-        {
-            let h = self.hwnd.load(std::sync::atomic::Ordering::Relaxed);
-            if h != 0 && self.is_visible() {
-                unsafe {
-                    win::SetWindowPos(
-                        h,
-                        win::HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        win::SWP_NOMOVE | win::SWP_NOSIZE | win::SWP_NOACTIVATE,
-                    );
-                    win::InvalidateRect(h as *mut core::ffi::c_void, std::ptr::null(), 0);
-                }
-            }
+        if self.is_visible() {
+            self.post_sync();
         }
     }
 
     pub fn show(&self) {
-        self.visible.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.visible.store(true, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {
-            let h = self.hwnd.load(std::sync::atomic::Ordering::Relaxed);
-            if h != 0 {
-                unsafe {
-                    win::ShowWindow(h, win::SW_SHOWNOACTIVATE);
-                    win::SetWindowPos(
-                        h,
-                        win::HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        win::SWP_NOMOVE | win::SWP_NOSIZE | win::SWP_NOACTIVATE | win::SWP_SHOWWINDOW,
-                    );
-                    win::InvalidateRect(h as *mut core::ffi::c_void, std::ptr::null(), 0);
-                }
-                return;
+            if self
+                .started
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let shared = self.shared.clone();
+                let hwnd_slot = self.hwnd.clone();
+                let started_slot = self.started.clone();
+                let vis = self.visible.clone();
+                std::thread::spawn(move || {
+                    run_overlay_thread(shared, hwnd_slot, started_slot, vis);
+                });
+            } else {
+                self.post_sync();
             }
-            let shared = self.shared.clone();
-            let hwnd_slot = self.hwnd.clone();
-            let vis = self.visible.clone();
-            std::thread::spawn(move || {
-                run_overlay_thread(shared, hwnd_slot, vis);
-            });
         }
     }
 
     pub fn hide(&self) {
-        self.visible.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.visible.store(false, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
-        {
-            let h = self.hwnd.load(std::sync::atomic::Ordering::Relaxed);
-            if h != 0 {
-                unsafe {
-                    win::ShowWindow(h, win::SW_HIDE);
-                }
-            }
-        }
+        self.post_sync();
     }
 }
 
@@ -195,6 +185,7 @@ static GLOBAL_HUD_VISIBLE: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool
 fn run_overlay_thread(
     shared: Arc<Mutex<HudSnapshot>>,
     hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
+    started_slot: Arc<std::sync::atomic::AtomicBool>,
     vis: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let _ = GLOBAL_HUD.set(shared);
@@ -236,31 +227,22 @@ fn run_overlay_thread(
             std::ptr::null_mut(),
         );
         if hwnd.is_null() {
-            vis.store(false, std::sync::atomic::Ordering::Relaxed);
+            vis.store(false, std::sync::atomic::Ordering::Release);
+            started_slot.store(false, std::sync::atomic::Ordering::Release);
             return;
         }
         win::SetLayeredWindowAttributes(hwnd, 0, 224, win::LWA_ALPHA);
         win::SetTimer(hwnd, 1, 500, std::ptr::null_mut());
-        hwnd_slot.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
-        if vis.load(std::sync::atomic::Ordering::Relaxed) {
-            win::ShowWindow(hwnd as isize, win::SW_SHOWNOACTIVATE);
-            win::SetWindowPos(
-                hwnd as isize,
-                win::HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                win::SWP_NOMOVE | win::SWP_NOSIZE | win::SWP_NOACTIVATE | win::SWP_SHOWWINDOW,
-            );
-        }
+        hwnd_slot.store(hwnd as isize, std::sync::atomic::Ordering::Release);
+        win::PostMessageW(hwnd, win::WM_APP_SYNC, 0, 0);
         let mut msg = win::MSG::default();
         while win::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             win::TranslateMessage(&msg);
             win::DispatchMessageW(&msg);
         }
-        hwnd_slot.store(0, std::sync::atomic::Ordering::Relaxed);
-        vis.store(false, std::sync::atomic::Ordering::Relaxed);
+        hwnd_slot.store(0, std::sync::atomic::Ordering::Release);
+        vis.store(false, std::sync::atomic::Ordering::Release);
+        started_slot.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -273,6 +255,28 @@ unsafe extern "system" fn hud_wnd_proc(
 ) -> isize {
     match msg {
         win::WM_NCHITTEST => win::HTCAPTION, // 允许直接拖动悬浮窗
+        win::WM_APP_SYNC => {
+            let visible = GLOBAL_HUD_VISIBLE
+                .get()
+                .map(|v| v.load(std::sync::atomic::Ordering::Acquire))
+                .unwrap_or(false);
+            if visible {
+                win::ShowWindow(hwnd as isize, win::SW_SHOWNOACTIVATE);
+                win::SetWindowPos(
+                    hwnd as isize,
+                    win::HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    win::SWP_NOMOVE | win::SWP_NOSIZE | win::SWP_NOACTIVATE | win::SWP_SHOWWINDOW,
+                );
+                win::InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else {
+                win::ShowWindow(hwnd as isize, win::SW_HIDE);
+            }
+            0
+        }
         win::WM_TIMER => {
             // 每 500ms 重申 HWND_TOPMOST，防止无边框全屏游戏切焦点后把悬浮窗压下去
             let visible = GLOBAL_HUD_VISIBLE
@@ -435,6 +439,7 @@ mod win {
     pub const WM_ERASEBKGND: u32 = 0x0014;
     pub const WM_NCHITTEST: u32 = 0x0084;
     pub const WM_TIMER: u32 = 0x0113;
+    pub const WM_APP_SYNC: u32 = 0x8001;
     pub const HTCAPTION: isize = 2;
 
     #[repr(C)]
@@ -529,6 +534,7 @@ mod win {
         pub fn SetTimer(hwnd: *mut c_void, id: usize, elapse: u32, func: *mut c_void) -> usize;
         pub fn SetLayeredWindowAttributes(hwnd: *mut c_void, cr_key: u32, alpha: u8, flags: u32) -> i32;
         pub fn InvalidateRect(hwnd: *mut c_void, rect: *const RECT, erase: i32) -> i32;
+        pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
         pub fn GetMessageW(msg: *mut MSG, hwnd: *mut c_void, min: u32, max: u32) -> i32;
         pub fn TranslateMessage(msg: *const MSG) -> i32;
         pub fn DispatchMessageW(msg: *const MSG) -> isize;

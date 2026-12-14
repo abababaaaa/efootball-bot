@@ -546,7 +546,7 @@ pub fn classify(
     //
     // 放在最前面（C# 没有这一条，它靠 `Unknown` + 页面超时兜底）。Rust 单列是因为
     // 国服点「下一步」后是**纯黑 + 一个白色 spinner** 的加载画面，实测持续 45 秒；
-    // 判成 `Loading` 后走 `loading_timeout_s`（默认 120 秒），既不误杀也仍能兜住真卡死。
+    // 判成 `Loading` 后走 `loading_timeout_s`（默认 300 秒 / 5 分钟），既不误杀也仍能兜住真卡死。
     // 反过来说，任何有字可读的页面都绝不会掉进这里 —— 下面的 24 步判据全部依赖词。
     if ocr.words.is_empty() && probe.corner_content_ratio < t.corner_min {
         return Classified {
@@ -565,6 +565,62 @@ pub fn classify(
         return Classified {
             screen: Screen::Loading,
             evidence: format!("匹配/加载过场（亮度 {:.2}）", probe.mean_luma),
+            weak_fallback: false,
+        };
+    }
+
+    // ---- 0c. 黑底居中 e 徽标加载过场（含右上角顶栏残留 / 中心徽标水印 / 动态深蓝角区飘带）----
+    // 2026-12-14 实机回归：
+    // - 152300_loop-recover.png：极暗黑底（luma=0.004, corner=0.036, mask=1.0）+ 右上角「LS / 任务 / 22」；
+    // - 161752_loop-recover.png：极暗黑底（luma=0.004, corner=0.042, mask=1.0）+ 居中 e 图标被认成 1 个水印词；
+    // - 164009_loop-recover.png：极暗黑底（luma=0.006, corner=0.220, mask=1.0）+ 动态深蓝背景飘进左上角拉高角区。
+    // 双路径严格限定：无草地、非白底、无弹窗/确认键检测、无报错/按钮词。
+    let dark_loading_no_popup = !pitch_like
+        && !probe.mostly_light
+        && !dets.center_dialog_panel
+        && !dets.center_confirm
+        && dets.btn_confirm == 0
+        && !contains_any(
+            &j,
+            &[
+                "确定", "确认", "重试", "取消", "下一步", "ok", "继续", "返回", "错误", "失败",
+                "断开", "登录", "更新", "维护",
+            ],
+        );
+    let is_top_right_word = |w: &W| w.x >= 0.55 && w.y <= 0.16;
+    let is_center_logo_word = |w: &W| {
+        (0.40..=0.60).contains(&w.x)
+            && (0.40..=0.60).contains(&w.y)
+            && w.norm.chars().count() <= 2
+    };
+    let top_right_header_only =
+        !ws.is_empty() && ws.len() <= 6 && ws.iter().all(is_top_right_word);
+    let ultradark_loading_words = ws.is_empty()
+        || (ws.len() <= 2 && is_watermark_only(&ws))
+        || (ws.len() <= 6
+            && ws
+                .iter()
+                .all(|w| is_top_right_word(w) || is_center_logo_word(w)));
+
+    let rule_0c_standard = probe.mean_luma < 0.05
+        && probe.corner_content_ratio < t.corner_min
+        && top_right_header_only;
+    let rule_0c_ultradark = probe.mean_luma < 0.02
+        && probe.corner_content_ratio < 0.35
+        && probe.mask_dark_ratio >= 0.95
+        && probe.pitch_ratio < 0.01
+        && probe.badge_ratio < 0.12
+        && ultradark_loading_words;
+
+    if dark_loading_no_popup && (rule_0c_standard || rule_0c_ultradark) {
+        return Classified {
+            screen: Screen::Loading,
+            evidence: format!(
+                "黑底加载过场（{} 词 · 角区 {:.3} · 亮度 {:.3}）",
+                ws.len(),
+                probe.corner_content_ratio,
+                probe.mean_luma
+            ),
             weak_fallback: false,
         };
     }
@@ -721,6 +777,7 @@ pub fn classify(
             || (contains(&j, "确认按钮")
                 && contains_any(&j, &["footbal", "konami", "版本"]))
             || (ctx.login_recovery
+                && !pitch_like
                 && dets.main_menu == 0
                 && !has_main_menu_nav_bar(&j, &lines)
                 && ocr.words.len() <= 8
@@ -739,13 +796,52 @@ pub fn classify(
 
     // ---- 13. 标题画面（eFootball 标志 + 「按 X」提示）----
     // 几乎只有 eFootball 标志 + X 提示（纯 ASCII，无中文）；
-    // 比赛页的「eFootball™联赛」磁贴也含 footbal —— 必须有中文词排除。
+    // 比赛页的「eFootball™联赛」磁贴也含 footbal —— 必须有中文词排除；
+    // 2026-12-14 实机回归：赛前球场过场页「France / FC Barcelona / eFootball™ Stadium」
+    // 全为纯英文且含 footbal，误判为 TitleScreen 会按 X 点开底部「(X) 设置」侧栏卡死。
+    let has_stadium_or_match_intro = contains_any(
+        &j,
+        &[
+            "stadium",
+            "arena",
+            "estadio",
+            "campnou",
+            "bernabeu",
+            "sansiro",
+            "oldtrafford",
+            "allianz",
+            "anfield",
+            "wembley",
+        ],
+    ) || ws.iter().any(|w| {
+        w.raw
+            .split_whitespace()
+            .any(|tok| matches!(tok.to_ascii_lowercase().as_str(), "fc" | "cf" | "vs"))
+    });
+    // 排除球场 LED 广告牌（如 NIKE.COM/FOOTBAL）与绿草地画面，避免比赛内误判标题画面按 X。
+    let has_ad_board_url = ws.iter().any(|w| {
+        let low = w.raw.to_ascii_lowercase();
+        low.contains(".com") || low.contains("www.") || low.contains('/')
+    });
     if !ocr.words.is_empty()
+        && !pitch_like
+        && !has_ad_board_url
         && ocr.words.len() <= 5
         && ws.iter().all(|w| !w.raw.chars().any(is_cjk))
         && contains(&j, "footbal")
+        && !has_stadium_or_match_intro
     {
         hit!(Screen::TitleScreen, "标题画面（按 X）");
+    }
+
+    // ---- 13b. 赛前球场「设置」侧栏兜底（游戏相关 / 比赛画面 / 规定 · B 完成）----
+    // 若意外按 X 打开了赛前球场右侧「设置」侧栏，通过 LeagueInfoPage（按 B 返回）立刻退回开赛。
+    // 严格排除周活动设置页（活动设置 / 赛事等级 / 自动控制），避免干扰正常活动设置核验。
+    if contains(&j, "游戏相关")
+        && (contains(&j, "比赛画面") || contains(&j, "规定"))
+        && !contains_any(&j, &["活动设置", "赛事等级", "自动控制", "由ai控制"])
+    {
+        hit!(Screen::LeagueInfoPage, "赛前设置侧栏（按 B 完成返回）");
     }
 
     // ---- 14. 「要覆盖目前的物品吗？」替换确认弹窗 ----
@@ -833,25 +929,57 @@ pub fn classify(
         hit!(Screen::InMatch, "转播比分条或技术统计");
     }
 
-    // ---- 19c. 赛前准备 / 进球庆祝右下角纯蓝「RT 跳过」过场 ----
-    // 放在 MatchStartPage / FullTime / CnMatchPause 之后、排除活动菜单词，
-    // 绝不误抢比赛起始页与终场结算，同时稳稳拦住无绿草地/暗背景的赛前入场与进球庆祝过场。
+    // ---- 19b2. 比赛回放 / 今天的进球：双服分流 ----
+    // 位于 18（国服暂停菜单）之后，不会打断国服暂停菜单里的「比赛回放」项。
+    // - 国际服（新引擎）：球场背景、无弹窗暗遮罩的「比赛回放 / 今天的进球 / 本场进球」是赛中过场
+    //   （右下角为「跳过 (A) >」蓝条），必须归为 `Screen::InMatch` 才能立即走赛中快通道按 A 跳过；
+    //   若误判为 `HasConfirm` 会跳过 `quick_hint()` 且因无「确定/OK」弹窗按钮导致干等。
+    // - 国服（老引擎）或带暗遮罩/居中弹窗面板时：仍判 `Screen::HasConfirm`。
+    if contains_any(
+        &j,
+        &["今天的进球", "今天的進球", "比赛回放", "比賽回放", "本场进球", "本場進球"],
+    ) {
+        if !ctx.cn && !has_popup_mask(probe, &t) && !dets.center_dialog_panel {
+            hit!(Screen::InMatch, "国际服比赛回放/进球过场");
+        }
+        hit!(Screen::HasConfirm, "赛中/赛后弹窗");
+    }
+
+    // ---- 19c. 赛前准备 / 进球庆祝右下角蓝条过场 ----
+    // 放在 MatchStartPage / FullTime / CnMatchPause / 19b 弹窗之后、排除活动菜单与弹窗词，
+    // 绝不误抢比赛起始页、终场结算与赛中弹窗，同时稳稳拦住无绿草地/暗背景的赛前入场与进球庆祝过场。
+    // 区分国服（老引擎 RT 跳过）与国际服（新引擎 A 跳过，无 RT 跳过）。
+    let cutscene_skip_hint = if ctx.cn {
+        contains(&j, "跳过") || contains(&j, "RT") || ocr.words.len() <= 8
+    } else {
+        contains(&j, "跳过") || contains(&j, "skip") || ocr.words.len() <= 8
+    };
     if !dets.center_dialog_panel
         && !dets.center_confirm
         && !dets.bottom_left_back
+        && !has_popup_mask(probe, &t)
         && (probe.blue_advance_ratio >= 0.15 || dets.bottom_right_confirm)
+        && !has_ok_button(&j, &ws)
         && !contains_any(
             &j,
             &[
                 "确定", "确认", "取消", "付款确认", "购买", "挑战清单", "对阵电脑", "活动设置",
-                "前往比赛", "比赛历史", "主要奖励", "对阵表", "比赛活动",
+                "前往比赛", "比赛历史", "主要奖励", "对阵表", "比赛活动", "重试", "重新连接",
+                "今天的进球", "比赛回放",
             ],
         )
-        && (contains(&j, "跳过") || contains(&j, "RT") || ocr.words.len() <= 8)
+        && cutscene_skip_hint
     {
         hit!(
             Screen::InMatch,
-            format!("比赛过场蓝条可跳过（蓝占比 {:.2}）", probe.blue_advance_ratio)
+            if ctx.cn {
+                format!("比赛过场蓝条可跳过（蓝占比 {:.2}）", probe.blue_advance_ratio)
+            } else {
+                format!(
+                    "国际服比赛过场蓝条可跳过（蓝占比 {:.2}）",
+                    probe.blue_advance_ratio
+                )
+            }
         );
     }
 
@@ -1015,7 +1143,7 @@ pub fn classify(
     // 整幅白底文档，从主页 i 图标误入：必须先于一切 LeaguePage 判定 ——
     // 页内正文含「前往比赛」字样，误判 LeaguePage 会盲按 A 卡死
     // （实机 bot-20261011-160559 16:07-16:48 卡死 41 分钟，预览 OCR 30 词 / btn_back 0.67）。
-    if probe.mostly_light && ocr.words.len() >= 5 {
+    if probe.mostly_light && !pitch_like && ocr.words.len() >= 5 {
         hit!(Screen::LeagueInfoPage, "整幅白底文档");
     }
 
@@ -1639,6 +1767,32 @@ mod tests {
             ClassifyContext::default(),
         );
         assert_ne!(s, Screen::TitleScreen);
+
+        // 2026-12-14 实机回归：赛前球场页「France / FC Barcelona / eFootball™ Stadium」绝不能判成 TitleScreen（按 X 会打开设置侧栏）。
+        let s_stadium = run(
+            vec![
+                w("France", 0.30, 0.10),
+                w("FC Barcelona", 0.32, 0.17),
+                w("eFootball™ Stadium", 0.32, 0.22),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_ne!(s_stadium, Screen::TitleScreen);
+
+        // 赛前球场「设置」侧栏（游戏相关 / 比赛画面 / 规定）应归为 LeagueInfoPage 以便按 B 完成退回。
+        let s_sidebar = run(
+            vec![
+                w("设置", 0.58, 0.12),
+                w("游戏相关", 0.58, 0.22),
+                w("比赛画面", 0.58, 0.29),
+                w("规定", 0.58, 0.35),
+                w("完成", 0.58, 0.93),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s_sidebar, Screen::LeagueInfoPage);
     }
 
     // ---- 词法判据 ----
@@ -1717,6 +1871,105 @@ mod tests {
     fn an_empty_blank_frame_is_loading() {
         let s = run(vec![], ProbeInput::default(), ClassifyContext::default());
         assert_eq!(s, Screen::Loading);
+    }
+
+    #[test]
+    fn dark_loading_screen_with_top_right_header_is_loading() {
+        // 2026-12-14 实机回归（152300_loop-recover.png）：黑底居中 e 图标 + 右上角「LS / 任务 / 22」
+        let p = ProbeInput {
+            corner_content_ratio: 0.036,
+            mean_luma: 0.004,
+            badge_ratio: 0.071,
+            mask_dark_ratio: 1.0,
+            ..Default::default()
+        };
+        let s = run(
+            vec![w("is", 0.71, 0.08), w("任务", 0.85, 0.08), w("22", 0.96, 0.06)],
+            p,
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::Loading);
+
+        // 实机回归（164009_loop-recover.png）：动态深蓝背景飘入左上角导致角区升至 0.220
+        let p_ribbon = ProbeInput {
+            corner_content_ratio: 0.220,
+            mean_luma: 0.006,
+            badge_ratio: 0.067,
+            mask_dark_ratio: 1.0,
+            ..Default::default()
+        };
+        let s_ribbon = run(
+            vec![w("is", 0.71, 0.08), w("任务", 0.85, 0.08), w("23", 0.96, 0.06)],
+            p_ribbon,
+            ClassifyContext::default(),
+        );
+        assert_eq!(s_ribbon, Screen::Loading);
+
+        // 实机回归（164009 变体）：深蓝角区 0.220 且 0 词
+        let s_ribbon_empty = run(vec![], p_ribbon, ClassifyContext::default());
+        assert_eq!(s_ribbon_empty, Screen::Loading);
+
+        // 实机回归（164009 混合 OCR 变体）：右上角顶栏与正中 e 图标同时被 OCR 读出
+        let s_mixed = run(
+            vec![
+                w("is", 0.71, 0.08),
+                w("任务", 0.85, 0.08),
+                w("23", 0.96, 0.06),
+                w("e", 0.50, 0.50),
+            ],
+            p_ribbon,
+            ClassifyContext::default(),
+        );
+        assert_eq!(s_mixed, Screen::Loading);
+
+        // 实机回归（161752_loop-recover.png）：黑底居中 e 图标被认成 1 个水印/单字噪声
+        let p_logo = ProbeInput {
+            corner_content_ratio: 0.042,
+            mean_luma: 0.004,
+            badge_ratio: 0.0,
+            mask_dark_ratio: 1.0,
+            ..Default::default()
+        };
+        let s_logo = run(vec![w("e", 0.50, 0.50)], p_logo, ClassifyContext::default());
+        assert_eq!(s_logo, Screen::Loading);
+        let s_wm = run(
+            vec![w("eFootball", 0.50, 0.50)],
+            p_logo,
+            ClassifyContext::default(),
+        );
+        assert_eq!(s_wm, Screen::Loading);
+
+        // 负样本：正中有报错/按钮词，不得误判为 Loading
+        let s_center = run(
+            vec![w("任务", 0.85, 0.08), w("网络连接失败", 0.50, 0.50)],
+            p_ribbon,
+            ClassifyContext::default(),
+        );
+        assert_ne!(s_center, Screen::Loading);
+
+        // 负样本：弹窗面板/确认按钮命中时，不得误判为 Loading
+        let s_dialog = classify(
+            &ocr(vec![w("e", 0.50, 0.50)]),
+            &p_logo,
+            DetCounts {
+                center_dialog_panel: true,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_ne!(s_dialog, Screen::Loading);
+
+        // 负样本：亮度偏高（非极暗黑底加载页），不得误判为 Loading
+        let mut p_bright = p_ribbon;
+        p_bright.mean_luma = 0.20;
+        let s_bright = run(
+            vec![w("is", 0.71, 0.08), w("任务", 0.85, 0.08), w("23", 0.96, 0.06)],
+            p_bright,
+            ClassifyContext::default(),
+        );
+        assert_ne!(s_bright, Screen::Loading);
     }
 
     #[test]
@@ -1868,6 +2121,132 @@ mod tests {
             dets,
             ClassifyContext {
                 allow_corner_in_match: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::InMatch, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn intl_in_match_popup_with_blue_button_is_not_swallowed_by_cutscene_rule() {
+        // 国际服实机回放（球场无暗遮罩 + 左上「比赛回放」+ 右下蓝占比 0.334）必须判 InMatch，
+        // 从而立刻命中赛中快通道按 A 跳过（绝不误判 HasConfirm 跳过快通道）。
+        let p_replay = ProbeInput {
+            blue_advance_ratio: 0.334,
+            pitch_ratio: 0.72,
+            mask_dark_ratio: 0.04,
+            ..Default::default()
+        };
+        let res_replay = classify(
+            &ocr(vec![w("比赛回放", 0.16, 0.10), w("跳过", 0.90, 0.93)]),
+            &p_replay,
+            DetCounts::default(),
+            ClassifyContext {
+                allow_corner_in_match: true,
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res_replay.screen, Screen::InMatch, "evidence={}", res_replay.evidence);
+        assert!(res_replay.evidence.contains("国际服比赛回放"), "evidence={}", res_replay.evidence);
+
+        // 带暗遮罩的真弹窗（OK 按钮 + mask_dark_ratio=0.85）即使右下蓝占比 >= 0.15，仍必须判 HasConfirm。
+        let p_mask = ProbeInput {
+            blue_advance_ratio: 0.35,
+            mask_dark_ratio: 0.85,
+            ..Default::default()
+        };
+        let res_ok = classify(
+            &ocr(vec![w("连接提示", 0.50, 0.40), w("OK", 0.50, 0.72)]),
+            &p_mask,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                allow_corner_in_match: true,
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res_ok.screen, Screen::HasConfirm, "evidence={}", res_ok.evidence);
+    }
+
+    #[test]
+    fn intl_celebration_cutscene_classifies_as_in_match_with_intl_label() {
+        let p = ProbeInput {
+            blue_advance_ratio: 0.35,
+            mask_dark_ratio: 0.05,
+            ..Default::default()
+        };
+        let res = classify(
+            &ocr(vec![
+                w("FRA", 0.12, 0.08),
+                w("1-1", 0.16, 0.08),
+                w("BAR", 0.20, 0.08),
+                w("20:03", 0.24, 0.08),
+            ]),
+            &p,
+            DetCounts::default(),
+            ClassifyContext {
+                allow_corner_in_match: true,
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::InMatch, "evidence={}", res.evidence);
+        assert!(res.evidence.contains("国际服"), "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn stadium_led_board_nike_football_during_match_is_never_title_screen() {
+        // 2026-12-14 实机回放截图回归：球场 LED 广告牌含「NIKE.COM/FOOTBAL」，
+        // 在球场草地或比赛上下文内绝不能被 Rule 13 误判为 TitleScreen 按 X。
+        let p = ProbeInput {
+            pitch_ratio: 0.55,
+            mask_dark_ratio: 0.05,
+            ..Default::default()
+        };
+        let res = classify(
+            &ocr(vec![w("NIKE.COM/FOOTBAL", 0.65, 0.27)]),
+            &p,
+            DetCounts::default(),
+            ClassifyContext {
+                allow_corner_in_match: true,
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::InMatch, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn bright_flash_during_match_is_never_league_info_page_pressing_b() {
+        // 比赛中高亮闪屏/亮底转播卡片绝不能落入 LeagueInfoPage 触发按 B 逃生。
+        let p = ProbeInput {
+            mostly_light: true,
+            pitch_ratio: 0.40,
+            mask_dark_ratio: 0.04,
+            ..Default::default()
+        };
+        let res = classify(
+            &ocr(vec![
+                w("FRA", 0.1, 0.1),
+                w("BAR", 0.2, 0.1),
+                w("1-1", 0.15, 0.1),
+                w("45:00", 0.25, 0.1),
+                w("半场", 0.5, 0.2),
+            ]),
+            &p,
+            DetCounts::default(),
+            ClassifyContext {
+                allow_corner_in_match: true,
+                cn: false,
                 ..Default::default()
             },
             Thresholds::default(),

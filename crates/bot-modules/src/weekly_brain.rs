@@ -317,7 +317,11 @@ pub fn is_auto_config_options_popup(ocr: &OcrResult) -> bool {
 // ===========================================================================
 
 /// 主要奖励已完成（右栏文案 或 右下绿勾）。
+/// 若明确读到「离获得主要奖励」（进行中），直接否决像素兜底避免误判完成。
 pub fn is_main_reward_done(ocr: &OcrResult, frame: Frame<'_>) -> bool {
+    if main_reward_pending(ocr) {
+        return false;
+    }
     ocr.joined_contains("获得的主要奖励")
         || count_green_ref_opt(frame, 0.920, 0.965, 0.635, 0.715) >= 50
 }
@@ -583,23 +587,36 @@ pub fn detect_challenge_check(frame: Frame<'_>, slot: usize) -> bool {
     count_green_ref_opt(frame, right - 0.080, right - 0.005, 0.160, 0.280) >= 40
 }
 
-/// 卡详情页进度条是否满（右上角 `N/N` 且各位全等、首位非 0）。
+/// 卡详情页进度条是否满（右上角「完成的条件」区内的 `N/N`，`y ∈ [0.14, 0.38)` 且必须带斜杠）。
+///
+/// 2026-12-14 实机回归：旧实现仅过滤纯数字判各位相等且允许 `y < 0.35`，导致顶栏
+/// `☰ 任务 (22)` 的红点角标 `22`（位于 `y ≈ 0.06`）被误判为 `2/2` 已通关，
+/// 直接跳过未完成的卡 1 并切向带锁卡 2 失败拉黑。
 pub fn challenge_progress_done(ocr: &OcrResult) -> bool {
     ocr.words.iter().any(|w| {
-        w.x > 0.65 && w.center_y() < 0.35 && is_full_progress(w.norm().norm())
+        let cy = w.center_y();
+        w.x > 0.65 && (0.14..0.38).contains(&cy) && is_full_progress(&w.text)
     })
 }
 
-/// `"1/1"` → `"11"` 命中；`"0/1"` → `"01"` 不命中。
-fn is_full_progress(text: &str) -> bool {
-    let digits: Vec<char> = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !(2..=4).contains(&digits.len()) {
+/// 严格匹配带斜杠的满进度分数：`"1/1"` / `"2/2"` / `"3/3"` 命中；
+/// `"0/1"`、`"2/5"`、无斜杠的 `"22"` / `"11"`、以及日期 `"12/12"` 均不命中。
+fn is_full_progress(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == '／' { '/' } else { c })
+        .collect();
+    let Some((lhs, rhs)) = cleaned.split_once('/') else {
+        return false;
+    };
+    if rhs.contains('/') {
         return false;
     }
-    if digits[0] == '0' {
+    let (Ok(cur), Ok(total)) = (lhs.parse::<u32>(), rhs.parse::<u32>()) else {
         return false;
-    }
-    digits.iter().all(|c| *c == digits[0])
+    };
+    total > 0 && total <= 10 && cur == total
 }
 
 /// 卡「不见了」时的四态决策。
@@ -1360,6 +1377,25 @@ mod tests {
         let mut w = word("2/5", 0.72, 0.20);
         w.h = 0.03;
         assert!(!challenge_progress_done(&ocr(vec![w])));
+
+        // 2026-12-14 实机回归：顶栏「任务」红点角标 22 / 11 绝不能被误判成已通关
+        let mut badge = word("22", 0.96, 0.06);
+        badge.h = 0.03;
+        let mut prog = word("0/1", 0.72, 0.20);
+        prog.h = 0.03;
+        assert!(!challenge_progress_done(&ocr(vec![badge, prog])));
+
+        // 即使无斜杠的叠字或前置脏数字（如 12/2）出现在内容区也不得误判
+        let mut plain = word("22", 0.72, 0.20);
+        plain.h = 0.03;
+        assert!(!challenge_progress_done(&ocr(vec![plain])));
+        let mut noisy = word("12/2", 0.72, 0.20);
+        noisy.h = 0.03;
+        assert!(!challenge_progress_done(&ocr(vec![noisy])));
+
+        // 存在「离获得主要奖励」时 is_main_reward_done 必须返回 false
+        let pending = ocr(vec![word("离获得主要奖励还差970点积分", 0.75, 0.60)]);
+        assert!(!is_main_reward_done(&pending, None));
     }
 
     #[test]

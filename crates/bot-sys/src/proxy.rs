@@ -27,6 +27,24 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+/// 历史官方 v1 代理 DLL 的 SHA-256（用于识别旧版官方代理，防止被误备份为 .bak 或撤回时还原旧版）。
+const LEGACY_OFFICIAL_DLL_SHA256: [[u8; 32]; 2] = [
+    // v1 xinput1_3.dll (8229cf864e7b165b402dd05074479b3824576022fcdabe58358858acc2218b0e)
+    [
+        0x82, 0x29, 0xcf, 0x86, 0x4e, 0x7b, 0x16, 0x5b, 0x40, 0x2d, 0xd0, 0x50, 0x74, 0x47, 0x9b,
+        0x38, 0x24, 0x57, 0x60, 0x22, 0xfc, 0xda, 0xbe, 0x58, 0x35, 0x88, 0x58, 0xac, 0xc2, 0x21,
+        0x8b, 0x0e,
+    ],
+    // v1 xinput1_4.dll (c40ff2bb04b2557854c183b937f39d8f66b75e6029adc173b2ea23e62f9a78fd)
+    [
+        0xc4, 0x0f, 0xf2, 0xbb, 0x04, 0xb2, 0x55, 0x78, 0x54, 0xc1, 0x83, 0xb9, 0x37, 0xf3, 0x9d,
+        0x8f, 0x66, 0xb7, 0x5e, 0x60, 0x29, 0xad, 0xc1, 0x73, 0xb2, 0xea, 0x23, 0xe6, 0x2f, 0x9a,
+        0x78, 0xfd,
+    ],
+];
+
 /// 代理 DLL 名（游戏只从自己的 `Binaries\Win64` 加载同名 DLL）。
 pub const DLL13: &str = "xinput1_3.dll";
 /// 1.4 版代理 DLL 名（SDL2 走这条）。
@@ -93,13 +111,102 @@ pub fn has_proxy(dir: &Path) -> bool {
     dir.join(DLL13).is_file()
 }
 
-/// 严格校验该目录里不仅有代理 DLL，且 `xinput_proxy.ini` 的 `TargetProcess` 与 `TargetId`
+/// 游戏目录内代理文件的状态诊断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyStatus {
+    /// 目录内无任何代理相关文件（未投放）。
+    Missing,
+    /// 两份 DLL 均为当前内嵌最新版且 `xinput_proxy.ini` 匹配目标服。
+    Current,
+    /// 明确检测到历史官方旧版代理 DLL（必须更新）。
+    Outdated,
+    /// 存在本软件代理文件（含 `xinput_proxy.ini` 或部分官方 DLL），但缺失其一或配置不匹配。
+    Damaged,
+    /// 存在非本软件的第三方 `xinput1_3.dll` / `xinput1_4.dll` 且无 `xinput_proxy.ini`。
+    Unknown,
+}
+
+impl ProxyStatus {
+    /// 是否需要弹窗提示用户更新/修复代理文件。
+    pub fn needs_update(self) -> bool {
+        matches!(self, Self::Outdated | Self::Damaged)
+    }
+}
+
+/// 判断字节流是否属于**历史官方旧版**代理 DLL（不含当前内嵌最新版）。
+pub fn is_legacy_official_proxy_bytes(bytes: &[u8]) -> bool {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    LEGACY_OFFICIAL_DLL_SHA256.iter().any(|h| h == &digest)
+}
+
+/// 判断字节流是否属于本项目的官方代理 DLL（当前内嵌版本或已知历史官方版本）。
+///
+/// 用于防止重复投放时把旧版官方代理误备份进 `.bak`，以及撤回时误将旧版官方代理还原回游戏目录。
+pub fn is_known_official_proxy_bytes(bytes: &[u8]) -> bool {
+    if bytes == EMBEDDED_DLL13 || bytes == EMBEDDED_DLL14 {
+        return true;
+    }
+    is_legacy_official_proxy_bytes(bytes)
+}
+
+fn is_known_official_proxy_file(path: &Path) -> bool {
+    std::fs::read(path)
+        .map(|b| is_known_official_proxy_bytes(&b))
+        .unwrap_or(false)
+}
+
+/// 综合诊断游戏目录内的代理部署状态（区分未投放 / 最新 / 官方旧版 / 损坏不完整 / 第三方未知 DLL）。
+pub fn inspect_proxy(dir: &Path, expected_exe: &str) -> ProxyStatus {
+    let dll13 = std::fs::read(dir.join(DLL13)).ok();
+    let dll14 = std::fs::read(dir.join(DLL14)).ok();
+    let has_ini = dir.join(INI_NAME).is_file();
+
+    if dll13.is_none() && dll14.is_none() && !has_ini {
+        return ProxyStatus::Missing;
+    }
+    if has_proxy_for(dir, expected_exe) {
+        return ProxyStatus::Current;
+    }
+    let has_legacy = dll13
+        .as_deref()
+        .is_some_and(is_legacy_official_proxy_bytes)
+        || dll14
+            .as_deref()
+            .is_some_and(is_legacy_official_proxy_bytes);
+    if has_legacy {
+        return ProxyStatus::Outdated;
+    }
+    let has_any_official = has_ini
+        || dll13
+            .as_deref()
+            .is_some_and(is_known_official_proxy_bytes)
+        || dll14
+            .as_deref()
+            .is_some_and(is_known_official_proxy_bytes);
+    if has_any_official {
+        ProxyStatus::Damaged
+    } else {
+        ProxyStatus::Unknown
+    }
+}
+
+/// 严格校验该目录里不仅有**最新内嵌版本**的 `xinput1_3.dll` + `xinput1_4.dll`，
+/// 且 `xinput_proxy.ini` 的 `TargetProcess` 与 `TargetId`
 /// 也与目标服（如国服 `eFootballOnline.exe` / `2`、国际服 `eFootball.exe` / `1`）完全一致。
 ///
-/// 防止国服目录被误写入国际服 `TargetId=1` 或漏写 `.exe` 后缀导致界面误报「代理已投放」、
-/// 进游戏后被判为「非目标进程」。
+/// 防止国服目录被误写入国际服 `TargetId=1`、漏写 `.exe` 后缀、或升级主程序后
+/// 游戏目录仍残留旧版代理 DLL 而界面误报「代理已投放」。
 pub fn has_proxy_for(dir: &Path, expected_exe: &str) -> bool {
-    if !dir.join(DLL13).is_file() {
+    let Ok(dll13) = std::fs::read(dir.join(DLL13)) else {
+        return false;
+    };
+    if dll13 != EMBEDDED_DLL13 {
+        return false;
+    }
+    let Ok(dll14) = std::fs::read(dir.join(DLL14)) else {
+        return false;
+    };
+    if dll14 != EMBEDDED_DLL14 {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(dir.join(INI_NAME)) else {
@@ -109,6 +216,7 @@ pub fn has_proxy_for(dir: &Path, expected_exe: &str) -> bool {
     let want_id = target_id_for(expected_exe).to_string();
     let mut got_proc = None;
     let mut got_id = None;
+    let mut enabled = true;
     for raw in text.lines() {
         let line = raw.trim();
         if let Some((k, v)) = line.split_once('=') {
@@ -118,10 +226,14 @@ pub fn has_proxy_for(dir: &Path, expected_exe: &str) -> bool {
                 got_proc = Some(v.to_ascii_lowercase());
             } else if k.eq_ignore_ascii_case("TargetId") {
                 got_id = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("Enable") {
+                enabled = v != "0";
             }
         }
     }
-    got_proc.as_deref() == Some(want_proc.as_str()) && got_id.as_deref() == Some(want_id.as_str())
+    enabled
+        && got_proc.as_deref() == Some(want_proc.as_str())
+        && got_id.as_deref() == Some(want_id.as_str())
 }
 
 /// 这个错误串是不是「权限不够」。
@@ -193,6 +305,11 @@ fn valid_backup(bak: &Path) -> bool {
     std::fs::metadata(bak).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
+/// 有效的**游戏/第三方原件**备份：非空且不是本软件自己的官方代理 DLL。
+fn valid_original_backup(bak: &Path) -> bool {
+    valid_backup(bak) && !is_known_official_proxy_file(bak)
+}
+
 /// 把内嵌 DLL 写到 `dir/name`：先备份旧文件为 `.bak`，被占用则改名让位。
 ///
 /// ## 为什么要 tmp + rename，而不是直接 `fs::write`
@@ -211,11 +328,14 @@ fn write_dll(dir: &Path, name: &str, bytes: &[u8], lines: &mut Vec<String>) -> R
     let dst = dir.join(name);
     let bak = dir.join(format!("{name}.bak"));
 
-    // 已有同名文件先备份。判据是 `valid_backup` 而不是「文件存在」——
-    // 上次失败留下的 0 字节 .bak 必须当成没有，否则真正的原件再也备不下来。
-    if dst.is_file() && !valid_backup(&bak) {
+    // 已有同名文件且**不是**本软件自己的官方代理时才备份为 .bak：
+    // 1) 判据是 `valid_backup` 而不是「文件存在」—— 0 字节残壳必须当成没有；
+    // 2) 若 `dst` 本身就是官方代理（重复投放或升级投放），绝不能把它写进 `.bak`，
+    //    否则用户撤回代理时会把旧版代理当成「原件」还原回来。
+    let dst_is_our_proxy = dst.is_file() && is_known_official_proxy_file(&dst);
+    if dst.is_file() && !dst_is_our_proxy && !valid_original_backup(&bak) {
         if bak.is_file() {
-            // 空壳备份先清掉，免得复制失败时又留下一个空文件
+            // 空壳或历史污染的官方代理 .bak 先清掉，确保能把真正的第三方原件备份下来
             let _ = std::fs::remove_file(&bak);
         }
         if let Err(e) = std::fs::copy(&dst, &bak) {
@@ -247,9 +367,9 @@ fn write_dll(dir: &Path, name: &str, bytes: &[u8], lines: &mut Vec<String>) -> R
         }
         Err(first) => {
             // 多半是游戏正在运行、DLL 已被映射 → 改名让位再写。
-            // 但**不能覆盖已有的有效 .bak**，那是唯一一份原件。
+            // 但**不能覆盖已有的有效 .bak**，且官方代理本身让位时走 `.old` 不污染 `.bak`。
             if dst.is_file() {
-                let aside = if valid_backup(&bak) {
+                let aside = if dst_is_our_proxy || valid_original_backup(&bak) {
                     dir.join(format!("{name}.old"))
                 } else {
                     bak.clone()
@@ -309,6 +429,15 @@ pub fn remove(dir: &Path) -> Vec<String> {
             continue;
         }
         if valid_backup(&bak) {
+            if is_known_official_proxy_file(&bak) {
+                // 历史重复投放把旧版官方代理误写进 .bak 时，直接清理而绝不还原回去。
+                let _ = std::fs::remove_file(&bak);
+                lines.push(format!(
+                    "丢弃旧版代理备份 {}（非游戏原件，不再回填）",
+                    bak.display()
+                ));
+                continue;
+            }
             match std::fs::rename(&bak, &path) {
                 Ok(()) => lines.push(format!("已还原：{}", path.display())),
                 Err(e) => lines.push(format!("还原失败：{} → {e}", path.display())),
@@ -489,6 +618,123 @@ mod tests {
         assert!(has_proxy(&dir));
         assert!(!has_proxy_for(&dir, "eFootballOnline"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_proxy_for_rejects_outdated_or_partial_dlls() {
+        let dir = temp_dir("outdated-dll");
+        deploy(&dir, "eFootball.exe").unwrap();
+        assert!(has_proxy_for(&dir, "eFootball.exe"));
+
+        // 模拟旧版 xinput1_3.dll 残留（内容与当前内嵌字节不同）
+        std::fs::write(dir.join(DLL13), b"legacy-proxy-dll").unwrap();
+        assert!(has_proxy(&dir));
+        assert!(
+            !has_proxy_for(&dir, "eFootball.exe"),
+            "旧版代理 DLL 必须触发重新投放提示"
+        );
+
+        // 恢复 1_3 后删掉 1_4：缺少 1_4 也不应判为最新完整投放
+        std::fs::write(dir.join(DLL13), EMBEDDED_DLL13).unwrap();
+        std::fs::remove_file(dir.join(DLL14)).unwrap();
+        assert!(!has_proxy_for(&dir, "eFootball.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redeploy_without_original_does_not_create_proxy_backup() {
+        let dir = temp_dir("redeploy-nobak");
+        // 游戏目录原本无 xinput1_3.dll / xinput1_4.dll
+        deploy(&dir, "eFootball.exe").unwrap();
+        assert!(!dir.join(format!("{DLL13}.bak")).exists());
+
+        // 再次投放（模拟升级或重复投放）：绝不能把我们自己的代理 DLL 备份成 .bak
+        deploy(&dir, "eFootball.exe").unwrap();
+        assert!(
+            !dir.join(format!("{DLL13}.bak")).exists(),
+            "重复投放不得将官方代理 DLL 备份为 .bak"
+        );
+        assert!(!dir.join(format!("{DLL14}.bak")).exists());
+
+        // 撤回后目录应彻底干净
+        remove(&dir);
+        assert!(!dir.join(DLL13).exists());
+        assert!(!dir.join(DLL14).exists());
+        assert!(!dir.join(INI_NAME).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_discards_backup_that_is_our_own_proxy() {
+        let dir = temp_dir("discard-proxy-bak");
+        deploy(&dir, "eFootball.exe").unwrap();
+        // 模拟旧版本重复投放留下的 .bak（里面是官方代理而非游戏原件）
+        std::fs::write(dir.join(format!("{DLL13}.bak")), EMBEDDED_DLL13).unwrap();
+
+        let lines = remove(&dir);
+        assert!(lines.iter().any(|l| l.contains("丢弃旧版代理备份")), "lines={lines:?}");
+        assert!(
+            !dir.join(DLL13).exists(),
+            "撤回时绝不能把旧版官方代理从 .bak 还原回去"
+        );
+        assert!(!dir.join(format!("{DLL13}.bak")).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_proxy_distinguishes_missing_current_damaged_and_unknown() {
+        let dir = temp_dir("inspect-status");
+        assert_eq!(inspect_proxy(&dir, "eFootball.exe"), ProxyStatus::Missing);
+        assert!(!inspect_proxy(&dir, "eFootball.exe").needs_update());
+
+        // 第三方未知 DLL 且无 ini：应判为 Unknown，不误弹「旧版官方代理」
+        std::fs::write(dir.join(DLL13), b"third-party-mod-dll").unwrap();
+        assert_eq!(inspect_proxy(&dir, "eFootball.exe"), ProxyStatus::Unknown);
+        assert!(!inspect_proxy(&dir, "eFootball.exe").needs_update());
+
+        // 正常投放后应为 Current
+        deploy(&dir, "eFootball.exe").unwrap();
+        assert_eq!(inspect_proxy(&dir, "eFootball.exe"), ProxyStatus::Current);
+        assert!(!inspect_proxy(&dir, "eFootball.exe").needs_update());
+
+        // 删除 xinput1_4.dll 或 ini 不匹配：应判为 Damaged 且 needs_update() == true
+        std::fs::remove_file(dir.join(DLL14)).unwrap();
+        assert_eq!(inspect_proxy(&dir, "eFootball.exe"), ProxyStatus::Damaged);
+        assert!(inspect_proxy(&dir, "eFootball.exe").needs_update());
+
+        // Enable=0 时 has_proxy_for 必须判为 false，且 inspect_proxy 判为 Damaged
+        deploy(&dir, "eFootball.exe").unwrap();
+        let ini = std::fs::read_to_string(dir.join(INI_NAME)).unwrap();
+        std::fs::write(dir.join(INI_NAME), ini.replace("Enable=1", "Enable=0")).unwrap();
+        assert!(!has_proxy_for(&dir, "eFootball.exe"));
+        assert_eq!(inspect_proxy(&dir, "eFootball.exe"), ProxyStatus::Damaged);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deploy_replaces_polluted_proxy_backup_when_backing_up_third_party_dll() {
+        let dir = temp_dir("polluted-bak-thirdparty");
+        // 目录里已有历史污染的官方代理 .bak，同时当前 DLL 是用户/游戏的新原件
+        std::fs::write(dir.join(format!("{DLL13}.bak")), EMBEDDED_DLL13).unwrap();
+        std::fs::write(dir.join(DLL13), b"new-original-dll").unwrap();
+
+        deploy(&dir, "eFootball.exe").unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(format!("{DLL13}.bak"))).unwrap(),
+            b"new-original-dll",
+            "历史污染的官方代理 .bak 不应阻止备份新的第三方原件"
+        );
+
+        remove(&dir);
+        assert_eq!(
+            std::fs::read(dir.join(DLL13)).unwrap(),
+            b"new-original-dll"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

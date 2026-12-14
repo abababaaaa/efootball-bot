@@ -61,11 +61,12 @@ where
     let weak = cx.weak_entity();
     div()
         .id(id)
+        .group("ui-btn")
         .flex_shrink_0()
         .rounded(px(R_MD))
-        .overflow_hidden()
         .cursor_pointer()
         .hover(|s| s.bg(ca(WASH)))
+        .active(|s| s.opacity(0.82))
         .on_click(move |_, _, cx| {
             let _ = weak.update(cx, |me, cx| f(me, cx));
         })
@@ -97,8 +98,8 @@ pub const BG_TAB_SEL: u32 = 0x181a20;
 pub const BG_SUBTAB_SEL: u32 = 0x1c1f26;
 /// 单一纪律强调色：球场信号绿（仅用于主操作按钮、运行中态与当前选中指示）。
 pub const ACCENT: u32 = 0x22c55e;
-/// 强调色悬停。
-pub const ACCENT_HOVER: u32 = 0x16a34a;
+/// 强调色悬停（微提亮，提供直观的浮起反馈）。
+pub const ACCENT_HOVER: u32 = 0x34d46e;
 /// 强调色按下。
 pub const ACCENT_PRESSED: u32 = 0x15803d;
 /// 强调色上的文字（深墨黑，在亮绿按钮上达 WCAG AAA 对比度）。
@@ -115,8 +116,12 @@ pub const TEXT_STRONG: u32 = 0xf4f5f7;
 pub const WARN: u32 = 0xf59e0b;
 /// 信息辅助色（克制冷钢灰，不再用扎眼霓虹青抢主色）。
 pub const INFO: u32 = 0x94a3b8;
-/// 警示红（仅停止按钮与错误）。
+/// 警示红（仅停止按钮、窗口关闭悬停与错误）。
 pub const DANGER: u32 = 0xef4444;
+/// 警示红悬停（略压深以保证白字高对比度）。
+pub const DANGER_HOVER: u32 = 0xdc2626;
+/// 警示红按下。
+pub const DANGER_PRESSED: u32 = 0xb91c1c;
 /// 开关轨道（开）。
 pub const PILL_ON: u32 = 0x22c55e;
 /// 开关轨道（关）。
@@ -129,9 +134,11 @@ pub const GREEN: u32 = 0x22c55e;
 pub const BLUE_ICON: u32 = 0x4ade80;
 /// 图标块底色（低饱和中性面，避免廉价荧光发光）。
 pub const ICON_TILE: u32 = 0x1a1d24;
-/// 描边按钮底色 / 边框。
+/// 描边按钮底色 / 边框及悬停态。
 pub const BTN_BG: u32 = 0x16181e;
+pub const BTN_BG_HOVER: u32 = 0x20242d;
 pub const BTN_BORDER: u32 = 0x282c35;
+pub const BTN_BORDER_HOVER: u32 = 0x434a59;
 /// 代码块 / 分段槽底色。
 pub const BG_CODE: u32 = 0x0b0c0f;
 /// 右栏数值块 / 徽章底色。
@@ -257,11 +264,15 @@ fn light_of(dark_value: u32) -> u32 {
         (WARN, 0x8a5d00),
         (INFO, 0x0a6ca6),
         (DANGER, 0xc4314b),
+        (DANGER_HOVER, 0xa8243d),
+        (DANGER_PRESSED, 0x881b31),
         (GREEN, 0x2e8b28),
         (BLUE_ICON, 0x2563eb),
         (ICON_TILE, 0xdbe7ec),
         (BTN_BG, 0xefefef),
+        (BTN_BG_HOVER, 0xe4e6eb),
         (BTN_BORDER, 0xcfcfcf),
+        (BTN_BORDER_HOVER, 0xa3a9b5),
         (BG_CODE, 0xf7f7f7),
         (BG_TILE, 0xeaeaea),
         (FIELD_BG, 0xf7f7f7),
@@ -284,7 +295,7 @@ fn light_of(dark_value: u32) -> u32 {
         (PREVIEW_BG, 0x000000),
         (LOG_BOX, 0xfafafa),
         (TAB_HOVER, 0xe0e0e0),
-        // 浅色模式球场翠绿强调色压深一档，保证对比度。
+        // 浅色模式球场翠绿强调色压深一档，悬停进一步压深保证白字高对比度。
         (ACCENT, 0x059669),
         (ACCENT_HOVER, 0x047857),
         (ACCENT_PRESSED, 0x065f46),
@@ -360,6 +371,23 @@ pub fn shadow_raised() -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow::new(px(0.), px(2.), ca(0x00000066)).blur_radius(px(8.))]
 }
 
+/// 按钮默认态克制微阴影（1px 贴地层次）。
+pub fn shadow_btn() -> Vec<gpui::BoxShadow> {
+    let alpha = if is_dark() { 0x00000033 } else { 0x0000001a };
+    vec![gpui::BoxShadow::new(px(0.), px(1.), gpui::rgba(alpha)).blur_radius(px(2.))]
+}
+
+/// 按钮悬停态浮起微阴影（中性深影，无廉价彩色霓虹晕）。
+pub fn shadow_btn_hover() -> Vec<gpui::BoxShadow> {
+    let alpha = if is_dark() { 0x0000004d } else { 0x00000026 };
+    vec![gpui::BoxShadow::new(px(0.), px(2.), gpui::rgba(alpha)).blur_radius(px(6.))]
+}
+
+/// Switch 白色滑块立体阴影。
+pub fn shadow_knob() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow::new(px(0.), px(1.), gpui::rgba(0x00000048)).blur_radius(px(3.))]
+}
+
 // MARK: 小构件
 
 /// 一张卡片：surface 底 + 1px 描边 + 12 圆角 + 内边距 16（带 min_w_0 防溢出）。
@@ -402,8 +430,11 @@ pub fn badge(label: impl Into<gpui::SharedString>, accent_hex: u32) -> gpui::Div
         .child(label.into())
 }
 
-/// Argus 风格状态胶囊（圆点 + 文本，用于顶栏与模块头运行态指示）。
+/// Argus 风格状态胶囊（圆点 + 运行态微光环 + 文本，用于顶栏与模块头运行态指示）。
 pub fn status_pill(dot_hex: u32, label: impl Into<gpui::SharedString>) -> gpui::Div {
+    let glowing = dot_hex == GREEN || dot_hex == WARN || dot_hex == DANGER;
+    let ring_alpha = if is_dark() { 0x26 } else { 0x22 };
+    let ring_color = gpui::rgba((t(dot_hex) << 8) | ring_alpha);
     gpui::base::h_flex()
         .h(px(22.))
         .px(px(9.))
@@ -411,38 +442,59 @@ pub fn status_pill(dot_hex: u32, label: impl Into<gpui::SharedString>) -> gpui::
         .rounded(px(R_FULL))
         .bg(c(BG_TILE))
         .border_1()
-        .border_color(c(BORDER_CARD))
+        .border_color(if dot_hex == GREEN {
+            gpui::rgba((t(GREEN) << 8) | 0x55)
+        } else {
+            c(BORDER_CARD)
+        })
         .items_center()
         .flex_shrink_0()
         .child(
             div()
-                .size(px(6.5))
+                .size(px(11.))
                 .rounded(px(R_FULL))
-                .bg(c(dot_hex))
-                .flex_shrink_0(),
+                .when(glowing, |d| d.bg(ring_color))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .size(px(6.5))
+                        .rounded(px(R_FULL))
+                        .bg(c(dot_hex)),
+                ),
         )
         .child(
             div()
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(c(TEXT))
+                .text_color(if dot_hex == GREEN {
+                    c(TEXT_STRONG)
+                } else {
+                    c(TEXT)
+                })
                 .child(label.into()),
         )
 }
 
-/// 危险/停止态实心按钮（运行中翻转停止时高辨识度）。
+/// 危险/停止态实心按钮（运行中翻转停止时高辨识度；配合 `clickable` 的 `ui-btn` 组提供悬停提亮与微阴影）。
 pub fn btn_danger(label: &'static str) -> gpui::Div {
     div()
         .h(px(32.))
         .px(px(16.))
         .rounded(px(R_MD))
         .bg(c(DANGER))
+        .shadow(shadow_btn())
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0xffffff))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(DANGER_HOVER)).shadow(shadow_btn_hover())
+        })
         .child(label)
 }
 
@@ -467,9 +519,10 @@ pub fn accordion_card(
     let weak = cx.weak_entity();
     let header = div()
         .id(gpui::SharedString::from(format!("acc-{key}")))
+        .group("ui-acc")
         .w_full()
         .min_h(px(40.))
-        .px(px(4.))
+        .px(px(6.))
         .py(px(9.))
         .flex()
         .items_center()
@@ -477,6 +530,7 @@ pub fn accordion_card(
         .cursor_pointer()
         .rounded(px(R_SM))
         .hover(|s| s.bg(ca(WASH)))
+        .active(|s| s.bg(ca(WASH_STRONG)))
         .on_click(move |_, _, cx| {
             let _ = weak.update(cx, |me, cx| me.toggle_section(key, cx));
         })
@@ -501,6 +555,9 @@ pub fn accordion_card(
                 .border_1()
                 .border_color(c(BTN_BORDER))
                 .items_center()
+                .group_hover("ui-acc", |s| {
+                    s.bg(c(BTN_BG_HOVER)).border_color(c(BTN_BORDER_HOVER))
+                })
                 .child(
                     div()
                         .text_size(px(11.))
@@ -643,61 +700,93 @@ pub fn pill(on: bool) -> gpui::Div {
         .h(px(H))
         .rounded(px(H / 2.))
         .bg(track)
+        .border_1()
+        .border_color(if on {
+            c(PILL_ON)
+        } else {
+            c(BTN_BORDER)
+        })
         .flex_shrink_0()
         .relative()
+        .group_hover("ui-switch", |s| {
+            s.border_color(if on {
+                c(ACCENT_HOVER)
+            } else {
+                c(BTN_BORDER_HOVER)
+            })
+        })
         .child(
             div()
                 .absolute()
-                .top(px(PAD))
-                .left(px(if on { W - KNOB - PAD } else { PAD }))
+                .top(px(PAD - 1.))
+                .left(px(if on { W - KNOB - PAD - 1. } else { PAD - 1. }))
                 .size(px(KNOB))
                 .rounded(px(KNOB / 2.))
-                .bg(c(PILL_KNOB)),
+                .bg(c(PILL_KNOB))
+                .shadow(shadow_knob()),
         )
 }
 
-/// 就绪 / 未就绪圆点（环境检测面板用）。
+/// 就绪 / 未就绪圆点（环境检测面板用；就绪态带微弱绿色外环）。
 pub fn dot(ready: bool) -> gpui::Div {
+    let ring = gpui::rgba((t(GREEN) << 8) | 0x26);
     div()
-        .size(px(7.))
-        .rounded(px(3.5))
+        .size(px(11.))
+        .rounded(px(R_FULL))
+        .when(ready, |d| d.bg(ring))
+        .flex()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
-        .bg(c(if ready { GREEN } else { DOT_OFF }))
+        .child(
+            div()
+                .size(px(6.5))
+                .rounded(px(R_FULL))
+                .bg(c(if ready { GREEN } else { DOT_OFF })),
+        )
 }
 
-/// 实心主按钮（球场翠绿底 + 高对比深翠字，圆角 8，高 32）。
+/// 实心主按钮（球场翠绿底 + 高对比深翠字，圆角 6，高 32）。
 pub fn btn_primary(label: &'static str) -> gpui::Div {
     div()
         .h(px(32.))
         .px(px(16.))
         .rounded(px(R_MD))
         .bg(c(ACCENT))
+        .shadow(shadow_btn())
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(ON_ACCENT))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(ACCENT_HOVER)).shadow(shadow_btn_hover())
+        })
         .child(label)
 }
 
-/// 小号主按钮（高 28，圆角 6）。
+/// 小号主按钮（高 28，圆角 5）。
 pub fn btn_primary_sm(label: &'static str) -> gpui::Div {
     div()
         .h(px(28.))
         .px(px(12.))
         .rounded(px(R_SM))
         .bg(c(ACCENT))
+        .shadow(shadow_btn())
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(ON_ACCENT))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(ACCENT_HOVER)).shadow(shadow_btn_hover())
+        })
         .child(label)
 }
 
-/// 小号描边按钮（高 27.2，圆角 6）。
+/// 小号描边按钮（高 27.2，圆角 5）。
 pub fn btn_sm_outline(label: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .h(px(27.2))
@@ -712,10 +801,16 @@ pub fn btn_sm_outline(label: impl Into<gpui::SharedString>) -> gpui::Div {
         .flex_shrink_0()
         .text_size(px(12.))
         .text_color(c(TEXT))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(BTN_BG_HOVER))
+                .border_color(c(BTN_BORDER_HOVER))
+                .text_color(c(TEXT_STRONG))
+                .shadow(shadow_btn_hover())
+        })
         .child(label.into())
 }
 
-/// 描边按钮（石板底 + 细描边 + 亮字，高 32，圆角 8）。
+/// 描边按钮（石板底 + 细描边 + 亮字，高 32，圆角 6）。
 pub fn btn_outline(label: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .h(px(32.))
@@ -729,6 +824,11 @@ pub fn btn_outline(label: impl Into<gpui::SharedString>) -> gpui::Div {
         .justify_center()
         .text_size(px(12.5))
         .text_color(c(TEXT_STRONG))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(BTN_BG_HOVER))
+                .border_color(c(BTN_BORDER_HOVER))
+                .shadow(shadow_btn_hover())
+        })
         .child(label.into())
 }
 
@@ -746,10 +846,16 @@ pub fn btn_outline_dim(label: &'static str) -> gpui::Div {
         .flex_shrink_0()
         .text_size(px(12.5))
         .text_color(c(TEXT_MUTED))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(BTN_BG_HOVER))
+                .border_color(c(BTN_BORDER_HOVER))
+                .text_color(c(TEXT_STRONG))
+                .shadow(shadow_btn_hover())
+        })
         .child(label)
 }
 
-/// 小号描边按钮（高 28，圆角 6）。
+/// 小号描边按钮（高 28，圆角 5）。
 pub fn btn_small(label: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .h(px(28.))
@@ -763,6 +869,12 @@ pub fn btn_small(label: impl Into<gpui::SharedString>) -> gpui::Div {
         .justify_center()
         .text_size(px(12.))
         .text_color(c(TEXT))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(BTN_BG_HOVER))
+                .border_color(c(BTN_BORDER_HOVER))
+                .text_color(c(TEXT_STRONG))
+                .shadow(shadow_btn_hover())
+        })
         .child(label.into())
 }
 
@@ -819,8 +931,11 @@ pub fn select_owned(
                 });
             }
         })
-        .trigger_with(move |_open, _window, _cx| {
-            dropdown(trigger_value.clone()).w(px(width)).into_any_element()
+        .trigger_with(move |is_open, _window, _cx| {
+            dropdown(trigger_value.clone())
+                .w(px(width))
+                .when(is_open, |d| d.border_color(c(ACCENT)))
+                .into_any_element()
         })
         .content({
             let me = me.clone();
@@ -852,6 +967,7 @@ pub fn select_owned(
                             .rounded(px(R_SM))
                             .when(on, |d| d.bg(c(BG_SUBTAB_SEL)))
                             .hover(|s| s.bg(c(TAB_HOVER)))
+                            .active(|s| s.bg(ca(WASH_STRONG)))
                             .on_click(move |_, _window, cx| {
                                 let _ = me.update(cx, |app, cx| {
                                     on_pick(app, ix, cx);
@@ -976,7 +1092,7 @@ pub fn text_input(
     )
 }
 
-/// 一行开关：左侧药丸，右侧标题。
+/// 一行开关：左侧药丸，右侧标题（自带整行悬停与按压反馈）。
 pub fn switch_row(
     title: impl Into<gpui::SharedString>,
     on: bool,
@@ -984,9 +1100,16 @@ pub fn switch_row(
 ) -> gpui::Stateful<gpui::Div> {
     gpui::base::h_flex()
         .id(id)
+        .group("ui-switch")
         .w_full()
+        .px(px(4.))
+        .py(px(1.5))
+        .rounded(px(R_SM))
         .gap(px(12.))
         .items_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(ca(WASH)))
+        .active(|s| s.bg(ca(WASH_STRONG)))
         .child(pill(on))
         .child(
             div()
@@ -998,12 +1121,14 @@ pub fn switch_row(
         )
 }
 
-/// 卡片图标块：强调淡洗底 + 蓝色图标，32x32 圆角 10。
+/// 卡片图标块：强调淡洗底 + 绿色图标，32x32 圆角 10。
 pub fn icon_tile(icon: gpui::assets::IconName) -> gpui::Div {
     div()
         .size(px(ICON_TILE_S))
         .rounded(px(10.))
         .bg(c(ICON_TILE))
+        .border_1()
+        .border_color(c(BORDER_INNER))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -1011,23 +1136,27 @@ pub fn icon_tile(icon: gpui::assets::IconName) -> gpui::Div {
         .child(Icon::new(icon).with_size(px(16.)).text_color(c(BLUE_ICON)))
 }
 
-/// 首页 hero 的实心主按钮：130x34.4 逻辑，圆角 8。
+/// 首页 hero 的实心主按钮：130x34.4 逻辑，圆角 6。
 pub fn btn_hero_primary(label: &'static str) -> gpui::Div {
     div()
         .w(px(130.))
         .h(px(34.4))
         .rounded(px(R_MD))
         .bg(c(ACCENT))
+        .shadow(shadow_btn())
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(12.8))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(ON_ACCENT))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(ACCENT_HOVER)).shadow(shadow_btn_hover())
+        })
         .child(label)
 }
 
-/// 首页 hero 的描边按钮：117.6x34.4 逻辑，圆角 8。
+/// 首页 hero 的描边按钮：117.6x34.4 逻辑，圆角 6。
 pub fn btn_hero_outline(label: &'static str) -> gpui::Div {
     div()
         .w(px(117.6))
@@ -1041,6 +1170,11 @@ pub fn btn_hero_outline(label: &'static str) -> gpui::Div {
         .justify_center()
         .text_size(px(12.8))
         .text_color(c(TEXT_STRONG))
+        .group_hover("ui-btn", |s| {
+            s.bg(c(BTN_BG_HOVER))
+                .border_color(c(BTN_BORDER_HOVER))
+                .shadow(shadow_btn_hover())
+        })
         .child(label)
 }
 

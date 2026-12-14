@@ -240,7 +240,7 @@ pub fn run(module_id: &str) -> SelfTestReport {
         ocr_interval_ms: 300,
         ocr_interval_in_match_ms: 1200,
         page_timeout_s: 60,
-        loading_timeout_s: 120,
+        loading_timeout_s: 300,
         match_timeout_min: 60,
         tap_hold_ms: 50,
         poll_ms: 100,

@@ -240,6 +240,136 @@ pub fn restore_if_minimized(_hwnd: isize) -> bool {
     false
 }
 
+/// 将当前进程的主窗口（Bot 界面）从最小化恢复并前置到前台。
+///
+/// 在挂机流程非正常结束时调用，确保用户能立即返回 Bot 查看异常截图与简易判断。
+/// 通过 `AttachThreadInput` 临时关联前台线程，避免 Windows 前台锁拦住 `SetForegroundWindow`。
+#[cfg(windows)]
+pub fn bring_current_process_window_to_front() -> bool {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    const GW_OWNER: u32 = 4;
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+
+    struct Ctx {
+        pid: u32,
+        best_hwnd: isize,
+        best_area: i64,
+    }
+
+    extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut Ctx);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid != ctx.pid {
+                return 1;
+            }
+            // 排除子属工具窗 / 隐藏窗（最小化的主窗口 IsIconic != 0 仍需纳入）
+            if GetWindow(hwnd, GW_OWNER) != 0 {
+                return 1;
+            }
+            let iconic = IsIconic(hwnd) != 0;
+            if !iconic && IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut r = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let area = if iconic {
+                // 最小化窗口的 GetWindowRect 在屏幕外且很小，给一个合理保底权重
+                600 * 400
+            } else if GetWindowRect(hwnd, &mut r) != 0 {
+                let w = (r.right - r.left).max(0) as i64;
+                let h = (r.bottom - r.top).max(0) as i64;
+                if w < 400 || h < 300 {
+                    return 1;
+                }
+                w * h
+            } else {
+                return 1;
+            };
+            if area > ctx.best_area {
+                ctx.best_area = area;
+                ctx.best_hwnd = hwnd;
+            }
+            1
+        }
+    }
+
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = Ctx {
+        pid,
+        best_hwnd: 0,
+        best_area: 0,
+    };
+    unsafe {
+        EnumWindows(enum_proc, (&mut ctx as *mut Ctx) as isize);
+    }
+    let hwnd = ctx.best_hwnd;
+    if hwnd == 0 {
+        return false;
+    }
+
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd) != 0;
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_current_process_window_to_front() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

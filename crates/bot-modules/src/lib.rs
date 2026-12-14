@@ -383,30 +383,7 @@ pub fn is_in_match_cutscene_skip(
     let Some((bgra, w, h)) = frame else {
         return false;
     };
-    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
-        return false;
-    }
-    let x0 = ((w as f64 * 0.840) as u32).min(w);
-    let x1 = ((w as f64 * 0.975) as u32).min(w);
-    let y0 = ((h as f64 * 0.035) as u32).min(h);
-    let y1 = ((h as f64 * 0.120) as u32).min(h);
-    let mut pink = 0u32;
-    for y in y0..y1 {
-        let row = (y * w) as usize * 4;
-        for x in x0..x1 {
-            let idx = row + (x as usize) * 4;
-            let b = bgra[idx] as i32;
-            let g = bgra[idx + 1] as i32;
-            let r = bgra[idx + 2] as i32;
-            if r > 175 && b > 75 && g < 80 && r - g > 110 {
-                pink += 1;
-                if pink >= 25 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    bot_vision::has_top_right_skip_capsule(bgra, w, h)
 }
 
 /// 通用的「下一步/确认」判定：弹窗 > 难度页 > 结算 > 菜单。
@@ -476,9 +453,21 @@ pub fn advance(ctx: &ModuleContext<'_>) -> StepOutcome {
         return StepOutcome::Act(ActionKind::Confirm);
     }
 
-    // 4) 弹窗 + 通用确认词（两个证据）
+    // 4) 弹窗 + 通用确认词 / 赛中回放进球提示（兜底，避免落入 Wait 干等）
     if ctx.screen == Screen::HasConfirm
-        && ctx.ocr.contains_any(&["确认", "確定", "下一步", "继续"])
+        && ctx.ocr.contains_any(&[
+            "确认", "確定", "下一步", "继续", "比赛回放", "比賽回放", "今天的进球", "今天的進球",
+            "本场进球", "本場進球",
+        ])
+    {
+        return StepOutcome::Act(ActionKind::Confirm);
+    }
+
+    // 4b) 游戏外且无弹窗时：若命中右下角「下一步/继续」或强蓝推进键（quick_advance_for 已否决
+    //     取消/设置/导航/消费词及弹窗按钮行），立刻按 A 推进（覆盖赛后「经验值」等 OCR 漏字页）。
+    if ctx.screen != Screen::Unknown
+        && !ctx.screen.is_menu_like()
+        && bot_vision::quick::quick_advance_for(Some(ctx.ocr), ctx.frame, false).is_some()
     {
         return StepOutcome::Act(ActionKind::Confirm);
     }

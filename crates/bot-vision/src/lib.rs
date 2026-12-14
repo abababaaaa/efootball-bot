@@ -30,8 +30,8 @@ pub use ocr::{OcrText, REPLACEMENTS};
 pub use ocr_result::{OcrLine, OcrResult, OcrWord};
 pub use probe::{
     badge_has_content, badge_ratio, blue_advance_ratio, corner_has_content, count_dark_pitch,
-    count_green, count_pitch, dhash_distance, has_blue_advance_button, is_mostly_light,
-    mask_dark_ratio, probe_all, probe_all_with_dhash, ui_dhash, ProbeResult,
+    count_green, count_pitch, dhash_distance, has_blue_advance_button, has_top_right_skip_capsule,
+    is_mostly_light, mask_dark_ratio, probe_all, probe_all_with_dhash, ui_dhash, ProbeResult,
     UI_DHASH_STILL_MAX_DIST,
 };
 pub use region::{
@@ -45,7 +45,9 @@ pub use reconnect::{
     ReconnectWatch,
 };
 pub use popup::{decide as decide_popup, PopupAction, PopupButton};
-pub use quick::{in_match_advance, quick_advance, QuickHit};
+pub use quick::{
+    in_match_advance, in_match_advance_for, quick_advance, quick_advance_for, QuickHit,
+};
 pub use liveness::{
     is_readable as liveness_readable, is_watermark_page, participates as liveness_participates,
     strip_watermark, text_signature as liveness_signature, DEAD_MESSAGE as LIVENESS_DEAD_MESSAGE,

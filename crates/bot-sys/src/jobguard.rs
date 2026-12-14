@@ -105,12 +105,20 @@ pub struct JobGuard {
 }
 
 impl JobGuard {
-    /// 建一个作业并**把当前进程自己加进去**。
+    /// 建一个**不绑定当前进程自身**的 `KILL_ON_JOB_CLOSE` 作业对象。
     ///
-    /// 自己进作业是关键：Windows 让作业成员新起的子进程**自动继承**作业成员身份，
-    /// 于是之后任何 `Command::spawn()`（`vision-svc`、以及以后可能加的任何辅助进程）
-    /// 都不用再单独 `assign`，也不会有「忘了加」的漏网之鱼。
-    pub fn create_for_self() -> Result<Self, String> {
+    /// ## 为什么绝不能把 `Ebot-r.exe` 自身放进 `KILL_ON_JOB_CLOSE` 作业
+    ///
+    /// 若把主进程自己 `AssignProcessToJobObject` 到 `KILL_ON_JOB_CLOSE` 作业里，
+    /// 主进程通过 `ShellExecuteW` / `Command::new` 启动的任何外部进程（国服游戏本体
+    /// `eFootballOnline.exe`、国际服 `eFootball.exe`、冷启动的 `Steam`、游戏
+    /// `Settings.exe`、资源管理器等）都会**自动继承**该作业身份。
+    /// 一旦用户关闭 `Ebot-r.exe`，作业句柄关闭，Windows 内核会立刻强杀作业内所有进程，
+    /// 表现为「关闭挂机程序百分百触发游戏闪退」。
+    ///
+    /// 采用「分离作业」后：主进程本身不属于该作业，外部启动的游戏完全独立存活；
+    /// 仅当需要托管私有子进程时，才显式调用 [`Self::assign_pid`] 将目标子进程加入作业。
+    pub fn create_detached() -> Result<Self, String> {
         #[cfg(windows)]
         {
             unsafe {
@@ -122,7 +130,8 @@ impl JobGuard {
                     ));
                 }
                 let mut info = ExtendedLimitInformation::default();
-                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                info.basic.limit_flags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
                 let ok = win::SetInformationJobObject(
                     handle,
                     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -134,14 +143,28 @@ impl JobGuard {
                     win::CloseHandle(handle);
                     return Err(format!("SetInformationJobObject 失败（{e}）"));
                 }
-                let me = win::GetCurrentProcess();
-                if win::AssignProcessToJobObject(handle, me) == 0 {
-                    let e = std::io::Error::last_os_error();
-                    win::CloseHandle(handle);
-                    return Err(format!("AssignProcessToJobObject(自身) 失败（{e}）"));
-                }
                 Ok(Self { handle })
             }
+        }
+        #[cfg(not(windows))]
+        {
+            Err("Job Object 只在 Windows 上可用".into())
+        }
+    }
+
+    /// 建一个作业并**把当前进程自己加进去**（仅保留给明确需要整棵子进程树同生共死的场景/测试）。
+    pub fn create_for_self() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            let guard = Self::create_detached()?;
+            unsafe {
+                let me = win::GetCurrentProcess();
+                if win::AssignProcessToJobObject(guard.handle, me) == 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(format!("AssignProcessToJobObject(自身) 失败（{e}）"));
+                }
+            }
+            Ok(guard)
         }
         #[cfg(not(windows))]
         {
@@ -210,14 +233,18 @@ pub fn install(installer: impl FnOnce() -> Result<(), String>) -> Result<(), Str
     installer()
 }
 
-/// 在 `main` 最早期调用：装守护并把它存进进程级静态，活到进程结束。
+/// 在 `main` 最早期调用：创建**分离式**进程级作业守护并存进进程级静态，活到进程结束。
+///
+/// 注意：使用 [`JobGuard::create_detached`] 而非 `create_for_self`，**绝不把主进程自身
+/// 加入 `KILL_ON_JOB_CLOSE` 作业**，避免由挂机软件启动或重启的游戏 / Steam / Settings.exe
+/// 自动继承作业并在关闭挂机软件时被 Windows 内核连带强杀。
 ///
 /// 失败只返回 `Err`，不 panic —— 守护是加固项，不该拦住主流程。
 pub fn ensure_installed() -> Result<(), String> {
     if GUARD.get().is_some() {
         return Ok(());
     }
-    let guard = JobGuard::create_for_self()?;
+    let guard = JobGuard::create_detached()?;
     // `set` 失败说明别的线程先装上了，那份同样有效，不算错误。
     let _ = GUARD.set(guard);
     Ok(())
@@ -234,6 +261,39 @@ pub fn assign(pid: u32) -> Result<(), String> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_job_guard_does_not_kill_unassigned_child_on_drop() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let guard = match JobGuard::create_detached() {
+            Ok(g) => g,
+            Err(e) => {
+                assert!(e.contains("失败"), "错误信息要能定位：{e}");
+                return;
+            }
+        };
+        assert_ne!(guard.handle(), 0);
+        assert!(guard.assign_pid(0).is_err());
+
+        // 模拟由挂机软件拉起的外部游戏进程：未显式 assign_pid 时，关闭分离式 JobGuard 不得杀死它。
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn test child");
+
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let exited = child.try_wait().expect("try_wait").is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            !exited,
+            "关闭分离式 JobGuard 后，未显式绑定的外部子进程必须继续存活"
+        );
+    }
 
     #[test]
     fn job_guard_can_be_created_and_dropped() {

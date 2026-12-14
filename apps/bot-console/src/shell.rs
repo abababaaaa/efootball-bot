@@ -78,12 +78,16 @@ pub fn render_top_bar(
                     d.bg(ui::c(ui::BG_CARD))
                         .border_1()
                         .border_color(ui::c(ui::BORDER_CARD))
+                        .shadow(ui::shadow_btn())
                         .text_color(ui::c(ui::TEXT_STRONG))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!active, |d| {
-                    d.text_color(ui::c(ui::TEXT_MUTED))
-                        .hover(|s| s.bg(ui::ca(ui::WASH)).text_color(ui::c(ui::TEXT)))
+                    d.border_1()
+                        .border_color(gpui::rgba(0x0000_0000))
+                        .text_color(ui::c(ui::TEXT_MUTED))
+                        .hover(|s| s.bg(ui::ca(ui::WASH)).text_color(ui::c(ui::TEXT_STRONG)))
+                        .active(|s| s.bg(ui::ca(ui::WASH_STRONG)))
                 })
                 .on_click(move |_, _, cx| {
                     let _ = weak.update(cx, |me, cx| me.goto_section(section, cx));
@@ -216,7 +220,11 @@ pub fn render_top_bar(
                         })
                         .items_center()
                         .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(ui::LOG_TAG)))
+                        .hover(|s| {
+                            s.border_color(rgb(ui::LOG_TAG))
+                                .shadow(ui::shadow_btn_hover())
+                        })
+                        .active(|s| s.opacity(0.82))
                         .on_click(move |_, _, cx| {
                             let _ = weak_qq.update(cx, |me, cx| me.copy_qq_group(cx));
                         })
@@ -263,17 +271,36 @@ fn window_button(kind: WindowButton) -> impl IntoElement {
         WindowButton::Max => gpui::WindowControlArea::Max,
         WindowButton::Close => gpui::WindowControlArea::Close,
     };
+    let is_close = matches!(kind, WindowButton::Close);
     div()
         .id(SharedString::from(format!("wc-{label}")))
+        .group("wc-btn")
         .w(px(46.))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+        .when(is_close, |d| {
+            d.hover(|s| s.bg(ui::c(ui::DANGER)))
+                .active(|s| s.bg(ui::c(ui::DANGER_PRESSED)))
+        })
+        .when(!is_close, |d| {
+            d.hover(|s| s.bg(ui::ca(ui::WASH)))
+                .active(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+        })
         .window_control_area(area)
-        .child(Icon::new(icon).with_size(px(14.)).text_color(ui::c(ui::TEXT)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(ui::c(ui::TEXT))
+                .when(is_close, |d| {
+                    d.group_hover("wc-btn", |s| s.text_color(rgb(0xffffff)))
+                })
+                .child(Icon::new(icon).with_size(px(14.))),
+        )
 }
 
 /// 左栏：导航区 + 环境检测区 + 主题与外观。
@@ -302,8 +329,14 @@ pub fn render_rail(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoEleme
                 .items_center()
                 .gap(px(10.))
                 .cursor_pointer()
-                .when(active, |d| d.bg(ui::c(ui::BG_RAIL_SEL)))
-                .when(!active, |d| d.hover(|s| s.bg(ui::ca(ui::WASH))))
+                .when(active, |d| {
+                    d.bg(ui::c(ui::BG_RAIL_SEL))
+                        .shadow(ui::shadow_btn())
+                })
+                .when(!active, |d| {
+                    d.hover(|s| s.bg(ui::ca(ui::WASH)))
+                        .active(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+                })
                 .when(active, |d| {
                     d.child(
                         div()
@@ -424,6 +457,8 @@ pub fn render_rail(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoEleme
                 .border_color(ui::c(ui::BORDER_LINE))
                 .id("theme-toggle")
                 .cursor_pointer()
+                .hover(|s| s.bg(ui::ca(ui::WASH)))
+                .active(|s| s.bg(ui::ca(ui::WASH_STRONG)))
                 .on_click({
                     let me = cx.weak_entity();
                     move |_, _, cx| {
@@ -727,7 +762,13 @@ pub fn render_subtabs(
             crate::moments::leaf_tab_with_icon(subtab_icon(label), *label, on)
                 .id(SharedString::from(format!("subtab-{ix}")))
                 .cursor_pointer()
-                .when(!on, |d| d.hover(|s| s.text_color(ui::c(crate::moments::INK))))
+                .when(!on, |d| {
+                    d.hover(|s| {
+                        s.bg(ui::ca(ui::WASH))
+                            .text_color(ui::c(crate::moments::INK))
+                    })
+                    .active(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+                })
                 .on_click(move |_, _, cx| {
                     let _ = weak.update(cx, |me, cx| me.set_subtab(ix, cx));
                 }),

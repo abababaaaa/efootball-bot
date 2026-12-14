@@ -31,6 +31,7 @@ mod shell;
 mod pages;
 mod text_fields;
 mod logview;
+mod abnormal_stop;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -48,6 +49,7 @@ use gpui::component::scroll::ScrollableElement as _;
 use gpui::base::{h_flex, v_flex};
 use gpui::InteractiveElement as _;
 use gpui::StatefulInteractiveElement as _;
+use gpui::StyledImage as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement, ParentElement,
@@ -148,6 +150,23 @@ fn last_line(text: &str) -> String {
         .next_back()
         .unwrap_or("（无输出）")
         .to_string()
+}
+
+/// 手柄进程内代理引导/更新弹窗类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyGuideModal {
+    /// 首次运行或尚未投放代理文件。
+    Missing(ServerRegion),
+    /// 检测到旧版代理 DLL 或配置不匹配，需要立即更新。
+    Outdated(Vec<ServerRegion>),
+}
+
+/// 非正常结束弹窗的展示态（含缓存好的 GPUI 纹理，关闭时统一归入 `preview_image_stale` 释放）。
+struct AbnormalStopModalState {
+    report: abnormal_stop::AbnormalStopReport,
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    frame_size: Option<(u32, u32)>,
+    copied: bool,
 }
 
 struct ConsoleApp {
@@ -332,11 +351,12 @@ struct ConsoleApp {
     expanded_sections: std::collections::BTreeMap<String, bool>,
     /// 游戏内连接监控（优先 Npcap 抓包 + STUN RTT，未装自动回落系统连接表）。
     ingame_running: bool,
+    ingame_gen: u64,
     ingame_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ingame_snap: bot_sys::npcap::RichInGameUpdate,
     ingame_recent: Vec<bot_sys::npcap::MatchSummary>,
-    ingame_tx: std::sync::mpsc::Sender<bot_sys::npcap::RichInGameUpdate>,
-    ingame_rx: std::sync::mpsc::Receiver<bot_sys::npcap::RichInGameUpdate>,
+    ingame_tx: std::sync::mpsc::Sender<(u64, bot_sys::npcap::RichInGameUpdate)>,
+    ingame_rx: std::sync::mpsc::Receiver<(u64, bot_sys::npcap::RichInGameUpdate)>,
     /// 透明置顶悬浮窗（Pitch Tactical HUD）。
     hud_overlay: bot_sys::overlay::OverlayHost,
     /// 超宽屏与 MPO 优化状态。
@@ -442,8 +462,8 @@ struct ConsoleApp {
     hotkey: Option<bot_sys::hotkey::HotkeyListener>,
     /// 正在录制哪个热键：`None` = 没在录，`Some(false)` = 主热键，`Some(true)` = 恢复热键。
     hotkey_capture: Option<bool>,
-    /// 首次启动挂机但目标服未投放进程代理时的引导弹窗（自动跳转至「手柄后端」页）。
-    proxy_guide_modal: Option<ServerRegion>,
+    /// 手柄进程内代理引导/旧版更新弹窗。
+    proxy_guide_modal: Option<ProxyGuideModal>,
     /// 未检测到对应游戏进程等启动拦截提示弹窗（标题, 说明）。
     start_blocked_modal: Option<(String, String)>,
     /// 置顶栏 QQ 群号复制成功后的短暂提示截止时刻。
@@ -452,6 +472,13 @@ struct ConsoleApp {
     log_detail_modal: Option<logview::Line>,
     /// 右键单击右栏日志弹出的「复制菜单框」：(选中日志, 点击坐标)。
     log_context_menu: Option<(logview::Line, gpui::Point<gpui::Pixels>)>,
+    /// 非正常结束流程时弹出的「返回 Bot + 状态帧截图 + 简易判断」弹窗。
+    abnormal_stop_modal: Option<AbnormalStopModalState>,
+    /// 下一帧 render 时额外调一次 `window.activate_window()`，与 Win32 置顶双保险。
+    pending_activate_window: bool,
+
+    /// 退出收尾防重入标记（避免 `shutdown_and_exit` 与 `on_app_quit` 重复执行清理）。
+    exiting: bool,
 
     _quit_sub: Subscription,
 }
@@ -537,12 +564,11 @@ impl ConsoleApp {
         let settings = cx.new(|cx| SettingsPage::new(cfg, window, cx));
         let (diag_tx, diag_rx) = std::sync::mpsc::channel();
         let _quit_sub = cx.on_app_quit(|this, cx| {
-            this.persist_config(cx);
-            // 关窗口 / Alt+F4 走这条路。用户要求的「exe 关闭时必须关掉所有操作进程」
-            // 在这里落地：引擎同步收尾（含手柄恢复）→ 清接管状态 → 杀残留视觉服务。
-            // `on_app_quit` 是同步钩子，做重活会卡住退出动画，所以只做这几件快的。
-            this.engine.shutdown();
-            final_cleanup();
+            // 关窗口 / Alt+F4 / Quit 走这条路：
+            // 必须按确定性顺序同步收尾（先关 DWM 预览与预览抓帧线程 → 等待引擎线程释放
+            // WGC/虚拟手柄/窗口停靠/物理手柄/静音 → 最后兜底 final_cleanup），
+            // 绝不能未等引擎线程退出就让主进程直接 ExitProcess 撕裂 WGC/DXGI/手柄清理。
+            this.prepare_for_exit(cx);
             async {}
         });
 
@@ -637,6 +663,26 @@ impl ConsoleApp {
             &exe_dir, APP_VERSION, std::env::args().any(|a| a == bot_sys::applier::UPDATED_ARG),
         );
 
+        // 启动时检测已定位的游戏目录中是否存在旧版/不完整的代理 DLL（仅 XInputProxy 后端）：
+        // 若存在，立即排队弹出更新提示框（若同时展示了新版本更新日志，等其关闭后顺次弹出）。
+        let startup_outdated =
+            if settings.read_with(cx, |s, _| s.cfg.Pad.Backend)
+                == bot_core::config::PadBackendKind::XInputProxy
+            {
+                let regions = detect_outdated_proxy_regions();
+                if !regions.is_empty() {
+                    let names = format_region_list(&regions);
+                    boot.push(format!(
+                        "[Warn] 检测到 {names} 游戏目录中存在旧版手柄代理 DLL，请尽快点击「立即更新代理文件」升级至最新版"
+                    ));
+                    Some(ProxyGuideModal::Outdated(regions))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         Self {
             mode,
             sub_tabs,
@@ -688,6 +734,7 @@ impl ConsoleApp {
             net_sort_asc: true,
             expanded_sections: std::collections::BTreeMap::new(),
             ingame_running: false,
+            ingame_gen: 0,
             ingame_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingame_snap: bot_sys::npcap::RichInGameUpdate::default(),
             ingame_recent: Vec::new(),
@@ -766,11 +813,14 @@ impl ConsoleApp {
             },
             hotkey,
             hotkey_capture: None,
-            proxy_guide_modal: None,
+            proxy_guide_modal: startup_outdated,
             start_blocked_modal: None,
             qq_copied_until: None,
             log_detail_modal: None,
             log_context_menu: None,
+            abnormal_stop_modal: None,
+            pending_activate_window: false,
+            exiting: false,
             _quit_sub,
         }
     }
@@ -869,10 +919,10 @@ impl ConsoleApp {
         };
 
         // 优先检测对应服的进程内代理是否正确投放（默认/推荐后端为 XInputProxy）：
-        // 若未投放，阻止启动并弹窗「首次运行需添加进程代理文件」，直接跳转至「手柄后端」页。
+        // 若检测到旧版 DLL/损坏配置，弹窗要求更新；若未投放，弹窗「首次运行需添加进程代理文件」。
         let pre_cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
         if pre_cfg.Pad.Backend == bot_core::config::PadBackendKind::XInputProxy {
-            let (proxy_ok, _) = check_server_proxy(target_meta.server);
+            let (proxy_ok, dir) = check_server_proxy(target_meta.server);
             if !proxy_ok {
                 self.env = probe_env();
                 let srv = if target_meta.server == ServerRegion::Cn {
@@ -880,11 +930,24 @@ impl ConsoleApp {
                 } else {
                     "国际服"
                 };
-                self.log(format!(
-                    "[Warn] 启动前检测：{srv}尚未投放进程内代理文件（xinput1_3.dll / xinput1_4.dll），已自动跳转至「设置 → 手柄与输入」"
-                ));
-                self.goto_settings_tab(2, cx);
-                self.proxy_guide_modal = Some(target_meta.server);
+                let p = bot_sys::gamepath::profile(target_meta.server != ServerRegion::Cn);
+                let is_outdated = dir
+                    .as_deref()
+                    .is_some_and(|d| bot_sys::proxy::inspect_proxy(d, p.game_exe_name).needs_update());
+                if is_outdated {
+                    self.log(format!(
+                        "[Warn] 启动前检测：{srv}游戏目录中的代理文件为旧版本或配置不匹配，已弹窗提示更新并跳转至「设置 → 手柄与输入」"
+                    ));
+                    self.goto_settings_tab(2, cx);
+                    self.proxy_guide_modal =
+                        Some(ProxyGuideModal::Outdated(vec![target_meta.server]));
+                } else {
+                    self.log(format!(
+                        "[Warn] 启动前检测：{srv}尚未投放进程内代理文件（xinput1_3.dll / xinput1_4.dll），已自动跳转至「设置 → 手柄与输入」"
+                    ));
+                    self.goto_settings_tab(2, cx);
+                    self.proxy_guide_modal = Some(ProxyGuideModal::Missing(target_meta.server));
+                }
                 cx.notify();
                 return;
             }
@@ -1260,14 +1323,18 @@ impl ConsoleApp {
             self.net_done = true;
             changed = true;
         }
-        // 游戏内连接监控的 1Hz Npcap / 回落快照。
-        while let Ok(mut snap) = self.ingame_rx.try_recv() {
+        // 游戏内连接监控的 1Hz Npcap / 回落快照（按会话世代号隔离，避免启停竞态覆盖）。
+        while let Ok((gen_id, mut snap)) = self.ingame_rx.try_recv() {
             if let Some(summary) = snap.new_match_summary.take() {
                 self.log(format!("[Info] [本场网络] {}", summary.line));
                 self.ingame_recent.insert(0, summary);
                 if self.ingame_recent.len() > 10 {
                     self.ingame_recent.truncate(10);
                 }
+                changed = true;
+            }
+            if !self.ingame_running || gen_id != self.ingame_gen {
+                continue;
             }
             self.hud_overlay.update(bot_sys::overlay::HudSnapshot {
                 delay_ms: snap.delay_ms,
@@ -1431,6 +1498,7 @@ impl ConsoleApp {
             } else if msg.is_ev(ev::EXITED) {
                 self.close_preview(None);
                 let reason = msg.Text.clone().unwrap_or_else(|| "未知原因".into());
+                let abnormal_report = self.engine.take_abnormal_stop();
                 let _ = self.runtime.stop();
                 self.log(format!("引擎退出：{reason}"));
                 self.engine.shutdown();
@@ -1438,8 +1506,13 @@ impl ConsoleApp {
                     self.env.game_found = false;
                     self.game_hwnd = 0;
                 }
+                let is_abnormal = abnormal_report.is_some();
+                if let Some(report) = abnormal_report {
+                    self.show_abnormal_stop_modal(report);
+                }
                 let cfg_done = self.cfg(cx);
-                let clean_finish = !reason.contains("失败")
+                let clean_finish = !is_abnormal
+                    && !reason.contains("失败")
                     && !reason.contains("PAD_TAKEOVER_BLOCKED")
                     && !reason.contains("游戏窗口已关闭")
                     && !reason.contains("[流程循环停机]");
@@ -1474,6 +1547,12 @@ impl ConsoleApp {
                     return;
                 }
             }
+        }
+
+        // 兜底消费：防止异常报告在事件之外到达而漏弹
+        if let Some(report) = self.engine.take_abnormal_stop() {
+            self.show_abnormal_stop_modal(report);
+            changed = true;
         }
 
         if changed {
@@ -1558,6 +1637,39 @@ fn check_server_proxy(region: ServerRegion) -> (bool, Option<PathBuf>) {
         }
         None => (false, None),
     }
+}
+
+fn detect_outdated_proxy_regions() -> Vec<ServerRegion> {
+    let mut out = Vec::new();
+    for region in [ServerRegion::Cn, ServerRegion::Intl] {
+        let intl = region != ServerRegion::Cn;
+        let p = bot_sys::gamepath::profile(intl);
+        let dir = bot_sys::gamepath::game_bin_dir(p).or_else(|| {
+            bot_sys::gamepath::locate_game_exe(p, None)
+                .and_then(|e| e.parent().map(|x| x.to_path_buf()))
+        });
+        if let Some(d) = dir {
+            if bot_sys::proxy::inspect_proxy(&d, p.game_exe_name).needs_update() {
+                out.push(region);
+            }
+        }
+    }
+    out
+}
+
+fn format_region_list(regions: &[ServerRegion]) -> String {
+    let mut names = Vec::new();
+    for &r in regions {
+        let s = if r == ServerRegion::Cn {
+            "国服"
+        } else {
+            "国际服"
+        };
+        if !names.contains(&s) {
+            names.push(s);
+        }
+    }
+    names.join(" / ")
 }
 
 /// 根据目标目录里实际存在的游戏 exe 决定 `TargetProcess`（杜绝切错服签导致写错 TargetId）。
@@ -2616,24 +2728,48 @@ impl ConsoleApp {
         });
     }
 
-    /// 走正常退出流程：存配置 → 停引擎 → 收预览 → 让 gpui 退出。
-    ///
-    /// 为什么不能直接 `std::process::exit`：引擎线程退出时会 `restore_all` 把手柄
-    /// 接管还原，硬退会让物理手柄永久停留在「被禁用」状态。
-    pub(crate) fn shutdown_and_exit(&mut self, cx: &mut Context<Self>) {
-        self.log("[Info] 新版本已就位，正在退出以便接管…");
+    /// 统一且幂等的退出收尾链路（`on_app_quit` 与 `shutdown_and_exit` 共用）：
+    /// 返回 `true` 表示本次调用首次执行了退出收尾；若已在退出中则返回 `false`。
+    /// 1) 保存配置；
+    /// 2) 立刻注销 DWM 预览缩略图并停止/join 预览抓帧线程（确保 UI 侧不再持有游戏 HWND 捕获/合成引用）；
+    /// 3) 同步等待引擎线程完成确定性收尾（drop WGC/虚拟手柄 → 80ms 缓冲 → 停靠还原 → 恢复物理手柄 → 恢复静音）；
+    /// 4) 最后执行 `final_cleanup()` 兜底（若引擎超时未退则跳过可能与活跃 WGC 竞态的窗口还原）。
+    pub(crate) fn prepare_for_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.exiting {
+            return false;
+        }
+        self.exiting = true;
         self.persist_config(cx);
-        self.engine.shutdown();
+        self.close_preview(None);
+        // 即使 preview_on 为 false，也无条件确保 DWM 缩略图与预览抓帧线程彻底释放。
+        self.dwm.detach();
         if let Some(mut cap) = self.preview_cap.take() {
             cap.stop();
         }
-        // 给引擎线程 1.5 秒收尾（恢复手柄），然后退。用户看到的是「正在退出」。
+        let engine_stopped = self
+            .engine
+            .shutdown_and_wait(std::time::Duration::from_secs(3));
+        final_cleanup_with(engine_stopped);
+        true
+    }
+
+    /// 走正常退出流程：先按确定性顺序同步完成收尾，再通知 gpui 退出。
+    pub(crate) fn shutdown_and_exit(&mut self, cx: &mut Context<Self>) {
+        if self.exiting {
+            return;
+        }
+        self.log("[Info] 正在安全收尾并退出…");
+        if !self.prepare_for_exit(cx) {
+            return;
+        }
+        cx.notify();
+        cx.quit();
+        // 兜底：若 gpui 事件循环异常未能在 2 秒内结束，因 `prepare_for_exit` 已完成清理，
+        // 此时再退出不会撕裂引擎线程。
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            final_cleanup();
+            std::thread::sleep(std::time::Duration::from_secs(2));
             std::process::exit(0);
         });
-        cx.notify();
     }
 
     /// 「镜像测速」：并发探所有镜像 + 直连，结果按耗时排序写日志。
@@ -3007,6 +3143,19 @@ impl ConsoleApp {
         let label = what.to_string();
         let shown = target.display().to_string();
         self.shell_bg("打开目录", move || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+                if std::process::Command::new("explorer.exe")
+                    .arg(&target)
+                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(format!("已打开 {label}：{shown}"));
+                }
+            }
             std::process::Command::new("explorer.exe")
                 .arg(&target)
                 .spawn()
@@ -3045,6 +3194,52 @@ impl ConsoleApp {
             self.preview_image_stale.push(old);
         }
         self.preview = Some(frame);
+    }
+
+    /// 展示非正常结束弹窗，并将 Bot 主窗口从最小化/后台拉回前台。
+    fn show_abnormal_stop_modal(&mut self, mut report: abnormal_stop::AbnormalStopReport) {
+        let frame_size = report.frame.as_ref().map(|(_, w, h)| (*w, *h));
+        let image = report.frame.take().and_then(|(bgra, width, height)| {
+            let pf = right_panel::PreviewFrame {
+                width,
+                height,
+                bgra,
+            };
+            right_panel::preview_to_image(&pf)
+        });
+        if let Some(old_modal) = self.abnormal_stop_modal.take() {
+            if let Some(old_img) = old_modal.image {
+                self.preview_image_stale.push(old_img);
+            }
+        }
+        if let Some(p) = &report.saved_png {
+            self.log_at(
+                bot_sys::LogLevel::Warn,
+                &format!(
+                    "非正常结束已截取现场状态帧：{}（简易判断：{}）",
+                    p.display(),
+                    report.diagnosis.category
+                ),
+            );
+        }
+        self.abnormal_stop_modal = Some(AbnormalStopModalState {
+            report,
+            image,
+            frame_size,
+            copied: false,
+        });
+        // 返回 Bot：拉起并前置当前进程主窗口，同时标记在下一帧 render 再调用 GPUI activate_window
+        let _ = bot_sys::bring_current_process_window_to_front();
+        self.pending_activate_window = true;
+    }
+
+    /// 关闭非正常结束弹窗并登记释放其 GPUI sprite atlas 纹理。
+    fn close_abnormal_stop_modal(&mut self) {
+        if let Some(old_modal) = self.abnormal_stop_modal.take() {
+            if let Some(old_img) = old_modal.image {
+                self.preview_image_stale.push(old_img);
+            }
+        }
     }
 
     /// 清掉预览图（关预览 / 切到 DWM 接管时）。
@@ -4828,18 +5023,26 @@ pub fn default_on(key: &str) -> bool {
             self.ingame_stop
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.ingame_running = false;
+            self.ingame_snap = bot_sys::npcap::RichInGameUpdate::default();
+            self.hud_overlay.update(bot_sys::overlay::HudSnapshot::default());
             self.hud_overlay.hide();
             self.log("[Info] [游戏内监控] 已停止实时监控并隐藏悬浮窗");
             cx.notify();
             return;
         }
+        self.ingame_gen = self.ingame_gen.wrapping_add(1);
+        let gen_id = self.ingame_gen;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.ingame_stop = stop.clone();
         self.ingame_running = true;
+        self.ingame_snap = bot_sys::npcap::RichInGameUpdate {
+            state: "正在初始化监控网卡…".to_string(),
+            ..Default::default()
+        };
         let tx = self.ingame_tx.clone();
         let has_npcap = bot_sys::npcap::is_npcap_available();
         self.log(if has_npcap {
-            "[Success] [游戏内监控] 已启动 Npcap 抓包监控（支持 STUN RTT / 包率 / 对局评级）"
+            "[Info] [游戏内监控] 检测到 Npcap DLL，正在打开默认路由网卡与加速隧道网卡…"
         } else {
             "[Info] [游戏内监控] 未检测到 Npcap，已启动系统连接表回落监控"
         });
@@ -4847,7 +5050,7 @@ pub fn default_on(key: &str) -> bool {
         self.hud_overlay.show();
         std::thread::spawn(move || {
             bot_sys::npcap::run_monitor_loop(stop, move |upd| {
-                let _ = tx.send(upd);
+                let _ = tx.send((gen_id, upd));
             });
         });
         cx.notify();
@@ -5019,7 +5222,7 @@ pub fn default_on(key: &str) -> bool {
                 if bot_sys::proxy::has_proxy_for(&d, p.game_exe_name) {
                     format!("{label}: 已定位 · 代理已投放（{}）", d.display())
                 } else if bot_sys::proxy::has_proxy(&d) {
-                    format!("{label}: 已定位 · 代理配置不匹配，请重新投放（{}）", d.display())
+                    format!("{label}: 已定位 · 代理版本需更新或配置不匹配，请重新投放（{}）", d.display())
                 } else {
                     format!("{label}: 已定位 · 未投放代理（{}）", d.display())
                 }
@@ -5500,6 +5703,10 @@ impl Render for ConsoleApp {
         // `preview_image_stale` 里，到这里统一 `drop_image`。少这一步，
         // atlas 里每帧留一份整帧纹理 —— 挂机越久显存越满、整机越卡。
         self.flush_stale_preview_images(window);
+        if self.pending_activate_window {
+            self.pending_activate_window = false;
+            window.activate();
+        }
         let mode = self.mode;
 
         // 中栏内容由 NavMode 决定（正式版：10 个页面各有自己的面板）
@@ -5581,90 +5788,117 @@ impl Render for ConsoleApp {
             ),
         };
 
-        // 外壳：顶栏横跨整个窗口，下面才是三列；外层 relative 承载引导弹窗遮罩
-        let modal = self.proxy_guide_modal.map(|region| {
-            let srv = if region == ServerRegion::Cn {
-                "国服"
-            } else {
-                "国际服"
-            };
-            let weak_deploy = cx.weak_entity();
-            let weak_close = cx.weak_entity();
-            div()
-                .id("proxy-guide-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(gpui::rgba(0x000000b8))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    v_flex()
-                        .w(px(480.))
-                        .max_w(px(520.))
-                        .p(px(20.))
-                        .gap(px(12.))
-                        .rounded(px(ui::R_LG))
-                        .bg(ui::c(ui::BG_CARD))
-                        .border_1()
-                        .border_color(ui::c(ui::WARN))
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(ui::tag_pill("首次运行引导", ui::Tone::Warn))
-                                .child(
-                                    div()
-                                        .text_size(px(16.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(ui::c(ui::TEXT_STRONG))
-                                        .child("首次运行需添加进程代理文件"),
-                                ),
-                        )
-                        .child(ui::callout_box(
-                            "检测结果",
-                            ui::Tone::Danger,
+        // 外壳：顶栏横跨整个窗口，下面才是三列；外层 relative 承载引导/更新弹窗遮罩。
+        // 若正在展示「新版本更新内容」弹窗，待其关闭后再顺次显示代理更新弹窗，避免双层遮罩重叠。
+        let modal = (!self.update_dialog)
+            .then(|| self.proxy_guide_modal.clone())
+            .flatten()
+            .map(|kind| {
+                let (tag, title, headline, detail, tip, secondary_label, primary_label) = match kind
+                {
+                    ProxyGuideModal::Missing(region) => {
+                        let srv = if region == ServerRegion::Cn {
+                            "国服"
+                        } else {
+                            "国际服"
+                        };
+                        (
+                            "首次运行引导",
+                            "首次运行需添加进程代理文件",
                             format!("{srv}尚未投放进程内代理（xinput1_3.dll / xinput1_4.dll）"),
                             "已为你自动跳转至「设置 → 手柄与输入」页面。首次使用时请点击下方「立即投放代理」或页面中的「投放代理到游戏目录」，当状态显示为「代理已投放」即为正常。",
-                        ))
-                        .child(ui::tip_row(
-                            "操作提示",
-                            ui::Tone::Info,
                             "若游戏已在运行，投放完成后请重启一次游戏让代理 DLL 生效；若未自动定位到游戏目录，可点「手动选择目录...」指定 Binaries\\Win64。",
-                        ))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .mt(px(4.))
-                                .gap(px(10.))
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("proxy-modal-stay")
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            let _ = weak_close.update(cx, |me, cx| {
-                                                me.proxy_guide_modal = None;
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(ui::btn_outline("留在手柄后端页")),
-                                )
-                                .child(
-                                    div()
-                                        .id("proxy-modal-deploy")
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            let _ = weak_deploy.update(cx, |me, cx| {
-                                                me.proxy_guide_modal = None;
-                                                me.pad_deploy_proxy(None, cx);
-                                            });
-                                        })
-                                        .child(ui::btn_primary("立即投放代理到游戏目录")),
-                                ),
-                        ),
-                )
-        });
+                            "留在手柄后端页",
+                            "立即投放代理到游戏目录",
+                        )
+                    }
+                    ProxyGuideModal::Outdated(ref regions) => {
+                        let srv = format_region_list(regions);
+                        (
+                            "代理组件更新",
+                            "检测到旧版手柄代理 DLL，需要更新",
+                            format!("{srv}游戏目录中的代理文件（xinput1_3.dll / xinput1_4.dll）为旧版本或配置不匹配"),
+                            "旧版代理在关闭挂机后可能导致物理手柄无法占用 slot0 接管游戏控制权。请点击下方「立即更新代理文件」，将游戏目录中的代理组件覆盖升级为最新版。",
+                            "若游戏正在运行，更新完成后请重启一次游戏，新版代理 DLL 才会生效。",
+                            "稍后再说",
+                            "立即更新代理文件",
+                        )
+                    }
+                };
+                let weak_deploy = cx.weak_entity();
+                let weak_close = cx.weak_entity();
+                div()
+                    .id("proxy-guide-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x000000b8))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .w(px(480.))
+                            .max_w(px(520.))
+                            .p(px(20.))
+                            .gap(px(12.))
+                            .rounded(px(ui::R_LG))
+                            .bg(ui::c(ui::BG_CARD))
+                            .border_1()
+                            .border_color(ui::c(ui::WARN))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(ui::tag_pill(tag, ui::Tone::Warn))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ui::c(ui::TEXT_STRONG))
+                                            .child(title),
+                                    ),
+                            )
+                            .child(ui::callout_box(
+                                "检测结果",
+                                ui::Tone::Danger,
+                                headline,
+                                detail,
+                            ))
+                            .child(ui::tip_row("操作提示", ui::Tone::Info, tip))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .mt(px(4.))
+                                    .gap(px(10.))
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .id("proxy-modal-stay")
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak_close.update(cx, |me, cx| {
+                                                    me.proxy_guide_modal = None;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(ui::btn_outline(secondary_label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("proxy-modal-deploy")
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak_deploy.update(cx, |me, cx| {
+                                                    me.proxy_guide_modal = None;
+                                                    me.goto_settings_tab(2, cx);
+                                                    me.pad_deploy_proxy(None, cx);
+                                                });
+                                            })
+                                            .child(ui::btn_primary(primary_label)),
+                                    ),
+                            ),
+                    )
+            });
 
         let start_blocked_overlay = self.start_blocked_modal.clone().map(|(title, detail)| {
             let weak_bg = cx.weak_entity();
@@ -5844,6 +6078,267 @@ impl Render for ConsoleApp {
                 )
         });
 
+        let abnormal_stop_overlay = self.abnormal_stop_modal.as_ref().map(|state| {
+            let weak_bg = cx.weak_entity();
+            let weak_close = cx.weak_entity();
+            let weak_copy = cx.weak_entity();
+            let weak_open = cx.weak_entity();
+            let report = &state.report;
+            let tone = match report.diagnosis.severity {
+                abnormal_stop::DiagnosisSeverity::Danger => ui::Tone::Danger,
+                abnormal_stop::DiagnosisSeverity::Warn => ui::Tone::Warn,
+            };
+            let border_color = match report.diagnosis.severity {
+                abnormal_stop::DiagnosisSeverity::Danger => ui::c(ui::DANGER),
+                abnormal_stop::DiagnosisSeverity::Warn => ui::c(ui::WARN),
+            };
+            let img_src = state
+                .image
+                .as_ref()
+                .map(|arc| gpui::ImageSource::Render(arc.clone()));
+            let frame_meta = match (state.frame_size, &report.saved_png) {
+                (Some((w, h)), Some(p)) => format!("{w}×{h} · 已保存至 {}", p.display()),
+                (Some((w, h)), None) => format!("{w}×{h} · 内存状态帧"),
+                (None, _) => "未采集到有效游戏画面（例如窗口已关闭或尚未抓到首帧）".to_string(),
+            };
+            let copy_text = report.format_summary();
+            let copy_label = if state.copied {
+                "已复制摘要 ✓"
+            } else {
+                "复制诊断摘要"
+            };
+            let saved_dir = report
+                .saved_png
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let screen_meta = format!(
+                "{}（OCR {} 词{}）",
+                report.screen_label,
+                report.ocr_words,
+                if report.blind { " · 全黑帧" } else { "" }
+            );
+            let evidence_text = report.evidence.trim().to_string();
+            let hints = report.diagnosis.hints.clone();
+
+            div()
+                .id("abnormal-stop-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x000000c2))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_bg.update(cx, |me, cx| {
+                        me.close_abnormal_stop_modal();
+                        cx.notify();
+                    });
+                })
+                .child(
+                    v_flex()
+                        .id("abnormal-stop-card")
+                        .w(px(620.))
+                        .max_w(px(680.))
+                        .max_h(px(700.))
+                        .p(px(20.))
+                        .gap(px(12.))
+                        .rounded(px(ui::R_LG))
+                        .bg(ui::c(ui::BG_CARD))
+                        .border_1()
+                        .border_color(border_color)
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // 顶栏：标签 + 标题 + 时间/模块信息
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(ui::tag_pill(report.diagnosis.category.clone(), tone))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::c(ui::TEXT_STRONG))
+                                        .child("流程非正常结束 · 现场状态"),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(ui::c(ui::TEXT_MUTED))
+                                        .child(format!(
+                                            "{} · {}（{}场）",
+                                            report.timestamp,
+                                            report.module_name,
+                                            report.matches_done
+                                        )),
+                                ),
+                        )
+                        // 中部可滚动区：截图 + 简易判断 + 建议
+                        .child(
+                            v_flex()
+                                .id("abnormal-stop-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .gap(px(10.))
+                                // 游戏状态帧截图预览
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(260.))
+                                                .rounded(px(ui::R_MD))
+                                                .bg(ui::c(ui::BG_APP))
+                                                .border_1()
+                                                .border_color(ui::c(ui::BORDER_CARD))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .map(|box_el| match img_src {
+                                                    Some(src) => box_el.child(
+                                                        gpui::img(src)
+                                                            .w_full()
+                                                            .h_full()
+                                                            .object_fit(gpui::ObjectFit::Contain),
+                                                    ),
+                                                    None => box_el.child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .text_color(ui::c(ui::TEXT_MUTED))
+                                                            .child("暂无可展示的游戏状态帧截图"),
+                                                    ),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(ui::c(ui::TEXT_MUTED))
+                                                .child(frame_meta),
+                                        ),
+                                )
+                                // 简易判断 Callout
+                                .child(ui::callout_box(
+                                    "简易判断",
+                                    tone,
+                                    report.diagnosis.summary.clone(),
+                                    format!("结束原因：{}", report.reason),
+                                ))
+                                // 当时画面与识别依据
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .p(px(10.))
+                                        .gap(px(4.))
+                                        .rounded(px(ui::R_MD))
+                                        .bg(ui::c(ui::BG_APP))
+                                        .border_1()
+                                        .border_color(ui::c(ui::BORDER_CARD))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(ui::c(ui::TEXT_STRONG))
+                                                .child(format!("当时识别画面：{screen_meta}")),
+                                        )
+                                        .when(!evidence_text.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(ui::c(ui::TEXT_MUTED))
+                                                    .child(format!("识别依据：{evidence_text}")),
+                                            )
+                                        }),
+                                )
+                                // 排查建议
+                                .when(!hints.is_empty(), |el| {
+                                    el.child(
+                                        v_flex()
+                                            .w_full()
+                                            .p(px(10.))
+                                            .gap(px(4.))
+                                            .rounded(px(ui::R_MD))
+                                            .bg(ui::c(ui::BG_APP))
+                                            .border_1()
+                                            .border_color(ui::c(ui::BORDER_CARD))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ui::c(ui::TEXT_STRONG))
+                                                    .child("排查建议"),
+                                            )
+                                            .children(hints.into_iter().enumerate().map(|(i, h)| {
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(ui::c(ui::TEXT_MUTED))
+                                                    .child(format!("{}. {h}", i + 1))
+                                            })),
+                                    )
+                                }),
+                        )
+                        // 底部操作按钮
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt(px(4.))
+                                .gap(px(8.))
+                                .justify_end()
+                                .when_some(saved_dir, |el, dir| {
+                                    el.child(
+                                        div()
+                                            .id("abnormal-stop-open-dir")
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let dir_clone = dir.clone();
+                                                let _ = weak_open.update(cx, |me, _| {
+                                                    if let Err(e) = bot_sys::shell::open_dir(&dir_clone) {
+                                                        me.log_at(
+                                                            bot_sys::LogLevel::Warn,
+                                                            &format!("打开截图目录失败：{e}"),
+                                                        );
+                                                    }
+                                                });
+                                            })
+                                            .child(ui::btn_outline("打开截图目录")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("abnormal-stop-copy")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            let _ = weak_copy.update(cx, |me, cx| {
+                                                if let Some(m) = me.abnormal_stop_modal.as_mut() {
+                                                    m.copied = true;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_outline(copy_label)),
+                                )
+                                .child(
+                                    div()
+                                        .id("abnormal-stop-ok")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_close.update(cx, |me, cx| {
+                                                me.close_abnormal_stop_modal();
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_primary("我知道了")),
+                                ),
+                        ),
+                )
+        });
+
         let log_ctx_overlay = self.log_context_menu.clone().map(|(line, pos)| {
             let weak_dismiss = cx.weak_entity();
             let weak_copy_one = cx.weak_entity();
@@ -5998,6 +6493,7 @@ impl Render for ConsoleApp {
             .when_some(modal, |this, m| this.child(m))
             .when_some(start_blocked_overlay, |this, m| this.child(m))
             .when_some(log_detail_overlay, |this, m| this.child(m))
+            .when_some(abnormal_stop_overlay, |this, m| this.child(m))
             .when_some(log_ctx_overlay, |this, m| this.child(m))
             .when(self.update_dialog, |root| root.child(shell::update_dialog(self, cx)))
     }
@@ -6285,6 +6781,10 @@ fn install_panic_hook() {
 /// 3. **收掉残留的视觉服务**。作业对象会兜住它，但那是内核行为，用户看不见；
 ///    这里主动杀一次，好让日志和现实一致。
 pub(crate) fn final_cleanup() {
+    final_cleanup_with(true);
+}
+
+fn final_cleanup_with(engine_stopped: bool) {
     let _ = bot_input::proxy::clear_takeover_default();
 
     let exe_dir = std::env::current_exe()
@@ -6318,6 +6818,15 @@ pub(crate) fn final_cleanup() {
 
     // 兜底恢复游戏音频（若用户开启了挂机静音后直接关闭窗口）
     let _ = bot_sys::audio::apply_game_mute(false);
+
+    // 兜底还原停靠窗口：仅在引擎线程已确认退出时执行，避免与仍在运行中的 WGC 并发改写窗口样式。
+    if engine_stopped {
+        let beta_dir = bot_core::config::AppConfig::beta_data_dir(&exe_dir);
+        let _ = bot_sys::park::try_restore_from_record(&beta_dir);
+        let _ = bot_sys::park::try_restore_from_record(&exe_dir);
+    } else {
+        eprintln!("[cleanup] 引擎线程退出超时，跳过并发窗口还原（下次启动自动按停靠记录兜底）");
+    }
 }
 
 /// 控制台类入口（跑完就 `exit`，不出界面）。
@@ -6411,20 +6920,13 @@ fn main() {
         std::process::exit(0);
     }
 
-    // ---- 进程守护（在自提权之后，见上面的事故说明）----
+    // ---- 进程守护（分离式作业，绝不绑定 Ebot-r 自身）----
     //
-    // 用户要求（2026-12-01）：「挂机软件 exe 关闭时必须关闭所有操作进程，
-    // 无论是闪退还是主动关闭」。做法是 Windows 作业对象 + KILL_ON_JOB_CLOSE：
-    // 本进程 join 一个作业，之后 spawn 的 vision-svc.exe 自动成为成员；
-    // 本进程无论以何种方式消失（正常退、任务管理器结束、panic abort、蓝屏前的
-    // 强制终止），内核都会把作业里的所有进程一起收掉。
-    //
-    // 为什么不能只靠 `Drop`：release 是 `panic = "abort"`，panic 之后
-    // `__fastfail(7)`，所有析构都不跑；任务管理器「结束任务」也不跑。
-    // 之前的实现只有 `VisionClient::drop → kill()`，这两条路都漏。
-    //
-    // 失败不拦流程：极少数被更强沙箱/降权环境下 CreateJobObject 会失败，
-    // 那种情况下还有 `orphan` 的启动清理与 panic hook 里的状态复位兜着。
+    // 视觉引擎已内置于进程内，不再依赖外部 `vision-svc.exe`；若仍将本进程自身放进
+    // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业，由本程序拉起的游戏 / Steam / Settings.exe
+    // 会自动继承作业身份，导致关闭挂机软件时 Windows 内核直接强杀游戏（100% 闪退）。
+    // `ensure_installed()` 现改为创建分离式作业（`JobGuard::create_detached`），仅在将来
+    // 明确需要托管私有辅助子进程时通过 `jobguard::assign(pid)` 单独绑定。
     if let Err(e) = bot_sys::jobguard::ensure_installed() {
         eprintln!("[warn] 进程守护未安装：{e}");
     }

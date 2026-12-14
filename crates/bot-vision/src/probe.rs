@@ -48,6 +48,8 @@ pub struct ProbeResult {
     pub lineup_panels: bool,
     pub broadcast_score: bool,
     pub campaign_next: bool,
+    /// 右上角粉红描边黑色跳过胶囊 `[≡ ▶]`（国际服新引擎比赛过场/回放特征）。
+    pub top_right_skip_capsule: bool,
 }
 
 #[inline]
@@ -376,6 +378,36 @@ fn broadcast_score(frame: &[u8], w: u32, h: u32) -> bool {
         || (row(23).0 >= 17 && row(26).0 >= 17 && row(30).1 >= 7 && row(19).1 >= 7)
 }
 
+/// 检测右上角粉红描边黑色跳过胶囊 `[≡ ▶]`（`x ∈ [0.840, 0.975], y ∈ [0.035, 0.120]`）。
+///
+/// 国际服新引擎比赛过场/回放/庆祝镜头特征，耗时 < 0.1ms，不依赖 OCR。
+pub fn has_top_right_skip_capsule(bgra: &[u8], w: u32, h: u32) -> bool {
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return false;
+    }
+    let x0 = ((w as f64 * 0.840) as u32).min(w);
+    let x1 = ((w as f64 * 0.975) as u32).min(w);
+    let y0 = ((h as f64 * 0.035) as u32).min(h);
+    let y1 = ((h as f64 * 0.120) as u32).min(h);
+    let mut pink = 0u32;
+    for y in y0..y1 {
+        let row = (y * w) as usize * 4;
+        for x in x0..x1 {
+            let idx = row + (x as usize) * 4;
+            let b = bgra[idx] as i32;
+            let g = bgra[idx + 1] as i32;
+            let r = bgra[idx + 2] as i32;
+            if r > 175 && b > 75 && g < 80 && r - g > 110 {
+                pink += 1;
+                if pink >= 25 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 一次性算完所有探针（保留旧签名兼容）。
 pub fn probe_all(bgra: &[u8], w: u32, h: u32) -> ProbeResult {
     let c = corner_has_content(bgra, w, h);
@@ -393,6 +425,7 @@ pub fn probe_all(bgra: &[u8], w: u32, h: u32) -> ProbeResult {
         broadcast_score: broadcast_score(bgra, w, h),
         campaign_next: campaign_next(bgra, w, h),
         has_center_dialog_panel: has_center_dialog_panel(bgra, w, h, mask_dark),
+        top_right_skip_capsule: has_top_right_skip_capsule(bgra, w, h),
     }
 }
 

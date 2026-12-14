@@ -441,6 +441,16 @@ impl WeeklyEvent {
                 ]) {
                     self.info(format!("{context}：{note}"));
                     self.begin_one(ActionKind::Confirm, 2400)
+                } else if let Some(hit) =
+                    bot_vision::quick::quick_advance_for(Some(ctx.ocr), ctx.frame, false)
+                {
+                    self.info(format!("{context}：{}（{}）", hit.reason, hit.note));
+                    self.begin_one(ActionKind::Confirm, 1200)
+                } else if ctx.ocr.contains_any(&["查看经验值", "经验值"])
+                    && !ctx.ocr.contains_any(&["使用物品", "购买", "消耗"])
+                {
+                    self.info(format!("{context}：赛后经验值升级页 → 按 A 下一步"));
+                    self.begin_one(ActionKind::Confirm, 1200)
                 } else {
                     self.info(format!("{context}：暂不按键等一拍重判（{note}）"));
                     self.wait(1200)

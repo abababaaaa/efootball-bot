@@ -23,7 +23,7 @@
 //! ```
 
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,10 +80,16 @@ pub struct LocalEngine {
     log: Vec<String>,
     /// 引擎线程是否还活着（用于检测崩溃）。
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 引擎线程句柄（用于退出时确定性等待安全收尾）。
+    worker: Option<thread::JoinHandle<()>>,
+    /// 引擎线程退出通知信号（配合超时等待，避免进程硬退撕裂 WGC/手柄/停靠清理）。
+    done: Arc<(Mutex<bool>, Condvar)>,
     /// 每帧统计（供 UI 显示）。
     last_stats: EngineStats,
     /// 最新预览帧槽位：引擎线程写，GUI 线程取。
     frame_slot: Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>,
+    /// 非正常结束时的现场快照与简易判断槽位：引擎线程写，GUI 线程取走并弹窗。
+    abnormal_stop_slot: Arc<Mutex<Option<crate::abnormal_stop::AbnormalStopReport>>>,
 }
 
 impl LocalEngine {
@@ -96,8 +102,11 @@ impl LocalEngine {
             tx_evt,
             log: Vec::new(),
             alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            worker: None,
+            done: Arc::new((Mutex::new(true), Condvar::new())),
             last_stats: EngineStats::default(),
             frame_slot: Arc::new(Mutex::new(None)),
+            abnormal_stop_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -125,13 +134,27 @@ impl LocalEngine {
             self.log.push("引擎已在运行".into());
             return true;
         }
+        // 若上一轮引擎线程仍在收尾，先等它退出再启动新线程；超时则拒绝重入，
+        // 杜绝两个引擎线程并发争抢 WGC / 手柄 / 停靠窗口。
+        if self.worker.is_some() && !self.shutdown_and_wait(Duration::from_secs(2)) {
+            self.log
+                .push("上一轮引擎线程仍在收尾，暂时无法重新启动，请稍后再试".into());
+            return false;
+        }
         self.state = HostState::Launching;
 
         let (tx_cmd, rx_cmd) = channel::<Msg>();
         let tx_evt = self.tx_evt.clone();
         let alive = self.alive.clone();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_for_thread = done.clone();
         // 最新帧槽位：引擎线程写，GUI 线程取（取走即清空）
         let frame_slot = self.frame_slot.clone();
+        // 新会话启动前清空上一次残留的异常停止报告
+        if let Ok(mut slot) = self.abnormal_stop_slot.lock() {
+            *slot = None;
+        }
+        let abnormal_stop_slot = self.abnormal_stop_slot.clone();
         // 数据目录：引擎线程退出时按它恢复物理手柄
         let data_dir_for_cleanup = io.data_dir.clone();
         // 模块 id：决定挂哪个状态机。在 io 被 move 进闭包前取出。
@@ -146,6 +169,24 @@ impl LocalEngine {
         let spawn_result = thread::Builder::new()
             .name("bot-engine".into())
             .spawn(move || {
+                struct ExitSignal {
+                    alive: Arc<std::sync::atomic::AtomicBool>,
+                    done: Arc<(Mutex<bool>, Condvar)>,
+                }
+                impl Drop for ExitSignal {
+                    fn drop(&mut self) {
+                        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let (lock, cvar) = &*self.done;
+                        if let Ok(mut finished) = lock.lock() {
+                            *finished = true;
+                        }
+                        cvar.notify_all();
+                    }
+                }
+                let _exit_signal = ExitSignal {
+                    alive: alive.clone(),
+                    done: done_for_thread,
+                };
                 alive.store(true, std::sync::atomic::Ordering::SeqCst);
 
                 let engine_cfg = EngineConfig {
@@ -251,6 +292,20 @@ impl LocalEngine {
                             // 绝不带着无输出的手柄空转。
                             if let Some(blocked) = rio.takeover_blocked().map(|s| s.to_string()) {
                                 let _ = tx_evt.send(Msg::ev_log("Error", blocked.clone()));
+                                let mod_name = bot_core::catalog::find(&module_id)
+                                    .map(|m| m.name)
+                                    .unwrap_or(module_id.as_str());
+                                let report = build_abnormal_report(
+                                    mod_name,
+                                    &blocked,
+                                    None,
+                                    None,
+                                    0,
+                                    &io.data_dir,
+                                );
+                                if let Ok(mut slot) = abnormal_stop_slot.lock() {
+                                    *slot = Some(report);
+                                }
                                 rio.release_pads(&io.data_dir);
                                 bot_padctl::remove_session_marker(&io.data_dir);
                                 let _ = tx_evt.send(Msg::ev_exited(blocked));
@@ -417,8 +472,12 @@ impl LocalEngine {
                                     &tx_evt,
                                     handoff_target.as_deref(),
                                     &data_dir_for_cleanup,
+                                    &abnormal_stop_slot,
                                 ) {
                                     engine.stop().ok();
+                                    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    should_exit = true;
+                                    break;
                                 }
                             }
                             Err(TryRecvError::Empty) => break,
@@ -438,6 +497,24 @@ impl LocalEngine {
                     if !should_exit && io.real_capture && io.hwnd != 0 && !is_window_alive(io.hwnd) {
                         let reason = "检测到游戏窗口已关闭，已自动停止挂机";
                         let _ = tx_evt.send(Msg::ev_log("Warn", reason));
+                        let frame = engine
+                            .snapshot_frame_bgra()
+                            .or_else(|| engine.preview_frame());
+                        let active_mod = engine.session().module_id().unwrap_or(module_id.as_str());
+                        let mod_name = bot_core::catalog::find(active_mod)
+                            .map(|m| m.name)
+                            .unwrap_or(active_mod);
+                        let report = build_abnormal_report(
+                            mod_name,
+                            reason,
+                            engine.last_observation(),
+                            frame,
+                            engine.stats().matches_done,
+                            &data_dir_for_cleanup,
+                        );
+                        if let Ok(mut slot) = abnormal_stop_slot.lock() {
+                            *slot = Some(report);
+                        }
                         let _ = engine.stop();
                         let _ = tx_evt.send(Msg::ev_exited(reason));
                         alive.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -447,11 +524,61 @@ impl LocalEngine {
                     // 推进引擎
                     if !should_exit {
                         match engine.step() {
-                            LoopOutcome::Completed(reason) | LoopOutcome::Failed(reason) => {
-                                let _ = tx_evt.send(Msg::ev_log("Info", reason));
-                                let _ = tx_evt.send(Msg::ev_stopped());
+                            LoopOutcome::Completed(reason) => {
+                                let abnormal = engine.last_stop_abnormal();
+                                if abnormal {
+                                    let _ = tx_evt.send(Msg::ev_log("Warn", reason.clone()));
+                                    let frame = engine
+                                        .snapshot_frame_bgra()
+                                        .or_else(|| engine.preview_frame());
+                                    let active_mod =
+                                        engine.session().module_id().unwrap_or(module_id.as_str());
+                                    let mod_name = bot_core::catalog::find(active_mod)
+                                        .map(|m| m.name)
+                                        .unwrap_or(active_mod);
+                                    let report = build_abnormal_report(
+                                        mod_name,
+                                        &reason,
+                                        engine.last_observation(),
+                                        frame,
+                                        engine.stats().matches_done,
+                                        &data_dir_for_cleanup,
+                                    );
+                                    if let Ok(mut slot) = abnormal_stop_slot.lock() {
+                                        *slot = Some(report);
+                                    }
+                                    let _ = tx_evt.send(Msg::ev_exited(reason));
+                                } else {
+                                    let _ = tx_evt.send(Msg::ev_log("Info", reason.clone()));
+                                    let _ = tx_evt.send(Msg::ev_exited(reason));
+                                }
                                 // 自然结束/异常停机同样直接走尾部确定性清理（先 drop WGC/手柄，再还原窗口），
                                 // 避免在循环内 WGC 仍活跃时提前调用 parker.stop() 引发游戏闪退。
+                                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                should_exit = true;
+                            }
+                            LoopOutcome::Failed(reason) => {
+                                let _ = tx_evt.send(Msg::ev_log("Error", reason.clone()));
+                                let frame = engine
+                                    .snapshot_frame_bgra()
+                                    .or_else(|| engine.preview_frame());
+                                let active_mod =
+                                    engine.session().module_id().unwrap_or(module_id.as_str());
+                                let mod_name = bot_core::catalog::find(active_mod)
+                                    .map(|m| m.name)
+                                    .unwrap_or(active_mod);
+                                let report = build_abnormal_report(
+                                    mod_name,
+                                    &reason,
+                                    engine.last_observation(),
+                                    frame,
+                                    engine.stats().matches_done,
+                                    &data_dir_for_cleanup,
+                                );
+                                if let Ok(mut slot) = abnormal_stop_slot.lock() {
+                                    *slot = Some(report);
+                                }
+                                let _ = tx_evt.send(Msg::ev_exited(reason));
                                 alive.store(false, std::sync::atomic::Ordering::SeqCst);
                                 should_exit = true;
                             }
@@ -459,8 +586,9 @@ impl LocalEngine {
                         }
                     }
 
-                    // 游戏静音周期重放（音频流可能在游戏首次发声或重启后新建）
-                    if io.mute_game
+                    // 游戏静音周期重放（音频流可能在游戏首次发声或重启后新建）；退出轮次跳过
+                    if !should_exit
+                        && io.mute_game
                         && last_mute_sync.map_or(true, |t| t.elapsed().as_secs() >= 5)
                     {
                         last_mute_sync = Some(std::time::Instant::now());
@@ -652,8 +780,10 @@ impl LocalEngine {
             });
 
         match spawn_result {
-            Ok(_) => {
+            Ok(handle) => {
                 self.tx_cmd = Some(tx_cmd);
+                self.worker = Some(handle);
+                self.done = done;
                 self.state = HostState::Connected;
                 self.log.push("引擎已就绪（进程内）".into());
                 let _ = self.tx_evt.send(Msg::ev_pid(std::process::id() as i32));
@@ -739,9 +869,61 @@ impl LocalEngine {
         self.state = HostState::Idle;
     }
 
+    /// 通知引擎线程退出并**同步等待**其完成安全收尾（先关 WGC/虚拟手柄 → 80ms 缓冲 →
+    /// 还原停靠窗口 → 恢复物理手柄 → 解除游戏静音）。
+    ///
+    /// 返回 `true` 表示引擎线程已在 `timeout` 内完整退出（或本就没有运行中的线程）；
+    /// 返回 `false` 表示超时（例如卡在阻塞调用），调用方可继续走兜底清理。
+    pub fn shutdown_and_wait(&mut self, timeout: Duration) -> bool {
+        self.tx_cmd = None;
+        self.state = HostState::Idle;
+
+        let Some(handle) = self.worker.take() else {
+            return true;
+        };
+
+        let (lock, cvar) = &*self.done;
+        let deadline = Instant::now() + timeout;
+        let mut finished = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                // 超时则放回句柄不再永久阻塞 UI 退出
+                drop(finished);
+                self.worker = Some(handle);
+                return false;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, res) = match cvar.wait_timeout(finished, wait) {
+                Ok(v) => v,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            finished = guard;
+            if res.timed_out() && !*finished {
+                drop(finished);
+                self.worker = Some(handle);
+                return false;
+            }
+        }
+        drop(finished);
+        let _ = handle.join();
+        true
+    }
+
     /// 取最新一帧预览（取走即清空，下一帧由引擎线程重新填）。
     pub fn take_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         self.frame_slot.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// 取走非正常结束时采集的现场快照与简易判断报告（取走即清空）。
+    pub fn take_abnormal_stop(&mut self) -> Option<crate::abnormal_stop::AbnormalStopReport> {
+        self.abnormal_stop_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 }
 
@@ -753,8 +935,8 @@ impl Default for LocalEngine {
 
 impl Drop for LocalEngine {
     fn drop(&mut self) {
-        // 进程退出时线程会随进程结束；这里只把状态收干净
-        self.tx_cmd = None;
+        // 尽量等引擎线程把 WGC/虚拟手柄/窗口停靠安全收尾，避免主进程退出瞬间撕裂清理链路。
+        let _ = self.shutdown_and_wait(Duration::from_millis(1500));
     }
 }
 
@@ -766,7 +948,7 @@ pub struct StartOptions {
     pub ocr_interval_ms: u64,
     pub page_timeout_s: u64,
     /// 「加载中」页的超时（秒）。国服点「下一步」后纯黑 + spinner 要等 45 秒，
-    /// 用普通页面阈值会被误杀。来自 `Timing.LoadingTimeoutS`（默认 120）。
+    /// 用普通页面阈值会被误杀。来自 `Timing.LoadingTimeoutS`（默认 300）。
     pub loading_timeout_s: u64,
     pub match_timeout_min: u64,
     pub tap_hold_ms: u32,
@@ -949,6 +1131,43 @@ impl StartOptions {
     }
 }
 
+/// 组装非正常结束报告，并在有有效帧时落盘保存 PNG。
+fn build_abnormal_report(
+    module_name: &str,
+    reason: &str,
+    obs: Option<&bot_engine::Observation>,
+    frame: Option<(Vec<u8>, u32, u32)>,
+    matches_done: u64,
+    data_dir: &std::path::Path,
+) -> crate::abnormal_stop::AbnormalStopReport {
+    let saved_png = frame.as_ref().and_then(|(bgra, w, h)| {
+        crate::abnormal_stop::save_abnormal_frame_png(data_dir, bgra, *w, *h).ok()
+    });
+    let diagnosis = crate::abnormal_stop::diagnose(reason, obs, frame.is_some());
+    let (screen_label, evidence, ocr_words, blind) = match obs {
+        Some(o) => (
+            o.screen.label().to_string(),
+            o.evidence.clone(),
+            o.words,
+            o.blind,
+        ),
+        None => ("未采集到画面".to_string(), String::new(), 0, false),
+    };
+    crate::abnormal_stop::AbnormalStopReport {
+        timestamp: crate::abnormal_stop::local_clock_hms(),
+        module_name: module_name.to_string(),
+        reason: reason.to_string(),
+        screen_label,
+        evidence,
+        ocr_words,
+        blind,
+        matches_done,
+        diagnosis,
+        frame,
+        saved_png,
+    }
+}
+
 /// 命令分发。返回 false 表示要停会话。
 fn handle(
     engine: &mut Engine<Box<dyn EngineIo>>,
@@ -956,6 +1175,7 @@ fn handle(
     tx: &Sender<Msg>,
     handoff_target: Option<&str>,
     data_dir: &std::path::Path,
+    abnormal_stop_slot: &Arc<Mutex<Option<crate::abnormal_stop::AbnormalStopReport>>>,
 ) -> bool {
     let Some(cmd) = msg.Cmd.as_deref() else {
         return true;
@@ -993,17 +1213,34 @@ fn handle(
                     // `restore_all_unless_other_session` 会看到自己的标记、
                     // 判成「有会话在跑」而不敢恢复。
                     bot_padctl::remove_session_marker(data_dir);
-                    let _ = tx.send(Msg::ev_log("Error", format!("启动失败：{e}")));
-                    let _ = tx.send(Msg::ev_stopped());
+                    let reason = format!("启动失败：{e}");
+                    let mod_name = bot_core::catalog::find(&mode)
+                        .map(|m| m.name)
+                        .unwrap_or(mode.as_str());
+                    let frame = engine.snapshot_frame_bgra();
+                    let report = build_abnormal_report(
+                        mod_name,
+                        &reason,
+                        engine.last_observation(),
+                        frame,
+                        0,
+                        data_dir,
+                    );
+                    if let Ok(mut slot) = abnormal_stop_slot.lock() {
+                        *slot = Some(report);
+                    }
+                    let _ = tx.send(Msg::ev_log("Error", reason.clone()));
+                    let _ = tx.send(Msg::ev_exited(reason));
                 }
             }
         }
         "stop" => {
             engine.stop().ok();
             let _ = tx.send(Msg::ev_stopped());
-            // 停止后立刻撤标记：用户点了停止就说明这个会话结束了，
-            // 不该再让任何后续的恢复动作以为「还有会话在跑」。
+            // 停止后立刻撤标记并通知外层退出循环、drop(engine) 释放 ProxyPad / VigemPad，
+            // 即使调用方仅发送 cmd_stop 未紧跟 shutdown() 也不会遗留接管状态。
             bot_padctl::remove_session_marker(data_dir);
+            return false;
         }
         "pause" => {
             engine.pause().ok();

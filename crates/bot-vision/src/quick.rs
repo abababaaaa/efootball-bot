@@ -45,8 +45,18 @@
 //! 对应整块蓝底按钮）才走像素兜底；真在踢的画面里有词却认不出推进键时**一律不按**，
 //! 保活交给 Session::idle_tap 的 RT 节奏。
 
-use crate::probe::blue_advance_ratio;
+use crate::probe::{blue_advance_ratio, has_top_right_skip_capsule};
 use crate::{popup, OcrResult, OcrText};
+
+/// 国际服新引擎比赛内可立刻按 A 跳过的回放/进球提示词。
+const INTL_IN_MATCH_CUTSCENE_WORDS: [&str; 6] = [
+    "比赛回放",
+    "比賽回放",
+    "今天的进球",
+    "今天的進球",
+    "本场进球",
+    "本場進球",
+];
 
 /// 比赛中覆盖层上的推进键（对应 C# `InMatchPushWords`）。
 pub const IN_MATCH_PUSH_WORDS: [&str; 8] = [
@@ -175,9 +185,15 @@ pub fn popup_has_cancel(ocr: &OcrResult) -> bool {
     has_word(ocr, "取消") || has_word(ocr, "关闭")
 }
 
-/// 「下一步 / 继续」类纯推进覆盖层。
+/// 「下一步 / 继续」类纯推进覆盖层（含繁体「繼續」与国际服英文整词 `next`/`continue`）。
 pub fn has_next_step_word(ocr: &OcrResult) -> bool {
-    has_word(ocr, "下一步") || has_word(ocr, "继续")
+    has_word(ocr, "下一步")
+        || has_word(ocr, "继续")
+        || has_word(ocr, "繼續")
+        || ocr.words.iter().any(|w| {
+            let t = w.text.trim();
+            t.eq_ignore_ascii_case("next") || t.eq_ignore_ascii_case("continue")
+        })
 }
 
 /// 比赛的推进键判据（对应 `MatchBrain.Classify.cs:505-508` 的 `IsInMatchAdvance`）。
@@ -239,14 +255,23 @@ pub fn find_bottom_push_word(ocr: &OcrResult, min_y: f64) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
-/// 右下角「下一步」快通道。
-///
-/// 返回 `Some` 时调用方应立刻按 A（`hold_ms` 决定下一拍间隔），不再等挂机节奏。
-///
-/// 判定顺序（用户定的优先级）：**弹窗 > 设置/难度面板 > 右下角下一步**。
+/// 右下角「下一步」快通道（默认按国服口径，兼容旧调用方）。
 pub fn quick_advance(
     ocr: Option<&OcrResult>,
     frame: Option<(&[u8], u32, u32)>,
+) -> Option<QuickHit> {
+    quick_advance_for(ocr, frame, true)
+}
+
+/// 区分服务器引擎的右下角「下一步」快通道：
+/// - 国服（老引擎，`cn = true`）：过场「跳过」按 **RT**；
+/// - 国际服（新引擎，`cn = false`）：**无 RT 跳过/下一步**，所有过场与推进一律按 **A**。
+///
+/// 判定顺序（用户定的优先级）：**弹窗 > 设置/难度面板 > 右下角下一步**。
+pub fn quick_advance_for(
+    ocr: Option<&OcrResult>,
+    frame: Option<(&[u8], u32, u32)>,
+    cn: bool,
 ) -> Option<QuickHit> {
     if let Some(ocr) = ocr {
         if !ocr.words.is_empty() {
@@ -266,6 +291,11 @@ pub fn quick_advance(
                     "球队阵容",
                     "比赛历史",
                     "主要奖励",
+                    "付款确认",
+                    "购买",
+                    "消耗",
+                    "抽取",
+                    "使用物品",
                 ]
                 .iter()
                 .any(|w| ocr.joined_contains(w))
@@ -273,13 +303,21 @@ pub fn quick_advance(
                 return None;
             }
 
-            // ② 过场跳过提示（`RT 跳过`）：按 RT，不能按 A。
+            // ② 过场跳过提示：国服老引擎按 RT；国际服新引擎无 RT 跳过，必须按 A。
             if let Some(skip) = find_skip_word(ocr) {
+                if cn {
+                    return Some(QuickHit {
+                        reason: "过场跳过提示：快按 RT 跳过",
+                        note: format!("底栏读到「{skip}」（国服该键是 RT，A 不推进）"),
+                        hold_ms: 400,
+                        use_trigger: true,
+                    });
+                }
                 return Some(QuickHit {
-                    reason: "过场跳过提示：快按 RT 跳过",
-                    note: format!("底栏读到「{skip}」（该键是 RT，A 不推进）"),
-                    hold_ms: 400,
-                    use_trigger: true,
+                    reason: "国际服过场跳过提示：快按 A 跳过",
+                    note: format!("底栏读到「{skip}」（国际服新引擎按 A，无 RT 跳过）"),
+                    hold_ms: 350,
+                    use_trigger: false,
                 });
             }
 
@@ -310,13 +348,23 @@ pub fn quick_advance(
     None
 }
 
-/// 比赛中分支的补充判据（对应 `MatchBrain.Decide.cs:303-320` 那三段）。
-///
-/// 只在 `Screen::InMatch` 下用：真在踢的画面里 A 是传球/逼抢，快按无副作用，
-/// 但**不能**在菜单页按（会开赛/进二级页）。
+/// 比赛中分支的补充判据（默认按国服口径，兼容旧调用方）。
 pub fn in_match_advance(
     ocr: Option<&OcrResult>,
     frame: Option<(&[u8], u32, u32)>,
+) -> Option<QuickHit> {
+    in_match_advance_for(ocr, frame, true)
+}
+
+/// 区分服务器引擎的比赛中推进/过场跳过判据（只在 `Screen::InMatch` 下用）：
+/// - 国服（老引擎，`cn = true`）：过场「跳过」按 **RT**；有词无推进键时不走右下蓝条兜底；
+/// - 国际服（新引擎，`cn = false`）：**无 RT 跳过/下一步**，全部过场/回放/庆祝/右下蓝条/
+///   右上跳过胶囊统一快按 **A**；即使画面左上角有比分词（OCR 非空），只要右下出现强蓝键
+///   （`>= PIXEL_STRONG_MIN`）且无弹窗按钮，也立刻按 **A** 跳过。
+pub fn in_match_advance_for(
+    ocr: Option<&OcrResult>,
+    frame: Option<(&[u8], u32, u32)>,
+    cn: bool,
 ) -> Option<QuickHit> {
     // ⓪ 带「取消/关闭」的弹窗一律交回弹窗阶梯 —— 和 `quick_advance` 同一条否决。
     if let Some(ocr) = ocr {
@@ -331,20 +379,53 @@ pub fn in_match_advance(
         return Some(QuickHit {
             reason: "赛中右下角下一步",
             note: "优先于回放跳过".into(),
-            hold_ms: 400,
+            hold_ms: if cn { 400 } else { 350 },
             use_trigger: false,
         });
     }
-    // ① 过场提示上的「RT 跳过」也能出现在比赛画面里（进球回放叠在
-    //    HUD 上），而且按错键就整段照播。国服 A 在比赛内不推进任何东西。
+    // ① 过场提示上的「跳过 / SKIP」：国服老引擎按 RT，国际服新引擎按 A。
     if let Some(ocr) = ocr {
         if let Some(skip) = find_skip_word(ocr) {
+            if cn {
+                return Some(QuickHit {
+                    reason: "比赛过场跳过提示：快按 RT 跳过",
+                    note: format!("读到「{skip}」（国服该键是 RT，A 在比赛内不推进）"),
+                    hold_ms: 400,
+                    use_trigger: true,
+                });
+            }
             return Some(QuickHit {
-                reason: "比赛过场跳过提示：快按 RT 跳过",
-                note: format!("读到「{skip}」（该键是 RT，A 在比赛内不推进）"),
-                hold_ms: 400,
-                use_trigger: true,
+                reason: "国际服比赛过场跳过提示：快按 A 跳过",
+                note: format!("读到「{skip}」（国际服新引擎按 A，无 RT 跳过）"),
+                hold_ms: 350,
+                use_trigger: false,
             });
+        }
+    }
+    // ①b 国际服新引擎专属过场快通道：回放/进球提示词 或 右上角粉红跳过胶囊 `[≡ ▶]`，直接快按 A。
+    if !cn {
+        if let Some(ocr) = ocr {
+            if let Some(w) = INTL_IN_MATCH_CUTSCENE_WORDS
+                .iter()
+                .find(|k| ocr.contains(k))
+            {
+                return Some(QuickHit {
+                    reason: "国际服赛中回放/进球提示：快按 A 跳过",
+                    note: format!("读到「{w}」"),
+                    hold_ms: 350,
+                    use_trigger: false,
+                });
+            }
+        }
+        if let Some((bgra, w, h)) = frame {
+            if has_top_right_skip_capsule(bgra, w, h) {
+                return Some(QuickHit {
+                    reason: "国际服右上角跳过胶囊：快按 A 跳过",
+                    note: "检测到右上角粉红描边跳过胶囊".into(),
+                    hold_ms: 350,
+                    use_trigger: false,
+                });
+            }
         }
     }
     if let Some(ocr) = ocr {
@@ -356,7 +437,7 @@ pub fn in_match_advance(
             return Some(QuickHit {
                 reason: "比赛中推进键：快按 A",
                 note: "命中比赛中推进键词表".into(),
-                hold_ms: 400,
+                hold_ms: if cn { 400 } else { 350 },
                 use_trigger: false,
             });
         }
@@ -364,14 +445,16 @@ pub fn in_match_advance(
             return Some(QuickHit {
                 reason: "比赛中底栏推进键：快按 A",
                 note: format!("底栏读到「{push}」"),
-                hold_ms: 400,
+                hold_ms: if cn { 400 } else { 350 },
                 use_trigger: false,
             });
         }
-        // ② 有词但认不出推进键 = **真在踢的画面**（比分/球员名/战术条）。
-        //    这里绝不能掉进像素兜底：比赛 HUD 右下角常年有一块蓝色区域（小地图/体力条），
-        //    实测每 2.5 秒命中一次，A 一路空按 5~6 分钟，比赛照常跑满 —— 用户 2026-12-05
-        //    报的「自动点击下一步失效」就是这一条。认不出就什么都不按，交给挂机节奏。
+        // ② 国际服新引擎过场（进球庆祝/入场）常伴随左上比分词（3~8词），右下角 12px 蓝底小字
+        //    容易被 OCR 漏读；PIXEL_STRONG_MIN (0.32) 已高于 HUD 弱蓝 (0.12~0.30)，
+        //    确认不是多键弹窗后可直接快按 A 跳过。国服老引擎保持原逻辑不走像素兜底。
+        if !cn && popup::find_buttons(Some(ocr), frame).is_empty() {
+            return strong_pixel_hit(frame, "国际服过场右下强蓝键（OCR 未读出按钮字）");
+        }
         return None;
     }
     // 连 OCR 都没有（抓帧/识别服务没给词）：只有**强**蓝键才当推进键。
@@ -627,5 +710,57 @@ mod tests {
             .expect("0 词 + 右下蓝键必须命中像素兜底");
         assert!(!hit.use_trigger);
         assert_eq!(hit.hold_ms, 350);
+    }
+
+    #[test]
+    fn intl_skip_prompt_presses_a_never_rt() {
+        // 国际服新引擎无 RT 跳过：无论比赛内还是通用快通道，命中「跳过/SKIP」都必须按 A。
+        let o_cn_word = ocr_words(&[("跳过", 0.90, 0.94)]);
+        let hit_match = in_match_advance_for(Some(&o_cn_word), None, false)
+            .expect("国际服过场跳过必须命中");
+        assert!(!hit_match.use_trigger, "国际服绝对不能按 RT");
+        assert!(hit_match.reason.contains("A"));
+
+        let o_en = ocr_words(&[("SKIP", 0.90, 0.94)]);
+        let hit_quick = quick_advance_for(Some(&o_en), None, false)
+            .expect("国际服通用过场跳过必须命中");
+        assert!(!hit_quick.use_trigger, "国际服通用快通道绝对不能按 RT");
+    }
+
+    #[test]
+    fn intl_celebration_with_scoreboard_words_and_strong_blue_button_presses_a() {
+        // 2026-12-14 实机截图回归：国际服进球庆祝时左上角有 4 个比分词、右下蓝占比 0.35+，
+        // OCR 未读出按钮小字时，国际服必须命中强蓝兜底立刻按 A，且绝不按 RT。
+        let f = frame_with_blue_button();
+        let o = ocr_words(&[
+            ("FRA", 0.12, 0.08),
+            ("1-1", 0.16, 0.08),
+            ("BAR", 0.20, 0.08),
+            ("20:03", 0.24, 0.08),
+        ]);
+        let hit = in_match_advance_for(Some(&o), Some((&f, 1280, 720)), false)
+            .expect("国际服强蓝过场按钮必须命中");
+        assert!(!hit.use_trigger, "国际服过场蓝条必须按 A");
+        // 同画面在国服老引擎仍受保护不误触像素兜底
+        assert!(in_match_advance_for(Some(&o), Some((&f, 1280, 720)), true).is_none());
+    }
+
+    #[test]
+    fn intl_top_right_pink_capsule_presses_a_in_quick_channel() {
+        let mut bgra = vec![0u8; 1280 * 720 * 4];
+        // 在右上角 [0.84..0.975, 0.035..0.120] 绘制粉红描边像素
+        for y in 40..55 {
+            for x in 1100..1120 {
+                let i = (y * 1280 + x) * 4;
+                bgra[i] = 120;     // B
+                bgra[i + 1] = 20;  // G
+                bgra[i + 2] = 220; // R
+                bgra[i + 3] = 255;
+            }
+        }
+        let o = ocr_words(&[("FRA", 0.12, 0.08)]);
+        let hit = in_match_advance_for(Some(&o), Some((&bgra, 1280, 720)), false)
+            .expect("国际服右上角跳过胶囊必须命中快通道");
+        assert!(!hit.use_trigger);
     }
 }

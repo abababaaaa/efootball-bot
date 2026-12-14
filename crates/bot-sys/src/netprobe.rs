@@ -226,7 +226,8 @@ pub fn icmp_ping(ip: &str, timeout_ms: u32) -> Latency {
     Latency::NoResponse
 }
 
-fn icmp_ping_once(ip: &str, timeout_ms: u32) -> Latency {
+/// 单次 ICMP 回显延迟（不重试，供 1Hz 实时监控使用，避免阻塞）。
+pub fn icmp_ping_once(ip: &str, timeout_ms: u32) -> Latency {
     let Ok(addr) = ip.trim().parse::<Ipv4Addr>() else {
         return Latency::NoResponse;
     };

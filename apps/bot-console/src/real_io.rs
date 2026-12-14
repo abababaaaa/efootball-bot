@@ -191,6 +191,8 @@ pub struct RealIo {
     grab_timeout_ms: u32,
     /// 当前帧是否存在居中灰白/半透明圆角弹窗大框。
     last_center_dialog_panel: bool,
+    /// 当前帧右上角是否存在国际服跳过胶囊 `[≡ ▶]`。
+    last_top_right_skip_capsule: bool,
     /// 当前绑定的游戏窗口句柄（游戏重启后会更新）。
     active_hwnd: isize,
 }
@@ -451,6 +453,7 @@ impl RealIo {
             peeked_new: false,
             grab_timeout_ms: 200,
             last_center_dialog_panel: false,
+            last_top_right_skip_capsule: false,
             active_hwnd: hwnd,
         }
     }
@@ -884,7 +887,15 @@ impl RealIo {
     /// 发过键/点击后调用：下一拍必须重读，并开始监听「目标 UI 区域变化并稳定」。
     fn arm_action_watch(&mut self) {
         self.force_ocr = true;
-        self.pending_ocr_check = self.vision.is_some();
+        // 国际服比赛中（无弹窗暗遮罩/居中弹窗面板时），发 A 跳过过场或保活点击不应锁死下一拍输入：
+        // 后台仍会立刻重跑全图 OCR，但避免反复打出「等待当前画面识别，暂停输入」导致连续卡顿。
+        let in_live_intl_match = !self.is_cn
+            && self.last_screen == Screen::InMatch
+            && !self.last_center_dialog_panel
+            && self.last_probe.mask_dark_ratio < 0.45;
+        if !in_live_intl_match {
+            self.pending_ocr_check = self.vision.is_some();
+        }
         let now = self.now_ms();
         self.action_watch = Some((self.last_dhash, now, None));
     }
@@ -999,6 +1010,7 @@ impl RealIo {
         let (probe, mostly_light, dhash) = bot_vision::probe_all_with_dhash(&f.bgra, f.w, f.h);
         self.last_dhash = dhash;
         self.last_center_dialog_panel = probe.has_center_dialog_panel;
+        self.last_top_right_skip_capsule = probe.top_right_skip_capsule;
         let probe_input = to_probe_input(&probe, mostly_light);
         self.last_probe = probe_input;
         self.last_timing.frame_ms += t_probe.elapsed().as_secs_f64() * 1000.0;
@@ -1289,16 +1301,19 @@ impl EngineIo for RealIo {
                 self.last_det_boxes.clear();
                 self.last_det_total = 0;
             }
-            // 比赛内（稳定草地画面、无暗遮罩弹窗、无右下推进蓝键）：
-            // - OCR 节流至 4000ms，跳过 YOLO 检测（稳定球场不需要图标检测）；
-            // - 一旦像素探针发现弹窗遮罩、草地消失或右下推进蓝键，立刻恢复全速 OCR + YOLO。
+            // 比赛内（稳定草地画面、无暗遮罩弹窗、无右下推进蓝键、无居中弹窗与右上跳过胶囊）：
+            // - 国服老引擎 OCR 节流至 4000ms；国际服新引擎赛中弹窗/半透明过场多，缩短至 1500ms；
+            // - 一旦像素探针发现弹窗遮罩、草地消失、右下蓝键或右上跳过胶囊，立刻恢复全速 OCR + YOLO。
             let in_steady_match = self.last_screen == Screen::InMatch
                 && self.last_probe.pitch_ratio >= 0.08
                 && self.last_probe.mask_dark_ratio <= 0.15
-                && self.last_probe.blue_advance_ratio <= 0.015;
+                && self.last_probe.blue_advance_ratio <= 0.015
+                && !self.last_center_dialog_panel
+                && !self.last_top_right_skip_capsule;
+            let steady_interval_ms = if self.is_cn { 4_000 } else { 1_500 };
             let vision_due = if in_steady_match {
                 self.last_vision_submit_ms
-                    .map_or(true, |t| now_det.saturating_sub(t) >= 4_000)
+                    .map_or(true, |t| now_det.saturating_sub(t) >= steady_interval_ms)
             } else {
                 true
             };
@@ -1316,18 +1331,26 @@ impl EngineIo for RealIo {
                 .last_vision_submit_ms
                 .map_or(true, |t| now_det.saturating_sub(t) >= 2_500);
             let gate_open = ui_changed || keepalive;
+            // 国际服比赛中 3D 镜头每帧都在动，`ui_changed` 常年为真；只要当前未出现弹窗暗遮罩或居中弹窗，
+            // 不因 3D 画面变动置 `pending_ocr_check = true` 阻塞输入，允许像素快通道零等待跳过过场。
+            let suppress_match_hold = !self.is_cn
+                && self.last_screen == Screen::InMatch
+                && !self.last_center_dialog_panel
+                && self.last_probe.mask_dark_ratio < 0.45;
             if self.force_ocr || (sample_due && vision_due && gate_open) {
                 let was_forced = self.force_ocr;
-                if was_forced || ui_changed {
+                if (was_forced || ui_changed) && !suppress_match_hold {
                     self.pending_ocr_check = true;
                 }
                 // 语义 ROI：只在「同一个弹窗/推进键反复确认」时裁剪；换页（UI 变）一律全图。
+                // 国际服比赛内不做 BottomRightAdvance 裁剪，避免漏看屏幕中央弹窗与顶部终场字样，
+                // 也避免 ROI 读空后再二次回退全图的双倍延迟。
                 let p = self.last_probe;
                 let roi = if self.roi_force_full || ui_changed {
                     crate::ort_ocr::OcrRoi::Full
                 } else if self.last_screen.is_popup_like() && p.mask_dark_ratio >= 0.55 {
                     crate::ort_ocr::OcrRoi::PopupCenter
-                } else if self.last_screen == Screen::InMatch && p.blue_advance_ratio > 0.015 {
+                } else if self.is_cn && self.last_screen == Screen::InMatch && p.blue_advance_ratio > 0.015 {
                     crate::ort_ocr::OcrRoi::BottomRightAdvance
                 } else {
                     crate::ort_ocr::OcrRoi::Full
@@ -1346,7 +1369,7 @@ impl EngineIo for RealIo {
                     self.force_ocr = false;
                     self.roi_force_full = false;
                     self.last_roi = roi;
-                    let result = if was_forced || ui_changed {
+                    let result = if (was_forced || ui_changed) && (!in_steady_match || !suppress_match_hold) {
                         vision.wait_ocr_full(request, 300)
                     } else {
                         None
@@ -1515,7 +1538,17 @@ impl EngineIo for RealIo {
         let button = match action {
             ActionKind::Confirm | ActionKind::StartMatch | ActionKind::AdvanceResult => Button::A,
             ActionKind::Back => Button::B,
-            ActionKind::Next => Button::RT,
+            // 国服老引擎「下一步/过场跳过」为 RT；国际服新引擎无 RT 下一步，兜底一律映射为 A。
+            ActionKind::Next => {
+                if self.is_cn {
+                    Button::RT
+                } else {
+                    if let Some(sink) = self.log_sink.as_mut() {
+                        sink("Debug", "国际服无 RT 下一步，已自动改发 A 确认");
+                    }
+                    Button::A
+                }
+            }
             // 方向键映射到 D-pad（选难度/选排序方式都靠它）
             ActionKind::Up => Button::Up,
             ActionKind::Down => Button::Down,
@@ -1936,9 +1969,9 @@ impl EngineIo for RealIo {
         // 的像素兜底重新捞起来 —— 同一块 HUD 弱蓝块连按 5~6 分钟 A
         // （2026-12-05 实机日志 bot-20261205-222649，用户报的「自动点击下一步失效」）。
         let hit = if self.last_screen == Screen::InMatch {
-            bot_vision::quick::in_match_advance(ocr.as_ref(), frame)
+            bot_vision::quick::in_match_advance_for(ocr.as_ref(), frame, self.is_cn)
         } else {
-            bot_vision::quick::quick_advance(ocr.as_ref(), frame)
+            bot_vision::quick::quick_advance_for(ocr.as_ref(), frame, self.is_cn)
         }?;
         Some(bot_engine::QuickHint {
             reason: hit.reason,
@@ -2016,15 +2049,36 @@ impl EngineIo for RealIo {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
 
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
         if intl {
-            let _ = std::process::Command::new("cmd")
+            let launched = std::process::Command::new("cmd")
                 .args(["/C", "start", "", "steam://rungameid/1665460"])
-                .creation_flags(CREATE_NO_WINDOW)
+                .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
                 .status();
+            if !launched.as_ref().is_ok_and(|s| s.success()) {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", "steam://rungameid/1665460"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
         } else if let Some(exe) = bot_sys::gamepath::locate_game_exe(profile, None) {
-            let _ = std::process::Command::new(&exe)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            let mut cmd = std::process::Command::new(&exe);
+            if let Some(dir) = exe.parent() {
+                cmd.current_dir(dir);
+            }
+            if cmd
+                .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
+                .spawn()
+                .is_err()
+            {
+                let mut fallback = std::process::Command::new(&exe);
+                if let Some(dir) = exe.parent() {
+                    fallback.current_dir(dir);
+                }
+                let _ = fallback.spawn();
+            }
         }
 
         // 等待新窗口就绪（最长 45 秒）

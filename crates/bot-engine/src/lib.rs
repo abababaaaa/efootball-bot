@@ -881,6 +881,13 @@ pub struct Engine<I: EngineIo> {
     last_observation: Option<Observation>,
     /// 操作无推进 / 流程循环的根因诊断器。
     flow_diag: FlowDiag,
+    /// 连续处于 `Screen::Loading` 的起始时刻（用于长加载时输出「网络卡顿，请稍候」提示）。
+    loading_since_ms: Option<u64>,
+    /// 上一次输出加载卡顿提示的时刻（节流，避免 5 分钟宽限期内刷屏）。
+    last_loading_hint_ms: Option<u64>,
+    /// 本次自动停机是否属于「非正常结束」（超时、循环停机、输入失活、抓帧/手柄失败、模块报错等）。
+    /// 正常结束（`ModuleStep::Done` / 达到目标场次上限 / 用户手动 `stop()`）为 `false`。
+    stop_abnormal: bool,
 }
 
 impl<I: EngineIo> Engine<I> {
@@ -920,6 +927,9 @@ impl<I: EngineIo> Engine<I> {
             flow: flow::FlowLocator::new(),
             navigation: Default::default(),
             flow_diag: FlowDiag::default(),
+            loading_since_ms: None,
+            last_loading_hint_ms: None,
+            stop_abnormal: false,
         }
     }
 
@@ -975,6 +985,7 @@ impl<I: EngineIo> Engine<I> {
         self.started = Some(Instant::now());
         // 新会话必须清掉上一轮的死状态，否则 resume 一个失败过的会话什么都不会发生。
         self.halted = false;
+        self.stop_abnormal = false;
         self.last_black_log_ms = None;
         self.reconnect.reset();
         self.last_reconnect_ms = None;
@@ -989,6 +1000,8 @@ impl<I: EngineIo> Engine<I> {
         self.perf.reset();
         self.last_perf_log_ms = None;
         self.action_ms = 0.0;
+        self.loading_since_ms = None;
+        self.last_loading_hint_ms = None;
         self.reset_navigation();
         self.io.log(
             "Info",
@@ -1015,6 +1028,7 @@ impl<I: EngineIo> Engine<I> {
             // 顺便把「同屏同动作」的连击计数清掉，否则新会话第一拍会被
             // 上一轮遗留的 streak 直接判成「重复发键」而静默。
             self.halted = false;
+            self.stop_abnormal = false;
             self.same_action_streak = 0;
             self.last_action = ActionKind::None;
             self.last_screen = Screen::Unknown;
@@ -1031,6 +1045,8 @@ impl<I: EngineIo> Engine<I> {
         self.popup_last_note = None;
         self.popup_last_log_streak = 0;
             self.last_quick_ms = None;
+            self.loading_since_ms = None;
+            self.last_loading_hint_ms = None;
             self.liveness.reset();
             // 停止后侧栏还挂着上一次的「性能」字样，用户会以为软件还在跑。
             self.perf.reset();
@@ -1133,6 +1149,7 @@ impl<I: EngineIo> Engine<I> {
             Ok(o) => o,
             Err(e) => {
                 self.io.log("Error", &format!("抓帧失败：{e}"));
+                self.stop_abnormal = true;
                 return LoopOutcome::Failed(format!("抓帧失败：{e}"));
             }
         };
@@ -1154,6 +1171,7 @@ impl<I: EngineIo> Engine<I> {
                 self.io.capture_frame("perception-timeout", reason);
                 let _ = self.session.stop();
                 self.halted = true;
+                self.stop_abnormal = true;
                 return LoopOutcome::Completed(format!("{reason}，45 秒未能复核，已停止操作"));
             }
             return LoopOutcome::Continue;
@@ -1216,6 +1234,7 @@ impl<I: EngineIo> Engine<I> {
                     self.io.capture_frame("loop-halt", &msg);
                     let _ = self.session.stop();
                     self.halted = true;
+                    self.stop_abnormal = true;
                     return LoopOutcome::Completed(msg);
                 }
             }
@@ -1234,6 +1253,7 @@ impl<I: EngineIo> Engine<I> {
                     self.io.log("Error", crate::liveness::DEAD_MESSAGE);
                     let _ = self.session.stop();
                     self.halted = true;
+                    self.stop_abnormal = true;
                     return LoopOutcome::Completed(crate::liveness::DEAD_MESSAGE.to_string());
                 } else {
                     self.io.log(
@@ -1289,12 +1309,14 @@ impl<I: EngineIo> Engine<I> {
                         let key = if dir { ActionKind::Up } else { ActionKind::Down };
                         if let Err(e) = self.tap_counted(key, self.config.tap_hold_ms) {
                             self.io.log("Error", &format!("发手柄失败：{e}"));
+                            self.stop_abnormal = true;
                             return LoopOutcome::Failed(format!("发手柄失败：{e}"));
                         }
                         self.liveness.note_action();
                     }
                     if let Err(e) = self.tap_counted(ActionKind::Confirm, self.config.tap_hold_ms) {
                         self.io.log("Error", &format!("发手柄失败：{e}"));
+                        self.stop_abnormal = true;
                         return LoopOutcome::Failed(format!("发手柄失败：{e}"));
                     }
                     self.liveness.note_action();
@@ -1327,6 +1349,7 @@ impl<I: EngineIo> Engine<I> {
                 self.io.capture_frame("nav-unstable", "页面连续跳变，无法确认位置");
                 let _ = self.session.stop();
                 self.halted = true;
+                self.stop_abnormal = true;
                 return LoopOutcome::Completed("页面持续跳变 15 秒，已停止操作".into());
             }
             self.io.refresh_navigation();
@@ -1361,6 +1384,7 @@ impl<I: EngineIo> Engine<I> {
             self.io.capture_frame("nav-loop", reason);
             let _ = self.session.stop();
             self.halted = true;
+            self.stop_abnormal = true;
             return LoopOutcome::Completed(reason.into());
         }
 
@@ -1412,6 +1436,7 @@ impl<I: EngineIo> Engine<I> {
                 // 超时也是「已经结束」，必须置 halt：否则外层每 100ms 还会进来，
                 // `!is_running()` 虽然能挡住决策，但反复进出仍让看门狗与日志看起来在动。
                 self.halted = true;
+                self.stop_abnormal = true;
                 return LoopOutcome::Completed(text);
             }
 
@@ -1426,6 +1451,7 @@ impl<I: EngineIo> Engine<I> {
             // 用 B 而不是 A：国服结算页按 A 会直接进下一场信息页，B 才是「返回」。
             if let Err(e) = self.tap_counted(ActionKind::Back, self.config.tap_hold_ms) {
                 self.io.log("Error", &format!("发手柄失败：{e}"));
+                self.stop_abnormal = true;
                 return LoopOutcome::Failed(format!("发手柄失败：{e}"));
             }
             self.session.note_void_escape(now);
@@ -1437,6 +1463,36 @@ impl<I: EngineIo> Engine<I> {
             self.last_action_ms = now;
             self.last_idle_ms = Some(now);
             return LoopOutcome::Continue;
+        }
+
+        // 加载中网络卡顿提示：超时判定之后执行，确保自定义短超时优先于等待提示。
+        // 连续加载满 20 秒首次提示「网络卡顿，请稍候」，之后每 45 秒节流提醒一次；
+        // 离开加载页后自动复位，并在曾提示过卡顿时输出恢复日志。
+        if observation.screen == Screen::Loading {
+            let since = *self.loading_since_ms.get_or_insert(now);
+            let elapsed_ms = now.saturating_sub(since);
+            const FIRST_HINT_MS: u64 = 20_000;
+            const REPEAT_HINT_MS: u64 = 45_000;
+            let due = elapsed_ms >= FIRST_HINT_MS
+                && self
+                    .last_loading_hint_ms
+                    .map_or(true, |t| now.saturating_sub(t) >= REPEAT_HINT_MS);
+            if due {
+                self.last_loading_hint_ms = Some(now);
+                self.io.log(
+                    "Warn",
+                    &format!(
+                        "[加载] 网络卡顿，请稍候…（已加载 {} 秒，最长宽限 {} 秒）",
+                        elapsed_ms / 1000,
+                        self.config.loading_timeout_s
+                    ),
+                );
+            }
+        } else {
+            if self.last_loading_hint_ms.take().is_some() {
+                self.io.log("Info", "[加载] 画面已恢复，继续挂机");
+            }
+            self.loading_since_ms = None;
         }
 
         // 作废后的补按：第一下 B 被过场/回放吞掉时，画面还停在比赛里。
@@ -1458,6 +1514,7 @@ impl<I: EngineIo> Engine<I> {
                 }
                 Err(e) => {
                     self.io.log("Error", &format!("发手柄失败：{e}"));
+                    self.stop_abnormal = true;
                     return LoopOutcome::Failed(format!("发手柄失败：{e}"));
                 }
             }
@@ -1490,7 +1547,12 @@ impl<I: EngineIo> Engine<I> {
         let mut allow_idle = self.brain.is_none() && route == navigation::Route::Scenario;
         self.quick_due = false;
         // 赛中推进提示先于普通业务动作，冷却期间同样占用本拍。
-        let hint = if page == Screen::InMatch && can_prompt {
+        // 比赛上下文内若弹出「下一步/继续/跳过」覆盖层被归为 `HasConfirm` 且未命中多键弹窗焦点时，
+        // 同样立即走快通道按 A（避免右下角 y>0.92 按钮落在 `popup::find_buttons` 范围外导致干等）。
+        let hint = if can_prompt
+            && (page == Screen::InMatch
+                || (page == Screen::HasConfirm && self.session.in_match()))
+        {
             self.io.quick_hint()
         } else { None };
         // 只接管明确识别的普通弹窗，付款、购买和关键比赛保留独立策略。
@@ -1512,6 +1574,7 @@ impl<I: EngineIo> Engine<I> {
                 self.io.log("Warn", &reason);
                 let _ = self.session.stop();
                 self.halted = true;
+                self.stop_abnormal = true;
                 return LoopOutcome::Completed(reason);
             }
             decide::Decision { action, match_finished: false, key_match: false,
@@ -1735,6 +1798,7 @@ impl<I: EngineIo> Engine<I> {
                     }
                     let _ = self.session.stop();
                     self.halted = true;
+                    self.stop_abnormal = false;
                     return LoopOutcome::Completed(reason);
                 }
                 ModuleStep::Error(e) => {
@@ -1743,6 +1807,7 @@ impl<I: EngineIo> Engine<I> {
                     // 每 100ms 一条，几十秒就把日志刷满（实测 206 条）。
                     let _ = self.session.stop();
                     self.halted = true;
+                    self.stop_abnormal = true;
                     return LoopOutcome::Failed(e);
                 }
                 other => {
@@ -1843,6 +1908,7 @@ impl<I: EngineIo> Engine<I> {
                     }
                     let msg = format!("发手柄失败：{e}");
                     self.io.log("Error", &msg);
+                    self.stop_abnormal = true;
                     return LoopOutcome::Failed(msg);
                 }
                 if let Some(submitted) = module_submitted_action.take() {
@@ -1910,6 +1976,7 @@ impl<I: EngineIo> Engine<I> {
             {
                 if let Err(e) = self.tap_counted(idle_action, self.config.tap_hold_ms) {
                     self.io.log("Error", &format!("发手柄失败：{e}"));
+                    self.stop_abnormal = true;
                     return LoopOutcome::Failed(format!("发手柄失败：{e}"));
                 }
                 self.last_idle_ms = Some(now);
@@ -1956,6 +2023,7 @@ impl<I: EngineIo> Engine<I> {
             if let Some(reason) = self.session.check_stop_condition(&self.config) {
                 self.io.log("Info", &reason);
                 let _ = self.session.stop();
+                self.stop_abnormal = false;
                 return LoopOutcome::Completed(reason);
             }
         }
@@ -1996,8 +2064,9 @@ impl<I: EngineIo> Engine<I> {
         }
         // A 永不生效的 RT 型页面：30 轮后每 5 轮按一次 B 逃生（`PeriodicBackAction`）。
         // 这条要在焦点判定**之前**，因为那时按什么都不重要了，先脱身。
+        // ★比赛内（`self.session.in_match()`）绝不把 A 改写成 B（B 在比赛中是铲球/取消键）。
         let streak = self.session.streak();
-        if decide::popup_escape_due(streak) {
+        if !self.session.in_match() && decide::popup_escape_due(streak) {
             decision.action = ActionKind::Back;
             self.log_popup_change(streak, format!("久按无效（{streak} 轮），B 逃生"), "Info");
             return;
@@ -2126,6 +2195,8 @@ impl<I: EngineIo> Engine<I> {
         // 复用自己的节奏：告诉动作分发处「这一拍不受 `retap_after_ms` 约束」。
         self.quick_due = true;
         self.last_quick_ms = Some(now);
+        // 同步刷新保活计时，避免刚发完过场快通道跳过紧接着又补一次随机保活点击。
+        self.last_idle_ms = Some(now);
         self.io
             .log("Debug", &format!("{} —— {}", hint.reason, hint.note));
         decision
@@ -2168,6 +2239,18 @@ impl<I: EngineIo> Engine<I> {
     /// 取引擎 IO 的预览帧（右栏实时画面用）。
     pub fn preview_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         self.io.preview_frame()
+    }
+
+    /// 拷贝最近一帧原始 BGRA 像素（不消耗预览槽位），用于非正常结束时截取游戏状态帧。
+    pub fn snapshot_frame_bgra(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        self.io
+            .frame_bgra()
+            .map(|(bgra, w, h)| (bgra.to_vec(), w, h))
+    }
+
+    /// 最近一次自动停机是否属于非正常结束。
+    pub fn last_stop_abnormal(&self) -> bool {
+        self.stop_abnormal
     }
 
     /// 上一帧是不是全黑。主循环用它判「GDI 兜底 + 停靠 = 黑帧」。
@@ -3429,6 +3512,46 @@ mod tests {
             "一直出不去时必须每 8 秒补按一次 B，实际只按了 {backs} 次"
         );
         assert!(!e.is_halted(), "补按期间会话必须还活着");
+    }
+
+    #[test]
+    fn loading_emits_network_lag_hint_and_recovers_within_five_minute_grace() {
+        assert_eq!(
+            EngineConfig::default().loading_timeout_s,
+            300,
+            "默认加载宽限应为 300 秒（5 分钟）"
+        );
+        let mut c = cfg();
+        c.loading_timeout_s = 300;
+        let mut frames = vec![obs(Screen::Loading); 15];
+        frames.push(obs(Screen::MainMenu));
+        let mut io = FakeIo::new(frames);
+        io.clock_step = 5_000; // 每步推进 5 秒
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        for _ in 0..16 {
+            assert_eq!(e.step(), LoopOutcome::Continue);
+        }
+
+        let lag_hints: Vec<_> = e
+            .io
+            .logs
+            .iter()
+            .filter(|(_, msg)| msg.contains("网络卡顿，请稍候"))
+            .collect();
+        assert_eq!(
+            lag_hints.len(),
+            2,
+            "75 秒加载应在 20s 与 65s 附近各提示一次（节流 45s），实际：{} 条 ({:?})",
+            lag_hints.len(),
+            lag_hints
+        );
+        assert!(
+            e.io.logs.iter().any(|(_, msg)| msg.contains("画面已恢复")),
+            "离开 Loading 后应打印恢复提示：{:?}",
+            e.io.logs
+        );
     }
 
     #[test]

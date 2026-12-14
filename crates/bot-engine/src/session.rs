@@ -31,7 +31,7 @@ pub struct EngineConfig {
     /// 为什么必须单列：国服点「下一步」后是**纯黑 + 白色 spinner** 的加载画面，
     /// 实测要 45 秒才进比赛；而普通菜单页 45 秒不动就是真卡死了。
     /// 用同一个阈值只能二选一 —— 要么误杀正常加载，要么让真卡死等太久。
-    /// 配置项 `Timing.LoadingTimeoutS` 默认 120 秒。
+    /// 配置项 `Timing.LoadingTimeoutS` 默认 300 秒（5 分钟）。
     pub loading_timeout_s: u64,
     pub match_timeout_min: u64,
     pub tap_hold_ms: u32,
@@ -68,7 +68,7 @@ impl Default for EngineConfig {
             ocr_interval_ms: 900,
             ocr_interval_in_match_ms: 2500,
             page_timeout_s: 45,
-            loading_timeout_s: 120,
+            loading_timeout_s: 300,
             match_timeout_min: 30,
             tap_hold_ms: 130,
             poll_ms: 200,
