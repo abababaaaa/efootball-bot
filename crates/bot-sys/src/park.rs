@@ -46,6 +46,7 @@ const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+#[allow(dead_code)]
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_TOP: isize = 0;
 const HWND_BOTTOM: isize = 1;
@@ -540,17 +541,37 @@ fn ghost_hide(hwnd: isize) -> Result<isize, i32> {
     }
 }
 
-/// 零位移幽灵还原：恢复 `LWA_ALPHA = 255`、还原原 `GWL_EXSTYLE` 并置回顶层 Z 序。
-/// 全程不改坐标、不改尺寸、不发 `SWP_FRAMECHANGED`，杜绝任何白边/黑边/杂色边。
+/// 零位移幽灵还原：恢复 `LWA_ALPHA = 255`、仅清除 `WS_EX_TRANSPARENT`（不剥离
+/// `WS_EX_LAYERED`）并置回顶层 Z 序。
+///
+/// ## 为什么绝不剥离 `WS_EX_LAYERED`
+///
+/// 对运行中的 Unreal Engine / DXGI 窗口动态清除 `WS_EX_LAYERED` 会迫使 DWM 同步销毁并重建
+/// 分层重定向表面；在流程终止瞬间（与 WGC 捕获关闭、DWM 缩略图注销并发）极易引发游戏侧
+/// `dxgi.dll` / `d3d11.dll` `DXGI_ERROR_DEVICE_REMOVED` 或直接闪退。保留 `WS_EX_LAYERED`
+/// 并将 `LWA_ALPHA` 置回 255、仅去掉 `WS_EX_TRANSPARENT` 即可 100% 恢复不透明与鼠标交互，
+/// 且全程不触发重定向表面拆建。
 fn ghost_restore(hwnd: isize, orig_ex: Option<isize>) -> bool {
+    if !is_window(hwnd) {
+        return false;
+    }
     #[cfg(windows)]
     unsafe {
-        let _ = win::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-        let target_ex = match orig_ex {
-            Some(ex) => ex,
-            None => win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !(WS_EX_LAYERED | WS_EX_TRANSPARENT),
+        let cur_ex = win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered = (cur_ex & WS_EX_LAYERED) != 0;
+        if layered {
+            let _ = win::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        let mut target_ex = match orig_ex {
+            Some(ex) => ex & !WS_EX_TRANSPARENT,
+            None => cur_ex & !WS_EX_TRANSPARENT,
         };
-        let _ = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
+        if layered {
+            target_ex |= WS_EX_LAYERED;
+        }
+        if target_ex != cur_ex {
+            let _ = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
+        }
         win::SetWindowPos(
             hwnd,
             HWND_TOP,
@@ -558,7 +579,7 @@ fn ghost_restore(hwnd: isize, orig_ex: Option<isize>) -> bool {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         ) != 0
     }
     #[cfg(not(windows))]
@@ -758,8 +779,10 @@ impl BackgroundParker {
             }
             g.parked = false;
             let corrections = g.corrections;
-            if g.hwnd != 0 {
+            if g.hwnd != 0 && is_window(g.hwnd) {
                 ghost_restore(g.hwnd, g.orig_exstyle.take());
+            } else {
+                g.orig_exstyle = None;
             }
             delete_record(&g);
             done = Some((corrections, g.log.clone()));

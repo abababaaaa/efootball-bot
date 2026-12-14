@@ -397,5 +397,9 @@ impl Drop for WgcCapturer {
         }
         let _ = self.session.Close();
         let _ = self.pool.Close();
+        self.staging = None;
+        unsafe {
+            self.ctx.Flush();
+        }
     }
 }

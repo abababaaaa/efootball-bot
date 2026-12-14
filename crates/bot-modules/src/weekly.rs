@@ -113,6 +113,8 @@ pub struct WeeklyEvent {
     // ---- 导航队列与节奏 ----
     queue: crate::GuardedQueue,
     queue_screen: Screen,
+    /// 主菜单/比赛页 OCR 身份（0=其他，1=主菜单底部卡行，2=比赛页磁贴行），用于区分真切页与分类抖动。
+    last_menu_kind: u8,
     cooldown: u32,
     effects: Vec<SideEffect>,
     in_match: bool,
@@ -217,6 +219,7 @@ impl WeeklyEvent {
             phase: WkPhase::Flow,
             queue: crate::GuardedQueue::new(),
             queue_screen: Screen::Unknown,
+            last_menu_kind: 0,
             cooldown: 0,
             effects: Vec::new(),
             in_match: false,
@@ -363,7 +366,11 @@ impl WeeklyEvent {
     /// `wait_ms` 是序列发完之后的等待（对齐 C# 每个分支 `return N`）。序列本身每枚
     /// 键各占一拍，所以冷却 = 序列长度 + 等待拍数。
     fn begin(&mut self, seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
-        self.queue.replace_on(self.queue_screen, seq.iter().copied());
+        self.begin_on(&[self.queue_screen], seq, wait_ms)
+    }
+
+    fn begin_on(&mut self, allowed: &[Screen], seq: &[ActionKind], wait_ms: u32) -> StepOutcome {
+        self.queue.replace(allowed, seq.iter().copied());
         self.cooldown = frames(wait_ms);
         match self.queue.peek_for(self.queue_screen) {
             Some(a) => StepOutcome::Act(a),
@@ -371,6 +378,17 @@ impl WeeklyEvent {
                 self.cooldown = frames(wait_ms);
                 StepOutcome::Wait
             }
+        }
+    }
+
+    /// 根据 OCR 识别当前属于主菜单底部卡行(1)、比赛页磁贴行(2)还是其他页面(0)。
+    fn menu_kind(ocr: &bot_vision::OcrResult) -> u8 {
+        if hub_tile::find_main_menu_match_offset(ocr).is_some() {
+            1
+        } else if hub_tile::visible_title_count(ocr) >= 2 {
+            2
+        } else {
+            0
         }
     }
 
@@ -760,16 +778,21 @@ impl WeeklyEvent {
                 self.warn("主菜单导航多轮无效，B 清盖层/回上级重试");
                 return Some(self.begin_one(ActionKind::Back, 2400));
             }
-            // 主菜单开赛序列：下×5 → 归位最左 → 右×offset → A。
-            let mut seq = Self::rep(ActionKind::Down, 5);
-            seq.extend(Self::rep(ActionKind::Left, 6));
-            seq.extend(Self::rep(ActionKind::Right, offset as u32));
-            seq.push(ActionKind::Confirm);
+            // 主菜单开赛序列：下×3 → 左×5 → 右×offset → A（共享构造器，减少冗余连按）。
+            let seq = hub_tile::main_menu_match_seq(offset);
+            let cur_screen = self.queue_screen;
+            let allowed = if hub_tile::MENU_HUB_SCREENS.contains(&cur_screen) {
+                hub_tile::MENU_HUB_SCREENS.as_slice()
+            } else {
+                std::slice::from_ref(&cur_screen)
+            };
             self.info(format!(
-                "主菜单导航：下×5→归位最左→右×{offset}→A（OCR 定位比赛在第 {} 格）",
+                "主菜单导航：下×{}→左×{}→右×{offset}→A（OCR 定位比赛在第 {} 格）",
+                hub_tile::MAIN_MENU_DOWN_SAT,
+                hub_tile::MAIN_MENU_LEFT_SAT,
                 offset + 1
             ));
-            return Some(self.begin(&seq, 3000));
+            return Some(self.begin_on(allowed, &seq, 3000));
         }
 
         // 比赛页：扫活动磁贴。
@@ -805,24 +828,32 @@ impl WeeklyEvent {
                 None
             };
             let start_slot = target.unwrap_or(self.hub_step as usize);
-            if let Some(off) = target {
+            let (focused, seq) = hub_tile::hub_nav_seq(ctx.ocr, frame, "活动", start_slot);
+            if focused {
+                self.info("比赛页：焦点已在「活动」磁贴，直接按 A 进入（跳过重复归位）");
+            } else if let Some(off) = target {
                 self.info(format!(
                     "比赛页：磁贴行识别到「活动」在第 {} 格（第 1 格是锦标赛，跳过不按）\
-                     → 归位最左后右×{} → A",
+                     → 左×{}后右×{} → A",
                     off + 1,
+                    hub_tile::HUB_LEFT_SAT,
                     off
                 ));
             } else {
                 self.info(format!(
-                    "比赛页：归位最左后右×{start_slot} → A（试第 {}/4 格找活动板块）",
+                    "比赛页：左×{}后右×{start_slot} → A（试第 {}/4 格找活动板块）",
+                    hub_tile::HUB_LEFT_SAT,
                     start_slot + 1
                 ));
             }
-            let mut seq = Self::rep(ActionKind::Left, 6);
-            seq.extend(Self::rep(ActionKind::Right, start_slot as u32));
-            seq.push(ActionKind::Confirm);
             self.hub_step = start_slot as u32 + 1;
-            return Some(self.begin(&seq, 2800));
+            let cur_screen = self.queue_screen;
+            let allowed = if hub_tile::MENU_HUB_SCREENS.contains(&cur_screen) {
+                hub_tile::MENU_HUB_SCREENS.as_slice()
+            } else {
+                std::slice::from_ref(&cur_screen)
+            };
+            return Some(self.begin_on(allowed, &seq, 2800));
         }
 
         // 单键弹窗（`HasConfirm`）：★必须清零 hub_step，否则残留计数会让
@@ -859,7 +890,7 @@ impl WeeklyEvent {
         self.slot_index = slot;
         // 页签行 → 卡行 → 饱和最左 → 右移到位 → A。
         let mut seq = vec![ActionKind::Down];
-        seq.extend(Self::rep(ActionKind::Left, 6));
+        seq.extend(Self::rep(ActionKind::Left, hub_tile::HUB_LEFT_SAT as u32));
         seq.extend(Self::rep(ActionKind::Right, slot as u32));
         seq.push(ActionKind::Confirm);
         self.info(format!("活动列表：进入槽位 {}", slot + 1));
@@ -2135,12 +2166,24 @@ impl Scenario for WeeklyEvent {
     fn step(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
         let frame = ctx.frame;
         let screen = brain::classify(ctx.ocr, frame);
-        if self.queue_screen != ctx.screen || screen != self.last_screen
-            || ctx.screen.is_in_match_like() || ctx.screen == Screen::FullTime
+        let cur_menu_kind = Self::menu_kind(ctx.ocr);
+        // 共享分类在主菜单/比赛页之间偶发抖动（MainMenu ↔ MatchHub）但 OCR 页面身份未变时，
+        // 绝不中途清空导航队列，避免把整段「首页 → 比赛页 → 活动」导航从头重跑一遍。
+        let menu_flicker = cur_menu_kind != 0
+            && cur_menu_kind == self.last_menu_kind
+            && hub_tile::MENU_HUB_SCREENS.contains(&self.queue_screen)
+            && hub_tile::MENU_HUB_SCREENS.contains(&ctx.screen);
+        let menu_switched = cur_menu_kind != self.last_menu_kind;
+        if (!menu_flicker && self.queue_screen != ctx.screen)
+            || menu_switched
+            || screen != self.last_screen
+            || ctx.screen.is_in_match_like()
+            || ctx.screen == Screen::FullTime
         {
             self.queue.clear();
         }
         self.queue_screen = ctx.screen;
+        self.last_menu_kind = cur_menu_kind;
         // 倒计时只在「队列已经清空」的拍上走：队列里还剩几个键就说明序列还没发完，
         // 此时开始计时会让最后那枚 A 之后的等待缩水成「预设等待 - 序列长度」。
         if self.queue.is_empty() {
@@ -2863,11 +2906,9 @@ mod tests {
             "比赛页必须自己发键：先饱和归位最左"
         );
         assert_eq!(w.hub_step, 2, "「活动」在第 2 格 → start_slot=1 → hub_step=2");
-        // 队列里剩：左×5 → 右×1 → A。
+        // 队列里剩：左×3 → 右×1 → A。
         let rest: Vec<_> = std::iter::from_fn(|| w.queue.peek_for(c.screen)).collect();
         let want = [
-            ActionKind::Left,
-            ActionKind::Left,
             ActionKind::Left,
             ActionKind::Left,
             ActionKind::Left,
@@ -2898,27 +2939,27 @@ mod tests {
         }
     }
 
-    /// 反向：主菜单即使被判成 MatchHub，也还是走「下×5 → 归位 → 右×偏移 → A」。
+    /// 反向：主菜单即使被判成 MatchHub，也还是走共享紧凑序列「下×3 → 左×5 → 右×偏移 → A」。
     #[test]
     fn home_row_still_navigates_by_card_row_labels() {
         let o = home_row_ocr();
         let c = ctx(&o, Screen::MatchHub);
         let mut w = WeeklyEvent::new();
         assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Down), "主菜单先下到卡行");
-        // begin() 只吐首键，剩下的 11 键还在队列里：下×4 → 左×6 → A（offset=0 无右键）。
+        // begin() 只吐首键，剩下的 8 键还在队列里：下×2 → 左×5 → A（offset=0 无右键）。
         let rest: Vec<_> = std::iter::from_fn(|| w.queue.peek_for(c.screen)).collect();
-        assert_eq!(rest.len(), 11, "下×4 + 左×6 + A");
+        assert_eq!(rest.len(), 8, "下×2 + 左×5 + A");
         assert_eq!(
             rest.iter().filter(|a| **a == ActionKind::Down).count(),
-            4,
-            "总共下×5，首键已经吐出去了"
+            hub_tile::MAIN_MENU_DOWN_SAT - 1,
+            "总共下×3，首键已经吐出去了"
         );
         assert_eq!(
             rest.iter().filter(|a| **a == ActionKind::Left).count(),
-            6,
+            hub_tile::MAIN_MENU_LEFT_SAT,
             "必须饱和归位最左"
         );
-        assert_eq!(rest[10], ActionKind::Confirm, "最后一键才是 A");
+        assert_eq!(rest[7], ActionKind::Confirm, "最后一键才是 A");
         assert!(
             !rest.contains(&ActionKind::Right),
             "「比赛」在第 1 格，不该右移"
@@ -2928,6 +2969,55 @@ mod tests {
             logs.iter().any(|t| t.contains("主菜单导航")),
             "主菜单分支要留日志：{logs:?}"
         );
+    }
+
+    /// 共享分类在主菜单上 MainMenu ↔ MatchHub 抖动时，不得清空队列重头再走一遍。
+    #[test]
+    fn main_menu_flicker_does_not_restart_navigation_queue() {
+        let o = home_row_ocr();
+        let mut w = WeeklyEvent::new();
+        assert_eq!(w.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Act(ActionKind::Down));
+        w.on_action_receipt(ActionKind::Down, bot_engine::ActionReceipt::Sent);
+        assert_eq!(w.step(&ctx(&o, Screen::MatchHub)), StepOutcome::Act(ActionKind::Down));
+        w.on_action_receipt(ActionKind::Down, bot_engine::ActionReceipt::Sent);
+        assert_eq!(w.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Act(ActionKind::Down));
+        w.on_action_receipt(ActionKind::Down, bot_engine::ActionReceipt::Sent);
+        // 3 个 Down 消费完后应直接进入 Left，绝不能被抖动重置回第 1 个 Down。
+        assert_eq!(w.step(&ctx(&o, Screen::MatchHub)), StepOutcome::Act(ActionKind::Left));
+    }
+
+    /// 比赛页焦点白框已落在「活动」磁贴上时，直接按 A 进入，不做多余左移归位。
+    #[test]
+    fn match_hub_already_focused_on_activity_skips_rehoming() {
+        let o = hub_page_ocr();
+        let (fw, fh) = (640u32, 360u32);
+        let mut buf = vec![0u8; (fw * fh * 4) as usize];
+        for px in buf.chunks_mut(4) {
+            px[0] = 20;
+            px[1] = 18;
+            px[2] = 16;
+            px[3] = 255;
+        }
+        // 点亮第 2 格（索引 1 = 「活动」）的白框环
+        let (x0, x1) = (0.355f64, 0.645f64);
+        let (xa, xb) = ((fw as f64 * x0) as u32, (fw as f64 * x1) as u32);
+        let (ya, yb) = ((fh as f64 * 0.22) as u32, (fh as f64 * 0.78) as u32);
+        let (rx, ry) = (((fw as f64 * 0.005) as u32).max(1), ((fh as f64 * 0.005) as u32).max(1));
+        for y in ya..yb {
+            for x in xa..xb {
+                if x < xa + rx || x >= xb - rx || y < ya + ry || y >= yb - ry {
+                    let i = ((y * fw + x) * 4) as usize;
+                    buf[i] = 250;
+                    buf[i + 1] = 250;
+                    buf[i + 2] = 250;
+                }
+            }
+        }
+        let mut c = ctx(&o, Screen::MatchHub);
+        c.frame = Some((&buf, fw, fh));
+        let mut w = WeeklyEvent::new();
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Confirm));
+        assert!(w.queue.len() <= 1, "直接按 A 进入，不该再排左×4/右×1");
     }
 
     /// 比赛页停太久（20 拍起，每 5 拍一次）要 B 退回主菜单重进，不能原地等。

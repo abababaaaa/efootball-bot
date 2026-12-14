@@ -211,10 +211,11 @@ impl VigemPad {
 
 impl Drop for VigemPad {
     fn drop(&mut self) {
-        // 退出时先松开所有键再拔掉设备：
-        // 直接 unplug 会让游戏看到「手柄突然消失」而弹提示，
-        // 而卡在按下状态更糟——游戏会一直往一个方向跑。
+        // 退出时先归零全部按键与双摇杆并留出短暂驱动刷出窗口，再拔掉虚拟设备：
+        // 避免残留微码/按键状态或 0ms 瞬断在游戏侧 XInput 轮询线程里引发异常。
+        self.stick = (0, 0);
         let _ = self.release_all();
+        thread::sleep(Duration::from_millis(40));
         let _ = self.target.unplug();
     }
 }

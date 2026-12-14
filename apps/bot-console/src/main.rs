@@ -1089,6 +1089,9 @@ impl ConsoleApp {
         // 先收推送层：积压直接丢弃（停止摘要本身会带总场次，
         // 明细在用户已经关掉程序后再炸一串推送是反效果）。
         self.feed.session_stop();
+        // 先注销 GUI 线程的 DWM 原生缩略图，再通知引擎线程收尾，
+        // 避免 DwmUnregisterThumbnail 与引擎线程的 WGC 释放/窗口还原并发争抢游戏 HWND。
+        self.close_preview(None);
         match self.runtime.stop() {
             Ok(()) => {
                 if self.engine.is_connected() {
@@ -1104,7 +1107,6 @@ impl ConsoleApp {
             }
             Err(err) => self.log(format!("停止失败：{err}")),
         }
-        self.close_preview(None);
         cx.notify();
     }
 
@@ -1422,11 +1424,12 @@ impl ConsoleApp {
             } else if msg.is_ev(ev::PONG) {
                 self.log("引擎心跳正常");
             } else if msg.is_ev(ev::STOPPED) {
+                self.close_preview(None);
                 let _ = self.runtime.stop();
                 self.log("引擎已停止会话");
                 self.engine.shutdown();
-                self.close_preview(None);
             } else if msg.is_ev(ev::EXITED) {
+                self.close_preview(None);
                 let reason = msg.Text.clone().unwrap_or_else(|| "未知原因".into());
                 let _ = self.runtime.stop();
                 self.log(format!("引擎退出：{reason}"));
@@ -1435,7 +1438,6 @@ impl ConsoleApp {
                     self.env.game_found = false;
                     self.game_hwnd = 0;
                 }
-                self.close_preview(None);
                 let cfg_done = self.cfg(cx);
                 let clean_finish = !reason.contains("失败")
                     && !reason.contains("PAD_TAKEOVER_BLOCKED")

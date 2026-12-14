@@ -378,8 +378,9 @@ impl ProxyPad {
         if !self.connected {
             return;
         }
-        self.set_active(false, true);
+        // 先发布全零按键状态，再置 PANIC 并撤 ACTIVE，保证代理侧交还瞬间不会读到残留按键。
         self.reset_all();
+        self.set_active(false, true);
         self.connected = false;
     }
 

@@ -414,37 +414,32 @@ impl Ladder {
         ]) || ocr.contains_any(&["挑战清单", "完成挑战", "活动说明", "主要奖励"])
     }
 
-    /// 主菜单进「比赛」磁贴：下×5 → 归位最左 → 按需右移 → A。
-    ///
-    /// 队列里一次压完，逐拍由 `step` 顶端挤出 —— 一个 `step` 只能返回一个动作。
+    /// 主菜单进「比赛」磁贴：使用共享紧凑归位序列（下×3 → 左×5 → 右×off → A）。
     fn enter_match_from_main_menu(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
-        let mut seq = vec![ActionKind::Down; 5];
-        match hub_tile::find_main_menu_match_offset(ctx.ocr) {
+        let off = match hub_tile::find_main_menu_match_offset(ctx.ocr) {
             Some(off) => {
                 self.log_info(format!(
-                    "主菜单导航：下×5→归位最左{}→A（OCR 定位比赛在第 {} 格）",
+                    "主菜单导航：下×{}→左×{}{}→A（OCR 定位比赛在第 {} 格）",
+                    hub_tile::MAIN_MENU_DOWN_SAT,
+                    hub_tile::MAIN_MENU_LEFT_SAT,
                     if off > 0 { format!("→右×{off}") } else { String::new() },
                     off + 1
                 ));
-                seq.extend(std::iter::repeat(ActionKind::Left).take(6));
-                if off > 0 {
-                    seq.extend(std::iter::repeat(ActionKind::Right).take(off));
-                }
+                off
             }
             None => {
-                self.log_info("主菜单导航：下×5→左×6→A（OCR 未读全底部磁贴，回退饱和归位）");
-                seq.extend(std::iter::repeat(ActionKind::Left).take(6));
+                self.log_info(format!(
+                    "主菜单导航：下×{}→左×{}→A（OCR 未读全底部磁贴，回退饱和归位）",
+                    hub_tile::MAIN_MENU_DOWN_SAT,
+                    hub_tile::MAIN_MENU_LEFT_SAT
+                ));
+                0
             }
-        }
-        seq.push(ActionKind::Confirm);
-        self.begin_queue(ctx.screen, seq)
+        };
+        self.begin_queue(ctx.screen, hub_tile::main_menu_match_seq(off))
     }
 
-    /// 比赛页磁贴行扫一格：左×6 归位 → 右×slot → A。
-    ///
-    /// OCR 能定位就优先用实时定位（磁贴行随活动增减会左右漂移，
-    /// 2026-11-22 实机联赛从第 3 卡移到第 2 卡，写死右×2 每次都按进「我的联赛」）；
-    /// 读不全才回退固定扫描。
+    /// 比赛页磁贴行扫一格：焦点已在「eFootball联赛」直接按 A，否则左×4 归位 → 右×slot → A。
     fn scan_hub_tiles(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
         let slot = match hub_tile::find_tile_offset(ctx.ocr, "eFootball联赛") {
             Some(os) => {
@@ -453,7 +448,7 @@ impl Ladder {
                     os + 1,
                     os
                 ));
-                os as u32
+                os
             }
             None => {
                 let slot = (HUB_START_SLOT + self.hub_try) % HUB_SLOTS;
@@ -461,15 +456,15 @@ impl Ladder {
                     "比赛页：磁贴行读不全，回退固定扫描 右×{slot} → A（试第 {} 卡）",
                     slot + 1
                 ));
-                slot
+                slot as usize
             }
         };
         self.hub_try = self.hub_try.saturating_add(1);
-        let mut seq = vec![ActionKind::Left; 6];
-        if slot > 0 {
-            seq.extend(std::iter::repeat(ActionKind::Right).take(slot as usize));
+        let (focused, seq) =
+            hub_tile::hub_nav_seq(ctx.ocr, ctx.frame, "eFootball联赛", slot);
+        if focused {
+            self.log_info("比赛页：焦点已在「eFootball™联赛」磁贴，直接按 A 进入（跳过重复归位）");
         }
-        seq.push(ActionKind::Confirm);
         self.begin_queue(ctx.screen, seq)
     }
 
@@ -1032,8 +1027,8 @@ mod tests {
                 other => panic!("导航序列里出现了意料外的动作：{other:?}"),
             }
         }
-        assert_eq!(downs, 5, "下×5 进底部卡行");
-        assert_eq!(lefts, 6, "归位最左");
+        assert_eq!(downs, hub_tile::MAIN_MENU_DOWN_SAT, "下×3 进底部卡行");
+        assert_eq!(lefts, hub_tile::MAIN_MENU_LEFT_SAT, "归位最左");
         assert_eq!(confirm, 1, "最后按 A");
     }
 
@@ -1059,7 +1054,7 @@ mod tests {
             }
             assert!(lefts + rights < 20, "序列不该无限长");
         }
-        assert_eq!(lefts, 6);
+        assert_eq!(lefts, hub_tile::HUB_LEFT_SAT);
         assert_eq!(rights, 1, "OCR 定位在第 2 卡 → 右×1");
     }
 
@@ -1081,8 +1076,8 @@ mod tests {
             }
             assert!(lefts + rights < 20, "序列不该无限长");
         }
-        assert_eq!(lefts, 6);
-        assert_eq!(rights, HUB_START_SLOT, "读不全时回退固定起点");
+        assert_eq!(lefts, hub_tile::HUB_LEFT_SAT);
+        assert_eq!(rights, HUB_START_SLOT as usize, "读不全时回退固定起点");
     }
 
     #[test]

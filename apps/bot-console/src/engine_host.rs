@@ -450,6 +450,10 @@ impl LocalEngine {
                             LoopOutcome::Completed(reason) | LoopOutcome::Failed(reason) => {
                                 let _ = tx_evt.send(Msg::ev_log("Info", reason));
                                 let _ = tx_evt.send(Msg::ev_stopped());
+                                // 自然结束/异常停机同样直接走尾部确定性清理（先 drop WGC/手柄，再还原窗口），
+                                // 避免在循环内 WGC 仍活跃时提前调用 parker.stop() 引发游戏闪退。
+                                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                should_exit = true;
                             }
                             LoopOutcome::Continue => {}
                         }
@@ -562,39 +566,48 @@ impl LocalEngine {
                     let cur_hwnd = if live_hwnd != 0 { live_hwnd } else { io.hwnd };
                     let session_live =
                         matches!(engine.session().phase(), bot_engine::SessionPhase::Running);
-                    if let Some(p) = parker.as_mut() {
-                        if session_live {
-                            if park_active && parked_hwnd != 0 && cur_hwnd != parked_hwnd {
-                                p.stop();
-                                park_active = false;
+                    // 正在退出线程时跳过循环内的 parker.stop()，留到循环外 `drop(engine)`
+                    // （先关闭 WGC 捕获与虚拟手柄）之后再还原窗口，避免并发触发 DXGI/DWM 异常。
+                    if !should_exit {
+                        if let Some(p) = parker.as_mut() {
+                            if session_live {
+                                if park_active && parked_hwnd != 0 && cur_hwnd != parked_hwnd {
+                                    p.stop();
+                                    park_active = false;
+                                    park_attempted = false;
+                                }
+                                if !park_active && !park_attempted && !park_black_disabled && cur_hwnd != 0 {
+                                    park_attempted = true;
+                                    if p.start(cur_hwnd, io.park_watchdog_ms) {
+                                        park_active = true;
+                                        parked_hwnd = cur_hwnd;
+                                    }
+                                }
+                            } else {
+                                if park_active {
+                                    // 暂停态把窗口还原回可见，方便用户看一眼/手动接管。
+                                    p.stop();
+                                    park_active = false;
+                                    parked_hwnd = 0;
+                                }
                                 park_attempted = false;
                             }
-                            if !park_active && !park_attempted && !park_black_disabled && cur_hwnd != 0 {
-                                park_attempted = true;
-                                if p.start(cur_hwnd, io.park_watchdog_ms) {
-                                    park_active = true;
-                                    parked_hwnd = cur_hwnd;
-                                }
-                            }
-                        } else {
-                            if park_active {
-                                // 用户点停止 / 场次跑完 / 出错中止都会走到这里：
-                                // 把窗口放回原位，别让看门狗继续跟用户抢窗口。
-                                p.stop();
-                                park_active = false;
-                                parked_hwnd = 0;
-                            }
-                            park_attempted = false;
                         }
                     }
 
                     // 预览帧：单独走一条无锁的「最新帧」槽位，不挤事件通道。
                     // 帧是几 MB 的像素，走 Msg（String 字段）要么 base64 膨胀 33%，
                     // 要么每帧分配——都不合适。这里只保留最新一帧，旧的直接丢弃。
-                    if let Some((bgra, w, h)) = engine.preview_frame() {
-                        if let Ok(mut slot) = frame_slot.lock() {
-                            *slot = Some((bgra, w, h));
+                    if !should_exit {
+                        if let Some((bgra, w, h)) = engine.preview_frame() {
+                            if let Ok(mut slot) = frame_slot.lock() {
+                                *slot = Some((bgra, w, h));
+                            }
                         }
+                    }
+
+                    if should_exit {
+                        break;
                     }
 
                     thread::sleep(Duration::from_millis(100));
@@ -603,28 +616,21 @@ impl LocalEngine {
                         hb_start.elapsed().as_millis() as u64,
                         std::sync::atomic::Ordering::SeqCst,
                     );
-
-                    if should_exit {
-                        break;
-                    }
                 }
 
-                // 线程退出前必须恢复物理手柄。
-                //
-                // 这是**安全底线**：不恢复的话，用户的真实手柄会一直处于禁用状态，
-                // 得手动去设备管理器启用——那是最糟的体验。
-                // 正常停、出错停、线程收尾，都会走到这里。
-                //
-                // 为什么不走 `RealIo::release_pads`：`rio` 已被 `Engine` 持有，这里拿不到。
-                // 而 `restore_all` 是**按恢复记录文件**工作的，与具体 RealIo 实例无关——
-                // 这也正是把记录落盘而不仅存内存的原因。
-                //
-                // **`unless_other_session` 那一层不能省**：用户点了「停止」马上又点
-                // 「开始」时，正常路径是「stop 撤标记 → 新会话写标记」；但如果旧线程
-                // 收尾慢了一拍，「停止挂机」与「重新开始」在界面上只隔几百毫秒，
-                // 旧线程这一刀恢复会把**新会话刚做的接管**当场撤销 —— 新会话以为
-                // 手柄在玩家 2、游戏却读到玩家 1 的真实手柄，挂机完全无效，
-                // 而日志里两条都写着「成功」。
+                // 确定性安全收尾顺序（防流程终止瞬间引发游戏闪退）：
+                // 1) 先显式 drop `engine`：彻底关闭 WGC 捕获会话/帧池并释放虚拟手柄（ProxyPad / VigemPad）；
+                // 2) 短暂缓冲 80ms，让 DWM 完成捕获表面解绑、XInput/ViGEm 驱动完成状态收敛；
+                // 3) 再停靠还原游戏窗口透明穿透属性（绝不与活跃 WGC 并发改 HWND 样式）；
+                // 4) 再恢复物理手柄（绝不与 ViGEm 拔出并发制造 PnP 风暴）；
+                // 5) 最后恢复游戏音频会话静音。
+                drop(engine);
+                thread::sleep(Duration::from_millis(80));
+
+                if let Some(mut p) = parker.take() {
+                    p.stop();
+                }
+
                 match bot_padctl::restore_all_unless_other_session(&data_dir_for_cleanup) {
                     Some((n, msg)) => {
                         if n > 0 {
@@ -642,13 +648,6 @@ impl LocalEngine {
                 // 退出会话时若曾静音游戏，自动恢复游戏音频会话音量
                 if game_muted || io.mute_game {
                     let _ = bot_sys::audio::apply_game_mute(false);
-                }
-
-                // 后台停靠的还原要放在手柄恢复之后：先把手柄还回去（安全底线），
-                // 再把窗口放回原处。`Drop` 里也会 stop，但那要等 `parker` 出作用域，
-                // 显式停一次能把「已还原（校正 N 次）」这条日志发出去。
-                if let Some(mut p) = parker.take() {
-                    p.stop();
                 }
             });
 

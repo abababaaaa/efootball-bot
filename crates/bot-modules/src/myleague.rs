@@ -528,11 +528,8 @@ impl MyLeague {
         })
     }
 
-    fn navigate(&mut self, screen: Screen, down: usize, right: usize) -> StepOutcome {
-        self.nav_queue.replace_on(screen, std::iter::repeat_n(ActionKind::Down, down)
-            .chain([ActionKind::Left; 6])
-            .chain(std::iter::repeat_n(ActionKind::Right, right))
-            .chain([ActionKind::Confirm]));
+    fn navigate_seq(&mut self, screen: Screen, seq: Vec<ActionKind>) -> StepOutcome {
+        self.nav_queue.replace_on(screen, seq);
         self.nav_cooldown = 3;
         self.nav_queue.peek_for(screen).map_or(StepOutcome::Wait, StepOutcome::Act)
     }
@@ -832,22 +829,30 @@ impl Scenario for MyLeague {
                 StepOutcome::Act(ActionKind::AdvanceResult)
             }
             Screen::MatchHub => {
-                // 比赛大厅三格磁贴页：定位「我的联赛」磁贴（读不全退回第 3 卡 = 右×2）
-                if crate::hub_tile::is_focused_on_target(ctx.ocr, ctx.frame, "我的联赛")
-                    == Some(true)
-                {
-                    return StepOutcome::Act(ActionKind::Confirm);
-                }
+                // 比赛大厅三格磁贴页：焦点已在「我的联赛」则直接按 A，否则用共享紧凑序列导航。
                 let Some(off) = crate::hub_tile::find_tile_offset(ctx.ocr, "我的联赛") else {
+                    if crate::hub_tile::is_focused_on_target(ctx.ocr, ctx.frame, "我的联赛")
+                        == Some(true)
+                    {
+                        return StepOutcome::Act(ActionKind::Confirm);
+                    }
                     return StepOutcome::Wait;
                 };
-                self.navigate(ctx.screen, 0, off as usize)
+                let (focused, seq) =
+                    crate::hub_tile::hub_nav_seq(ctx.ocr, ctx.frame, "我的联赛", off);
+                if focused {
+                    return StepOutcome::Act(ActionKind::Confirm);
+                }
+                self.navigate_seq(ctx.screen, seq)
             }
             Screen::MainMenu | Screen::LeaguePage | Screen::DifficultyPage => {
                 // 若在顶层主菜单（底部「比赛 / 我的球队 / 合约」卡片行可读）：先进「比赛」大厅
                 if ctx.screen == Screen::MainMenu {
                     if let Some(off) = crate::hub_tile::find_main_menu_match_offset(ctx.ocr) {
-                        return self.navigate(ctx.screen, 5, off as usize);
+                        return self.navigate_seq(
+                            ctx.screen,
+                            crate::hub_tile::main_menu_match_seq(off),
+                        );
                     }
                 }
 
@@ -958,7 +963,7 @@ mod tests {
     #[test]
     fn arriving_at_hub_revokes_menu_navigation() {
         let mut m = ml();
-        m.navigate(Screen::MainMenu, 5, 1);
+        m.navigate_seq(Screen::MainMenu, crate::hub_tile::main_menu_match_seq(1));
         m.on_action_receipt(ActionKind::Down, bot_engine::ActionReceipt::Deferred);
         let o = ocr_with(&[]);
         let c = ctx(&o, Screen::MatchHub, ModuleConfig::default());

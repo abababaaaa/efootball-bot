@@ -21,7 +21,55 @@
 //! 未聚焦卡 0~41。白框熄灭且卡面图案不亮的帧（用户「焦点活动没闪」那一帧）
 //! 全员 <100 → 返回 `None`，让调用方继续等，**绝不在读不出时误判成「已经在目标卡上」**。
 
+use bot_engine::decide::{ActionKind, Screen};
 use bot_vision::OcrResult;
+
+/// 共享主菜单/比赛页允许的页面通行证集合：
+/// 共享分类器在新主菜单与比赛页之间偶发抖动（`MainMenu` ↔ `MatchHub`），
+/// 导航序列绑定这对页面通行证，避免抖动时中途清空队列重头再走一遍。
+pub const MENU_HUB_SCREENS: [Screen; 2] = [Screen::MainMenu, Screen::MatchHub];
+
+/// 主菜单底部卡片行共 5 格、纵向最多 2~3 层：下×3 + 左×5 足以饱和归位，避免无意义的超量连按。
+pub const MAIN_MENU_DOWN_SAT: usize = 3;
+pub const MAIN_MENU_LEFT_SAT: usize = 5;
+
+/// 比赛大厅磁贴行仅 3~4 格：左×4 足以饱和归位最左卡。
+pub const HUB_LEFT_SAT: usize = 4;
+
+/// 构造「主菜单 → 比赛大厅」导航键序：下×3 → 左×5 → 右×offset → A。
+pub fn main_menu_match_seq(offset: usize) -> Vec<ActionKind> {
+    let mut seq = Vec::with_capacity(MAIN_MENU_DOWN_SAT + MAIN_MENU_LEFT_SAT + offset + 1);
+    seq.extend(std::iter::repeat_n(ActionKind::Down, MAIN_MENU_DOWN_SAT));
+    seq.extend(std::iter::repeat_n(ActionKind::Left, MAIN_MENU_LEFT_SAT));
+    seq.extend(std::iter::repeat_n(ActionKind::Right, offset));
+    seq.push(ActionKind::Confirm);
+    seq
+}
+
+/// 构造「比赛大厅 → 第 `slot` 格磁贴」导航键序：左×4 → 右×slot → A。
+pub fn hub_tile_seq(slot: usize) -> Vec<ActionKind> {
+    let mut seq = Vec::with_capacity(HUB_LEFT_SAT + slot + 1);
+    seq.extend(std::iter::repeat_n(ActionKind::Left, HUB_LEFT_SAT));
+    seq.extend(std::iter::repeat_n(ActionKind::Right, slot));
+    seq.push(ActionKind::Confirm);
+    seq
+}
+
+/// 比赛大厅磁贴智能导航：
+/// - 若白框已确认落在 `target` 卡上，直接返回 `(true, [Confirm])` 一步进入，省去整套归位重扫；
+/// - 否则返回 `(false, hub_tile_seq(slot))` 饱和归位后移到目标格进入。
+pub fn hub_nav_seq(
+    ocr: &OcrResult,
+    frame: Option<Frame<'_>>,
+    target: &str,
+    slot: usize,
+) -> (bool, Vec<ActionKind>) {
+    if is_focused_on_target(ocr, frame, target) == Some(true) {
+        (true, vec![ActionKind::Confirm])
+    } else {
+        (false, hub_tile_seq(slot))
+    }
+}
 
 /// 磁贴标题（大字印在卡片下半部；描述句不是整词，不参与）。
 const TITLES: [&str; 3] = ["锦标赛", "活动", "我的联赛"];
@@ -377,5 +425,47 @@ mod tests {
             word("任务", 0.75, 0.80),
         ]);
         assert_eq!(find_main_menu_match_offset(&o), None);
+    }
+
+    #[test]
+    fn hub_nav_seq_short_circuits_when_already_focused() {
+        let o = ocr(&[
+            word("锦标赛", 0.20, 0.45),
+            word("活动", 0.52, 0.45),
+            word("我的联赛", 0.80, 0.45),
+        ]);
+        let lit = frame_with_rings(&[1]);
+        let (focused, seq) = hub_nav_seq(&o, Some((&lit, 640, 360)), "活动", 1);
+        assert!(focused);
+        assert_eq!(seq, vec![ActionKind::Confirm]);
+
+        let dark = frame_with_rings(&[]);
+        let (focused2, seq2) = hub_nav_seq(&o, Some((&dark, 640, 360)), "活动", 1);
+        assert!(!focused2);
+        assert_eq!(
+            seq2,
+            vec![
+                ActionKind::Left,
+                ActionKind::Left,
+                ActionKind::Left,
+                ActionKind::Left,
+                ActionKind::Right,
+                ActionKind::Confirm,
+            ]
+        );
+    }
+
+    #[test]
+    fn main_menu_match_seq_uses_compact_saturation() {
+        let seq = main_menu_match_seq(0);
+        assert_eq!(
+            seq.iter().filter(|a| **a == ActionKind::Down).count(),
+            MAIN_MENU_DOWN_SAT
+        );
+        assert_eq!(
+            seq.iter().filter(|a| **a == ActionKind::Left).count(),
+            MAIN_MENU_LEFT_SAT
+        );
+        assert_eq!(seq.last(), Some(&ActionKind::Confirm));
     }
 }

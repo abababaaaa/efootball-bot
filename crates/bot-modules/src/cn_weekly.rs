@@ -312,7 +312,17 @@ impl CnWeekly {
         self.pending_event_slot = None;
         self.event_move = None;
         self.queue_from_home_nav = false;
-        self.queue.replace_on(self.queue_screen, seq.iter().copied());
+        const CN_MENU_SCREENS: [Screen; 4] = [
+            Screen::MainMenu,
+            Screen::MatchHub,
+            Screen::CnWeeklyPage,
+            Screen::Unknown,
+        ];
+        if CN_MENU_SCREENS.contains(&self.queue_screen) {
+            self.queue.replace(&CN_MENU_SCREENS, seq.iter().copied());
+        } else {
+            self.queue.replace_on(self.queue_screen, seq.iter().copied());
+        }
         self.cooldown = frames(wait_ms);
         self.next()
     }
@@ -562,11 +572,11 @@ impl CnWeekly {
         }
         let slot = self.slot_index.clamp(0, MAX_EVENT_SLOTS) as u32;
         self.info(format!(
-            "活动列表（对阵电脑）：下进 PVE 卡行 → 左×6 归位首卡 → 右×{slot} 到槽位 {} → A 进活动",
+            "活动列表（对阵电脑）：下进 PVE 卡行 → 左×4 归位首卡 → 右×{slot} 到槽位 {} → A 进活动",
             self.slot_index
         ));
         let mut seq = vec![ActionKind::Down];
-        for _ in 0..6 {
+        for _ in 0..4 {
             seq.push(ActionKind::Left);
         }
         for _ in 0..slot {
@@ -1797,9 +1807,25 @@ impl Scenario for CnWeekly {
 
         // ---- 比赛中 ----
         let cw = brain::classify_with_frame(ctx.ocr, ctx.frame);
-        if self.queue_screen != ctx.screen || cw != self.last_screen
-            || ctx.screen.is_in_match_like() || ctx.screen == Screen::FullTime
-            || crate::is_cn_skip_confirm_dialog(ctx.ocr) || ctx.ocr.contains("对局获胜")
+        // 模块自有分类 `cw` 未变（例如仍稳定停在主页或活动列表）而仅共享分类器在
+        // MainMenu / MatchHub / CnWeeklyPage 之间抖动时，不清空队列也不清零冷却，
+        // 避免刚点完「比赛」或「比赛活动」就因分类抖动立刻重复点击/重跑归位序列。
+        let cw_menu_flicker = cw != CwScreen::None
+            && cw == self.last_screen
+            && matches!(
+                self.queue_screen,
+                Screen::MainMenu | Screen::MatchHub | Screen::CnWeeklyPage | Screen::Unknown
+            )
+            && matches!(
+                ctx.screen,
+                Screen::MainMenu | Screen::MatchHub | Screen::CnWeeklyPage | Screen::Unknown
+            );
+        if (!cw_menu_flicker && self.queue_screen != ctx.screen)
+            || cw != self.last_screen
+            || ctx.screen.is_in_match_like()
+            || ctx.screen == Screen::FullTime
+            || crate::is_cn_skip_confirm_dialog(ctx.ocr)
+            || ctx.ocr.contains("对局获胜")
         {
             self.queue.clear();
             self.queue_from_home_nav = false;
