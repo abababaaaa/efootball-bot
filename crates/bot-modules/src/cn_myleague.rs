@@ -64,8 +64,8 @@ const MODERN_DIFF_BACK_ROUNDS: [u32; 2] = [4, 7];
 const STUCK_CONFIRM_STREAK: u32 = 12;
 
 /// 国服主页导航序列：上×2 归位页签行 → 左×4 回最左「推荐」→ 右进「比赛」页签
-/// → 下（落最左「比赛活动」卡）→ 右×2（经「天梯巅峰赛」到「我的联赛」卡）→ A。
-pub const HOME_NAV: [ActionKind; 11] = [
+/// → 下（落中列「天梯巅峰赛」卡）→ 右（到右列上「我的联赛」卡）→ A。
+pub const HOME_NAV: [ActionKind; 10] = [
     ActionKind::Up,
     ActionKind::Up,
     ActionKind::Left,
@@ -74,7 +74,6 @@ pub const HOME_NAV: [ActionKind; 11] = [
     ActionKind::Left,
     ActionKind::Right,
     ActionKind::Down,
-    ActionKind::Right,
     ActionKind::Right,
     ActionKind::Confirm,
 ];
@@ -1117,7 +1116,6 @@ mod tests {
                 ActionKind::Left,
                 ActionKind::Right,
                 ActionKind::Down,
-                ActionKind::Right,
                 ActionKind::Right,
                 ActionKind::Confirm,
             ],

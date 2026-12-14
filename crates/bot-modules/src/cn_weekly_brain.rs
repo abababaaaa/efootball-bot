@@ -447,11 +447,13 @@ pub fn classify_with_frame(ocr: &OcrResult, frame: Frame<'_>) -> CwScreen {
     let settings_body = contains(ocr, "教练模式")
         && (contains(ocr, "选择的球队") || contains(ocr, "完全托管"));
     let tour_home_body = contains(ocr, "前往比赛") && contains(ocr, "活动设置");
-    let promotion_road_body = contains(ocr, "前往比赛")
-        && (contains(ocr, "通关奖励")
+    let promotion_road_body = (contains(ocr, "前往比赛") || contains(ocr, "重新挑战"))
+        && (contains(ocr, "晋级挑战")
+            || contains(ocr, "通关奖励")
             || contains(ocr, "通关阵容加成")
             || contains(ocr, "我的道具")
-            || contains(ocr, "通关随机奖励"));
+            || contains(ocr, "通关随机奖励")
+            || contains(ocr, "重试次数"));
     let event_body = tour_home_body || event_home_body;
     let challenge_card_body = event_body && contains(ocr, "完成挑战");
     let bracket_body = contains(ocr, "重置") || contains(ocr, "冠军杯");
@@ -891,7 +893,8 @@ pub fn is_control_probe_page(cw: CwScreen, ml_is_league_page: bool) -> bool {
 /// 为什么不能直接用通用 `detect_control_mode`：
 /// 晋级之路主页 `y ∈ [0.10, 0.19]` 处是带亮白队徽的关卡条（1~7 关），会污染通用扫窗的
 /// `y1=0.19` 包围盒导致返回 `Unknown`；且胶囊自带亮白外框，直接看包围盒宽度会误判。
-/// 这里严格只采胶囊内部两枚图标（`y ∈ [0.024, 0.068]`）：
+/// 这里严格只采胶囊内部两枚图标（`y ∈ [0.024, 0.068]`），按相对面积占比判定以适配
+/// 640×360 ~ 4K 全分辨率：
 /// - 左（手柄）：`x ∈ [0.674, 0.706]`
 /// - 右（小人）：`x ∈ [0.718, 0.748]`
 pub fn detect_promotion_road_control_mode(frame: Frame<'_>) -> ControlMode {
@@ -901,15 +904,17 @@ pub fn detect_promotion_road_control_mode(frame: Frame<'_>) -> ControlMode {
     if w < 320 || h < 240 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return ControlMode::Unknown;
     }
-    let count_bright = |fx0: f64, fx1: f64| -> u32 {
+    let bright_share = |fx0: f64, fx1: f64| -> (u32, f64) {
         let x0 = ((fx0 * w as f64) as usize).min(w as usize - 1);
         let x1 = ((fx1 * w as f64) as usize).min(w as usize);
         let y0 = ((0.024 * h as f64) as usize).min(h as usize - 1);
         let y1 = ((0.068 * h as f64) as usize).min(h as usize);
         let mut hits = 0u32;
+        let mut total = 0u32;
         for y in y0..y1 {
             let row = y * (w as usize) * 4;
             for x in x0..x1 {
+                total += 1;
                 let i = row + x * 4;
                 let lum = (bgra[i] as u32 + bgra[i + 1] as u32 + bgra[i + 2] as u32) / 3;
                 if lum >= 185 {
@@ -917,13 +922,20 @@ pub fn detect_promotion_road_control_mode(frame: Frame<'_>) -> ControlMode {
                 }
             }
         }
-        hits
+        let share = if total > 0 {
+            hits as f64 / total as f64
+        } else {
+            0.0
+        };
+        (hits, share)
     };
-    let left_pad = count_bright(0.674, 0.706);
-    let right_ai = count_bright(0.718, 0.748);
-    if right_ai >= 15 && right_ai * 10 >= left_pad * 14 {
+    let (left_hits, left_share) = bright_share(0.674, 0.706);
+    let (right_hits, right_share) = bright_share(0.718, 0.748);
+    // 至少 6 个亮像素且占比 ≥ 2.5%，同时一侧达到另一侧的 1.4 倍以上。
+    const MIN_SHARE: f64 = 0.025;
+    if right_hits >= 6 && right_share >= MIN_SHARE && right_share >= left_share * 1.4 {
         ControlMode::AiAgent
-    } else if left_pad >= 15 && left_pad * 10 >= right_ai * 14 {
+    } else if left_hits >= 6 && left_share >= MIN_SHARE && left_share >= right_share * 1.4 {
         ControlMode::PlayerPad
     } else {
         ControlMode::Unknown
@@ -958,11 +970,15 @@ pub fn detect_control_mode(frame: Frame<'_>) -> ControlMode {
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
             }
-            x += 2;
+            x += 1;
         }
-        y += 2;
+        y += 1;
     }
-    if hits < CONTROL_MIN_HITS || min_x > max_x || min_y > max_y {
+    // 逐像素扫描（消除步长=2 时 1px 细白框因奇偶对齐被漏扫的问题），
+    // 最小命中数按分辨率面积折算（兼容 640×360 ~ 4K）。
+    let scale = ((w as f64 * h as f64) / (1280.0 * 720.0)).clamp(0.25, 4.0);
+    let min_hits = ((CONTROL_MIN_HITS as f64 * 2.2) * scale).round().max(100.0) as u32;
+    if hits < min_hits || min_x > max_x || min_y > max_y {
         return ControlMode::Unknown;
     }
     let bw = (max_x - min_x) as f64 / w as f64;
@@ -973,23 +989,26 @@ pub fn detect_control_mode(frame: Frame<'_>) -> ControlMode {
         return ControlMode::Unknown;
     }
     let split = (min_x + max_x) / 2;
-    // 单枚图标的亮块（宽 0.05~0.095）：只有**选中的那一枚**会带亮底，
-    // 位置在扫描窗中点的右边 = 小人（AI 代打），左边 = 手柄。
-    // 两枚一起亮（宽 > 0.095）才轮到左右亮像素占比去比。
-    if bw < 0.095 {
-        let window_mid = ((CONTROL_SCAN_X0 + CONTROL_SCAN_X1) / 2.0 * w as f64) as i64;
-        return if split > window_mid {
-            ControlMode::AiAgent
-        } else {
-            ControlMode::PlayerPad
-        };
-    }
+
+    // 先对包围盒内缩掉外框（水平各缩 10%，垂直各缩 18%）后比较左右半区亮像素占比：
+    // - 新版带白框的双图标胶囊（实机宽约 0.078 < 0.095，中心 x≈0.711 > window_mid=0.710）：
+    //   去框后高亮图标一侧远亮于灰图标一侧，直接按左右占比判定，绝不会误走中心点把
+    //   「手柄」错判成「小人」。
+    // - 旧版单枚实心亮底块（宽 0.05~0.095）：内缩后左右几乎全亮（均 ≥ 0.65 且比值接近 1），
+    //   再落回位置法（扫描窗中点右侧 = 小人，左侧 = 手柄）。
+    let pad_x = (((max_x - min_x) as f64) * 0.10).round() as i64;
+    let pad_y = (((max_y - min_y) as f64) * 0.18).round() as i64;
+    let ix0 = (min_x + pad_x).min(split);
+    let ix1 = (max_x - pad_x).max(split);
+    let iy0 = (min_y + pad_y).min(max_y);
+    let iy1 = (max_y - pad_y).max(iy0);
+
     let (mut left_hit, mut left_total) = (0u32, 0u32);
     let (mut right_hit, mut right_total) = (0u32, 0u32);
-    let mut y = min_y;
-    while y <= max_y {
-        let mut x = min_x;
-        while x <= max_x {
+    let mut y = iy0;
+    while y <= iy1 {
+        let mut x = ix0;
+        while x <= ix1 {
             let i = ((y as u32 * w + x as u32) * 4) as usize;
             let lum = (bgra[i] as f64 + bgra[i + 1] as f64 + bgra[i + 2] as f64) / 3.0;
             let lit = lum > 150.0;
@@ -1004,9 +1023,9 @@ pub fn detect_control_mode(frame: Frame<'_>) -> ControlMode {
                     right_hit += 1;
                 }
             }
-            x += 2;
+            x += 1;
         }
-        y += 2;
+        y += 1;
     }
     let left = if left_total > 0 {
         left_hit as f64 / left_total as f64
@@ -1019,12 +1038,23 @@ pub fn detect_control_mode(frame: Frame<'_>) -> ControlMode {
         0.0
     };
     if right >= CONTROL_LUMA_SHARE && right > left * CONTROL_SHARE_RATIO {
-        ControlMode::AiAgent
-    } else if left >= CONTROL_LUMA_SHARE && left > right * CONTROL_SHARE_RATIO {
-        ControlMode::PlayerPad
-    } else {
-        ControlMode::Unknown
+        return ControlMode::AiAgent;
     }
+    if left >= CONTROL_LUMA_SHARE && left > right * CONTROL_SHARE_RATIO {
+        return ControlMode::PlayerPad;
+    }
+
+    // 只有「实心单亮块」（左右内缩区都高度填满 ≥ 0.65）且宽度 < 0.095 时，
+    // 才使用扫描窗中点判定；空心白框或左右亮度模糊的胶囊一律返回 Unknown，禁止误判。
+    if bw < 0.095 && left >= 0.65 && right >= 0.65 {
+        let window_mid = ((CONTROL_SCAN_X0 + CONTROL_SCAN_X1) / 2.0 * w as f64) as i64;
+        return if split > window_mid {
+            ControlMode::AiAgent
+        } else {
+            ControlMode::PlayerPad
+        };
+    }
+    ControlMode::Unknown
 }
 
 // ===========================================================================
@@ -1577,5 +1607,108 @@ mod tests {
         assert!(is_control_probe_page(CwScreen::Bracket, false));
         assert!(is_control_probe_page(CwScreen::None, true));
         assert!(!is_control_probe_page(CwScreen::None, false));
+    }
+
+    #[test]
+    fn promotion_challenge_retry_page_is_promotion_road_home_not_bracket() {
+        let o = flat(&[
+            ("球队实力", 0.15, 0.16),
+            ("晋级挑战", 0.51, 0.18),
+            ("通关奖励", 0.87, 0.62),
+            ("重试次数 1/3", 0.50, 0.77),
+            ("通关随机奖励累计领取0/10次", 0.84, 0.77),
+            ("返回", 0.10, 0.93),
+            ("重置", 0.30, 0.93),
+            ("阵容管理", 0.58, 0.93),
+            ("重新挑战", 0.92, 0.93),
+        ]);
+        assert_eq!(classify(&o), CwScreen::PromotionRoadHome);
+    }
+
+    #[test]
+    fn rechallenge_confirm_still_beats_promotion_background() {
+        let o = flat(&[
+            ("晋级挑战", 0.51, 0.18),
+            ("通关奖励", 0.87, 0.62),
+            ("重新挑战", 0.50, 0.30),
+            ("消耗资金可重新挑战当前关卡", 0.50, 0.45),
+        ]);
+        assert_eq!(classify(&o), CwScreen::RechallengeConfirm);
+    }
+
+    fn draw_outlined_capsule(w: u32, h: u32, left_lit: bool, right_lit: bool) -> Vec<u8> {
+        let mut f = dark_frame(w, h);
+        let cx0 = (0.672 * w as f64) as u32;
+        let cx1 = (0.750 * w as f64) as u32;
+        let cy0 = (0.014 * h as f64) as u32;
+        let cy1 = (0.076 * h as f64) as u32;
+        let border = (w / 480).max(1);
+        for y in cy0..=cy1 {
+            for x in cx0..=cx1 {
+                let on_border = x < cx0 + border
+                    || x + border > cx1
+                    || y < cy0 + border
+                    || y + border > cy1;
+                if on_border {
+                    let i = ((y * w + x) * 4) as usize;
+                    f[i] = 235;
+                    f[i + 1] = 235;
+                    f[i + 2] = 235;
+                }
+            }
+        }
+        let fill_icon = |f: &mut [u8], fx0: f64, fx1: f64, lum: u8| {
+            let ix0 = (fx0 * w as f64) as u32;
+            let ix1 = (fx1 * w as f64) as u32;
+            let iy0 = (0.030 * h as f64) as u32;
+            let iy1 = (0.060 * h as f64) as u32;
+            for y in iy0..iy1 {
+                for x in ix0..ix1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    f[i] = lum;
+                    f[i + 1] = lum;
+                    f[i + 2] = lum;
+                }
+            }
+        };
+        fill_icon(&mut f, 0.678, 0.703, if left_lit { 235 } else { 95 });
+        fill_icon(&mut f, 0.722, 0.744, if right_lit { 235 } else { 95 });
+        f
+    }
+
+    #[test]
+    fn outlined_capsule_is_detected_accurately_across_resolutions() {
+        for (w, h) in [(640, 360), (800, 450), (1024, 576), (1280, 720), (1920, 1080)] {
+            let pad = draw_outlined_capsule(w, h, true, false);
+            assert_eq!(
+                detect_promotion_road_control_mode(Some((&pad, w, h))),
+                ControlMode::PlayerPad,
+                "promotion detector left pad at {w}x{h}"
+            );
+            assert_eq!(
+                detect_control_mode(Some((&pad, w, h))),
+                ControlMode::PlayerPad,
+                "generic detector must not flip outlined capsule to AiAgent at {w}x{h}"
+            );
+
+            let ai = draw_outlined_capsule(w, h, false, true);
+            assert_eq!(
+                detect_promotion_road_control_mode(Some((&ai, w, h))),
+                ControlMode::AiAgent,
+                "promotion detector right ai at {w}x{h}"
+            );
+            assert_eq!(
+                detect_control_mode(Some((&ai, w, h))),
+                ControlMode::AiAgent,
+                "generic detector right ai at {w}x{h}"
+            );
+
+            let hollow = draw_outlined_capsule(w, h, false, false);
+            assert_eq!(
+                detect_control_mode(Some((&hollow, w, h))),
+                ControlMode::Unknown,
+                "hollow capsule border must stay Unknown at {w}x{h}"
+            );
+        }
     }
 }

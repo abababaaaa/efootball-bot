@@ -390,6 +390,109 @@ fn is_match_hub(joined: &str, lines: &[(f64, String)]) -> bool {
     })
 }
 
+/// 国服周活动赛后「三选一」奖励选择页（阵容奖励 / 特殊奖励 / 增能教练 / 超级球员 / 增幅道具 /
+/// 及未来改版后的任意三选一奖励页）。
+///
+/// 必须先于 `19c`（选中后右下角「RT 下一步」变蓝，否则会被当过场蓝条判 `InMatch`）
+/// 和 `26`（三块大白底卡片令 `probe.mostly_light=true`，否则会被判 `LeagueInfoPage` 按 B 卡死）。
+fn is_cn_weekly_reward_pick(j: &str, ws: &[W]) -> bool {
+    if contains_any(
+        j,
+        &[
+            "前往比赛",
+            "通关奖励",
+            "活动说明",
+            "活动时间",
+            "活动类型",
+            "挑战清单",
+            "对阵电脑",
+            "对阵玩家",
+            "活动设置",
+            "比赛历史",
+            "使用物品",
+            "消耗我的联赛积分",
+        ],
+    ) {
+        return false;
+    }
+
+    // 1. 已知显式奖励选择页特征
+    let bundle_words = ws
+        .iter()
+        .filter(|w| {
+            w.norm.contains("捆绑包") || w.norm.contains("晋级包") || w.norm.contains("组合包")
+        })
+        .count();
+    if bundle_words >= 2 {
+        return true;
+    }
+    if contains_any(j, &["阵容奖励", "阵容强化奖励"])
+        && (bundle_words >= 1
+            || (contains(j, "前锋") && contains(j, "中场"))
+            || (contains(j, "中场") && contains(j, "后场")))
+    {
+        return true;
+    }
+    if contains_any(j, &["特殊奖励", "等级强化奖励"])
+        && (contains(j, "等级提升")
+            || contains(j, "下一步")
+            || contains(j, "选择一个")
+            || (contains(j, "前锋") && contains(j, "中场"))
+            || (contains(j, "前场") && contains(j, "中场"))
+            || (contains(j, "中场") && contains(j, "后场")))
+    {
+        return true;
+    }
+    if contains_any(j, &["选择一个增能教练", "选择一个超级球员", "选择一个增幅道具"])
+        || (contains_any(j, &["增能教练", "超级球员"]) && contains_any(j, &["加入球队", "下一步"]))
+        || (contains(j, "增幅道具") && contains(j, "下一步"))
+    {
+        return true;
+    }
+
+    // 2. 通用三选一保底特征（应对后续改版/换标题）：
+    //    - 卡片按钮带（y 0.64~0.80）出现 ≥2 枚「选择 / 已选择 / 已选」按钮；
+    //    - 或底部提示「选择一个…」+「下一步」。
+    let pick_buttons = ws
+        .iter()
+        .filter(|w| {
+            (0.64..=0.80).contains(&w.y)
+                && matches!(w.norm.as_str(), "选择" | "已选择" | "已选")
+        })
+        .count();
+    if pick_buttons >= 2 {
+        return true;
+    }
+    contains(j, "选择一个") && contains(j, "下一步")
+}
+
+/// 国服周活动赛后奖励领取结果弹窗（「新球员加入！/加入你的挑战阵容」或周活动背景上的「已发放至收件箱」）。
+///
+/// 实机确认此类弹窗手柄 A/RT 均无效，只能由周活动模块后台鼠标点击「确定」；
+/// 若归入 `Screen::HasConfirm`，会被引擎层 `popup_priority` 抢先按 A 绕过模块逻辑导致死循环。
+fn is_cn_weekly_reward_result_popup(j: &str, ws: &[W]) -> bool {
+    if contains_any(
+        j,
+        &["购买", "付款确认", "消耗资金", "取消", "使用物品", "消耗我的联赛积分"],
+    ) {
+        return false;
+    }
+    let strong_title = contains_any(j, &["新球员加入", "加入你的挑战阵容", "加入你的阵容"]);
+    let inbox_title = contains_any(j, &["已发放至收件箱", "奖励已发放", "道具已发放"])
+        && contains_any(j, &["前往比赛", "通关奖励", "晋级挑战", "通关阵容加成", "挑战阵容"]);
+    if !strong_title && !inbox_title {
+        return false;
+    }
+    ws.iter().any(|w| {
+        if w.y < 0.55 {
+            return false;
+        }
+        let n = w.norm.chars().count();
+        ((2..=4).contains(&n) && (w.norm.starts_with("确定") || w.norm.starts_with("确认")))
+            || w.norm.eq_ignore_ascii_case("ok")
+    })
+}
+
 /// 比分框（左上，x<0.45 / y<0.25）内是否有记分牌时钟。
 ///
 /// 只匹配时钟形态 —— 时钟是比赛 UI 固定元素，形态稳定；比分/球队名/球员名每场都变，
@@ -894,6 +997,11 @@ pub fn classify(
         hit!(Screen::PurchaseDialog, "购买确认弹窗");
     }
 
+    // ---- 19a. 国服周活动奖励领取结果弹窗（只能后台鼠标点「确定」，不可被 HasConfirm popup_priority 按 A 劫持）----
+    if ctx.cn && is_cn_weekly_reward_result_popup(&j, &ws) {
+        hit!(Screen::CnWeeklyPage, "国服周活动奖励领取弹窗");
+    }
+
     // ---- 19b. 居中灰白/半透明弹窗大框（正交覆盖层拦截）----
     // 放在所有专属弹窗/终场/暂停/比赛起始页之后，且在 CnWeeklyPage / MainMenu / LeaguePage 之前：
     // 既绝不误抢付款确认、购买确认、终场结算、比赛起始页，又能稳稳拦住盖在周活动/联赛页上的
@@ -943,6 +1051,13 @@ pub fn classify(
             hit!(Screen::InMatch, "国际服比赛回放/进球过场");
         }
         hit!(Screen::HasConfirm, "赛中/赛后弹窗");
+    }
+
+    // ---- 19b3. 国服周活动赛后三选一奖励选择页 ----
+    // 必须先于 19c（选中后右下角「RT 下一步」变蓝会被当过场蓝条判 InMatch）
+    // 和 26（三块大白底卡片令 mostly_light=true 会被判 LeagueInfoPage 按 B 停滞）。
+    if ctx.cn && is_cn_weekly_reward_pick(&j, &ws) {
+        hit!(Screen::CnWeeklyPage, "国服周活动奖励选择页");
     }
 
     // ---- 19c. 赛前准备 / 进球庆祝右下角蓝条过场 ----
@@ -2252,5 +2367,151 @@ mod tests {
             Thresholds::default(),
         );
         assert_eq!(res.screen, Screen::InMatch, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn cn_weekly_special_reward_white_cards_is_cn_weekly_page_not_league_info() {
+        // 2026-12-14 22:59 实机回归（abnormal_20261214_225944.png）：
+        // 三块大白底特殊奖励卡使 mostly_light=true，绝不能落入 LeagueInfoPage 按 B 停滞。
+        let p = ProbeInput {
+            mostly_light: true,
+            mean_luma: 0.41,
+            corner_content_ratio: 0.167,
+            ..Default::default()
+        };
+        let res = classify(
+            &ocr(vec![
+                w("特殊奖励", 0.13, 0.11),
+                w("前锋球员等级提升", 0.22, 0.27),
+                w("中场球员等级提升", 0.50, 0.27),
+                w("后场球员等级提升", 0.78, 0.27),
+                w("球员等级提升至26级", 0.22, 0.65),
+                w("球员等级提升至26级", 0.50, 0.65),
+                w("球员等级提升至26级", 0.78, 0.65),
+                w("选择", 0.22, 0.72),
+                w("选择", 0.50, 0.72),
+                w("选择", 0.78, 0.72),
+                w("选择一个等级强化奖励", 0.50, 0.83),
+                w("RT", 0.89, 0.93),
+                w("下一步", 0.93, 0.93),
+            ]),
+            &p,
+            DetCounts::default(),
+            ClassifyContext {
+                cn: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::CnWeeklyPage, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn cn_weekly_selected_reward_blue_rt_is_not_cutscene_in_match() {
+        // 选中卡片后右下角「RT 下一步」变蓝（blue_advance_ratio >= 0.15），
+        // 绝不能被 19c 过场蓝条劫持为 InMatch。
+        let p = ProbeInput {
+            mostly_light: true,
+            blue_advance_ratio: 0.35,
+            ..Default::default()
+        };
+        let res = classify(
+            &ocr(vec![
+                w("特殊奖励", 0.13, 0.11),
+                w("前锋球员等级提升", 0.22, 0.27),
+                w("中场球员等级提升", 0.50, 0.27),
+                w("后场球员等级提升", 0.78, 0.27),
+                w("选择一个等级强化奖励", 0.50, 0.83),
+                w("RT", 0.89, 0.93),
+                w("下一步", 0.93, 0.93),
+            ]),
+            &p,
+            DetCounts {
+                bottom_right_confirm: true,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::CnWeeklyPage, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn cn_weekly_generic_unknown_three_pick_is_cn_weekly_page() {
+        // 未来改版后的未知三选一奖励页（标题改名，仅保留「选择」按钮或「选择一个…+下一步」）
+        let p = ProbeInput {
+            mostly_light: true,
+            ..Default::default()
+        };
+        let res = classify(
+            &ocr(vec![
+                w("全新活动强化", 0.13, 0.11),
+                w("方案A", 0.22, 0.27),
+                w("方案B", 0.50, 0.27),
+                w("方案C", 0.78, 0.27),
+                w("选择", 0.22, 0.72),
+                w("选择", 0.50, 0.72),
+                w("选择", 0.78, 0.72),
+                w("RT", 0.89, 0.93),
+                w("下一步", 0.93, 0.93),
+            ]),
+            &p,
+            DetCounts::default(),
+            ClassifyContext {
+                cn: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::CnWeeklyPage, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn cn_weekly_new_player_result_popup_routes_to_cn_weekly_page_not_has_confirm() {
+        // 2026-12-14 23:47 实机回归（abnormal_20261214_234720.png）：
+        // 国服「新球员加入！+ 确定」只能鼠标点击，必须归为 CnWeeklyPage 交由周活动模块，
+        // 绝不能归为 HasConfirm 被引擎 popup_priority 劫持一直按 A。
+        let res = classify(
+            &ocr(vec![
+                w("新球员加入！", 0.50, 0.16),
+                w("二位球员已经加入你的挑战阵容", 0.50, 0.68),
+                w("确定", 0.50, 0.74),
+            ]),
+            &ProbeInput::default(),
+            DetCounts {
+                center_dialog_panel: true,
+                center_confirm: true,
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::CnWeeklyPage, "evidence={}", res.evidence);
+
+        // 国际服保持原行为（HasConfirm）
+        let intl = classify(
+            &ocr(vec![
+                w("新球员加入！", 0.50, 0.16),
+                w("确定", 0.50, 0.74),
+            ]),
+            &ProbeInput::default(),
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(intl.screen, Screen::HasConfirm, "evidence={}", intl.evidence);
     }
 }

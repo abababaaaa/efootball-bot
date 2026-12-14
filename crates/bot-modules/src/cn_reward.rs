@@ -180,6 +180,52 @@ pub fn is_booster_coach_pick(ocr: &OcrResult) -> bool {
         || (ocr.joined_contains("增能教练") && ocr.joined_contains("下一步"))
 }
 
+const GENERIC_THREE_PICK_EXCLUDE: [&str; 12] = [
+    "前往比赛",
+    "通关奖励",
+    "活动说明",
+    "活动时间",
+    "活动类型",
+    "挑战清单",
+    "对阵电脑",
+    "对阵玩家",
+    "活动设置",
+    "比赛历史",
+    "使用物品",
+    "消耗我的联赛积分",
+];
+
+fn is_excluded_reward_page(ocr: &OcrResult) -> bool {
+    GENERIC_THREE_PICK_EXCLUDE
+        .iter()
+        .any(|kw| ocr.joined_contains(kw))
+}
+
+/// 通用赛后三选一保底识别（应对后续文案/标题/卡片结构改动）：
+/// 排除活动主页/说明/列表/购买弹窗及六卡捆绑包后，若卡片按钮带（y 0.64~0.80）出现 ≥2 枚
+/// 「选择 / 已选择 / 已选」按钮，或底栏同时出现「选择一个…」与「下一步」，即认作三选一奖励页。
+pub fn is_generic_three_pick(ocr: &OcrResult) -> bool {
+    if is_excluded_reward_page(ocr) || bundle_word_count(ocr) >= 1 {
+        return false;
+    }
+    let pick_buttons = ocr
+        .words
+        .iter()
+        .filter(|w| {
+            let cy = w.center_y();
+            if !(0.64..=0.80).contains(&cy) {
+                return false;
+            }
+            let t = w.norm();
+            matches!(t.norm(), "选择" | "已选择" | "已选")
+        })
+        .count();
+    if pick_buttons >= 2 {
+        return true;
+    }
+    ocr.joined_contains("选择一个") && ocr.joined_contains("下一步")
+}
+
 pub fn is_level_reward_pick(ocr: &OcrResult) -> bool {
     if is_booster_coach_pick(ocr) {
         return true;
@@ -198,14 +244,24 @@ pub fn is_level_reward_pick(ocr: &OcrResult) -> bool {
     }
     let title = ocr.joined_contains("特殊奖励") || ocr.joined_contains("等级强化奖励");
     if !title {
-        return false;
+        return is_generic_three_pick(ocr);
     }
     if merged_word_count(ocr, "等级提升") >= 1 {
         return true;
     }
     // 单卡版：≥2 块「xx球员」面板标题（y 0.18~0.35）+ 底栏「选择一个阵容强化奖励」，
     // 且没有「捆绑包/晋级包/组合包」（有则是六卡版，归 is_squad_reward_pick）。
+    // 与引擎 classify.rs 对齐：局部漏读时「特殊奖励/等级强化奖励 + 下一步 / 位置组合」（非排除页且无捆绑包）也认作特殊奖励页。
     let has_bundle = bundle_word_count(ocr) >= 1;
+    if !has_bundle
+        && !is_excluded_reward_page(ocr)
+        && (ocr.joined_contains("下一步")
+            || (ocr.joined_contains("前锋") && ocr.joined_contains("中场"))
+            || (ocr.joined_contains("前场") && ocr.joined_contains("中场"))
+            || (ocr.joined_contains("中场") && ocr.joined_contains("后场")))
+    {
+        return true;
+    }
     let player_panels = ocr
         .words
         .iter()
@@ -214,7 +270,8 @@ pub fn is_level_reward_pick(ocr: &OcrResult) -> bool {
             cy > 0.18 && cy < 0.35 && w.norm().norm().contains("球员")
         })
         .count();
-    !has_bundle && player_panels >= 2 && ocr.joined_contains("阵容强化奖励")
+    (!has_bundle && player_panels >= 2 && ocr.joined_contains("阵容强化奖励"))
+        || is_generic_three_pick(ocr)
 }
 
 /// 选完两页奖励后连弹的两个领取结果弹窗：
@@ -914,9 +971,38 @@ pub fn plan_level_reward_with_frame(
     })
 }
 
-/// 该面板是否已选中：卡面中上部由白 (255,255,255) 变成深蓝 (0,0,151)（勾/黄边是附加特征）。
-///
-/// 区域取标题行下方的纯底带（0.28~0.33），避开图形与评级字母。
+/// 右下角「RT 下一步」按钮纯背景区激活蓝色阈值（未选时为灰底 0 命中，选中后高亮蓝 > 500）。
+pub const RT_NEXT_BLUE_REF: i32 = 120;
+
+/// 卡片底部「选择」按钮的默认 Y 坐标（1280×720 实机 2026-12-14：y≈0.722）。
+pub const PICK_BUTTON_Y: f64 = 0.722;
+
+/// 在指定面板附近查找 OCR 读到的「选择 / 已选择 / 已选」按钮中心。
+pub fn pick_button_for_slot(ocr: &OcrResult, panel_x: f64) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    let mut best_dx = 0.13;
+    for w in &ocr.words {
+        let cy = w.center_y();
+        if !(0.64..=0.80).contains(&cy) {
+            continue;
+        }
+        let t = w.norm();
+        if !matches!(t.norm(), "选择" | "已选择" | "已选") {
+            continue;
+        }
+        let dx = (w.x - panel_x).abs();
+        if dx < best_dx {
+            best_dx = dx;
+            best = Some((w.x, cy));
+        }
+    }
+    best
+}
+
+/// 该面板是否已选中：
+/// 1. 传统形态：目标面板中上部由白 (255,255,255) 变成深蓝 (0,0,151)（区域 y 0.28~0.33）；
+/// 2. 改版兜底：若**其它两块面板均未呈深蓝选中态**，且右下角「RT 下一步」按钮背景区
+///    （x 0.797~0.867, y 0.914~0.953）由灰变亮蓝，也视为已选中（防止其它卡已选而目标卡点击被吞时误判）。
 pub fn is_reward_chosen(frame: Option<(&[u8], u32, u32)>, panel_x: f64) -> bool {
     let Some((bgra, w, h)) = frame else {
         return false;
@@ -924,12 +1010,23 @@ pub fn is_reward_chosen(frame: Option<(&[u8], u32, u32)>, panel_x: f64) -> bool 
     if w < 100 || h < 100 {
         return false;
     }
-    let blue = count_blue_ref(bgra, w, h, panel_x - 0.10, panel_x + 0.10, 0.280, 0.330);
-    blue >= CHOSEN_BLUE_REF
+    let card_blue = count_blue_ref(bgra, w, h, panel_x - 0.10, panel_x + 0.10, 0.280, 0.330);
+    if card_blue >= CHOSEN_BLUE_REF {
+        return true;
+    }
+    let other_card_chosen = REWARD_PANEL_X
+        .iter()
+        .copied()
+        .filter(|&ox| (ox - panel_x).abs() > 0.12)
+        .any(|ox| count_blue_ref(bgra, w, h, ox - 0.10, ox + 0.10, 0.280, 0.330) >= CHOSEN_BLUE_REF);
+    if other_card_chosen {
+        return false;
+    }
+    let rt_blue = count_blue_ref(bgra, w, h, 0.797, 0.867, 0.914, 0.953);
+    rt_blue >= RT_NEXT_BLUE_REF
 }
 
-/// 兜底结论：三拍都读不出评级/等级时按优先级取前锋（同分优先级里的第一位），
-/// 保证流程不停在原地 —— 宁可少拿一点也绝不能卡死在奖励页。
+/// 兜底结论（固定选前锋，供旧测试兼容）。
 pub fn fallback_choice() -> RewardChoice {
     RewardChoice {
         slot: RewardSlot::Forward,
@@ -940,6 +1037,34 @@ pub fn fallback_choice() -> RewardChoice {
         detail: "评级/等级未读出（按优先级兜底选前锋）".into(),
         complete: false,
     }
+}
+
+/// 随机三选一保底结论：当奖励页改版或字段读不出时，在左/中/右三张卡中随机选一张，
+/// 优先点卡片底部的「选择」按钮（若 OCR 读到），否则点面板标题位置。
+pub fn random_fallback_choice_with_seed(ocr: &OcrResult, seed: usize) -> RewardChoice {
+    let idx = seed % 3;
+    let slot = RewardSlot::from_index(idx);
+    let panel_x = REWARD_PANEL_X[idx];
+    let (click_x, click_y) =
+        pick_button_for_slot(ocr, panel_x).unwrap_or((panel_x, REWARD_TITLE_Y));
+    RewardChoice {
+        slot,
+        panel_x,
+        click_x,
+        click_y,
+        value: 0,
+        detail: format!("三选一随机保底（{}）", slot.name()),
+        complete: false,
+    }
+}
+
+/// 运行期随机三选一保底结论（按纳秒时间戳随机选左/中/右）。
+pub fn random_fallback_choice(ocr: &OcrResult) -> RewardChoice {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() as usize) ^ (d.as_secs() as usize))
+        .unwrap_or(0);
+    random_fallback_choice_with_seed(ocr, seed)
 }
 
 // ===========================================================================
@@ -1064,6 +1189,9 @@ pub struct RewardState {
     /// 「重新挑战」确认弹窗连续出现几次（不设上限就是无限按 A —— 与「不许原地空点」
     /// 的原则冲突：万一那枚弹窗其实是别的东西，A 会一直按在一个不推进的按钮上）。
     rechallenge_clicks: u32,
+    /// 连续未命中奖励页的帧数（连续 ≥2 帧离开奖励页后复位 `screen/tries`，
+    /// 既容忍单帧 OCR 闪烁，又避免下一次弹窗继承上一次的重试计数直接按 B）。
+    miss_streak: u8,
 }
 
 /// 「重新挑战」确认弹窗最多连点几次，超过就按 B 脱身交给外层重进活动。
@@ -1086,6 +1214,7 @@ impl RewardState {
             advance_sent: false,
             pad_queue: Vec::new(),
             rechallenge_clicks: 0,
+            miss_streak: 0,
         }
     }
 
@@ -1102,6 +1231,7 @@ impl RewardState {
         self.advance_sent = false;
         self.pad_queue.clear();
         self.rechallenge_clicks = 0;
+        self.miss_streak = 0;
     }
 
     pub fn current(&self) -> Option<RewardPage> {
@@ -1114,7 +1244,16 @@ impl RewardState {
         ctx: &ModuleContext<'_>,
         effects: &mut Vec<SideEffect>,
     ) -> Option<StepOutcome> {
-        let page = classify(ctx.ocr)?;
+        let Some(page) = classify(ctx.ocr) else {
+            if self.screen.is_some() {
+                self.miss_streak = self.miss_streak.saturating_add(1);
+                if self.miss_streak >= 2 {
+                    self.reset();
+                }
+            }
+            return None;
+        };
+        self.miss_streak = 0;
 
         // 「重新挑战」消耗资金确认弹窗：默认焦点已经在这枚推进键上，
         // **直接确认，绝不上移**——上移只会循环到「取消」，白耗一次重试机会。
@@ -1201,11 +1340,14 @@ impl RewardState {
                             )));
                             return StepOutcome::Wait;
                         }
+                        let fallback = random_fallback_choice(ctx.ocr);
                         effects.push(log_warn(format!(
-                            "{}：{} 拍仍未读全，按优先级兜底选前锋（不在此页停留）",
-                            tag, PICK_READ_TRIES
+                            "{}：{} 拍仍未读全，启用三选一随机保底选 {}（不在此页停留）",
+                            tag,
+                            PICK_READ_TRIES,
+                            fallback.slot.name()
                         )));
-                        fallback_choice()
+                        fallback
                     }
                 };
                 if !choice.complete {
@@ -1251,14 +1393,19 @@ impl RewardState {
                 }
                 self.tries = self.tries.saturating_add(1);
                 if self.tries <= 2 {
-                    // 实机卡面 y 0.38~0.63，面板标题 y≈0.27；标题 +0.06 = 0.33
-                    // 正好落在标题与卡片之间的空白带，连点两次都等于点空。
-                    let y = if self.tries == 1 { 0.50 } else { 0.62 };
+                    // 第 1 次重试点卡片中部（0.50）；第 2 次重试优先点新版卡片底部「选择」按钮
+                    // （OCR 命中则取其中心，否则取标定坐标 0.722）。
+                    let (cx, cy) = if self.tries == 1 {
+                        (pick.panel_x, 0.50)
+                    } else {
+                        pick_button_for_slot(ctx.ocr, pick.panel_x)
+                            .unwrap_or((pick.panel_x, PICK_BUTTON_Y))
+                    };
                     effects.push(log_warn(format!(
-                        "{}：卡面还没变蓝，改点球员卡本体 ({:.3},{:.3})（{}/2）",
-                        tag, pick.panel_x, y, self.tries
+                        "{}：卡面还没变蓝，改点卡片/选择按钮 ({:.3},{:.3})（{}/2）",
+                        tag, cx, cy, self.tries
                     )));
-                    effects.push(click_effect(pick.panel_x, y));
+                    effects.push(click_effect(cx, cy));
                     return StepOutcome::Wait;
                 }
                 if self.tries == 3 {
@@ -1319,7 +1466,7 @@ impl RewardState {
                 StepOutcome::Act(action)
             }
 
-            // ---- 阶段 2：推进下一步（严格按 RT → A → 鼠标后台 → 鼠标前台 退阶）----
+            // ---- 阶段 2：推进下一步（后台鼠标优先 → RT 交替兜底，跳过对三选一页无效的 A）----
             _ => {
                 self.tries = self.tries.saturating_add(1);
                 if self.tries > 6 {
@@ -1334,123 +1481,91 @@ impl RewardState {
                     return StepOutcome::Wait;
                 }
                 self.advance_sent = true;
-                // 第 1 轮 RT → 第 2 轮 A → 第 3 轮起后台鼠标兜底（不抢前台鼠标）
-                crate::cn_advance::advance_at(
-                    ctx,
-                    self.tries,
-                    &format!("{tag}下一步"),
-                    Some((0.878, 0.936)),
-                    &["下一步", "确定", "确认"],
-                    effects,
-                )
+                let attempt = self.tries;
+                if attempt % 2 == 1 {
+                    let pt = crate::cn_advance::locate_click_point_with_frame(
+                        ctx.ocr,
+                        Some((0.878, 0.936)),
+                        &["下一步", "确定", "确认"],
+                        ctx.frame,
+                        attempt,
+                    );
+                    effects.push(log_info(format!(
+                        "{}下一步：第{attempt}轮·后台鼠标({} {:.3},{:.3})",
+                        tag, pt.where_, pt.x, pt.y
+                    )));
+                    effects.push(click_effect(pt.x, pt.y));
+                    StepOutcome::Wait
+                } else {
+                    effects.push(log_info(format!(
+                        "{}下一步：第{attempt}轮·RT 兜底",
+                        tag
+                    )));
+                    StepOutcome::Act(ActionKind::Next)
+                }
             }
         }
     }
 
-    /// 结果弹窗：前两轮 RT / A，第 3 轮起按五档轮转，其中备用按钮行**两版互换**。
+    /// 结果弹窗（「新球员加入！/ 奖励已发放至收件箱」）：
+    /// 实机确认手柄 RT / A 均无效，直接从第 1 轮起用后台鼠标点击「确定」：
+    /// 第 1 轮 OCR 按钮 → 第 2 轮预设按钮行 → 第 3 轮另一版按钮行 → 第 4 轮 B 兜底，四档循环。
     fn popup_step(
         &mut self,
         ctx: &ModuleContext<'_>,
         effects: &mut Vec<SideEffect>,
     ) -> StepOutcome {
         let tag = RewardPage::ResultPopup.log_tag();
-        let attempt = ctx.streak.max(1);
+        self.tries = self.tries.saturating_add(1);
+        let attempt = self.tries;
         let inbox = reward_popup_is_inbox(ctx.ocr);
         let row = reward_popup_button_row(ctx.ocr);
 
-        // 卡死告警由 `steplog` 统一发（每 24 轮一条 Error），这里不再自己数 24 的倍数，
-        // 否则同一条信息会出现两遍（一遍 Error、一遍心跳 Info）。
-
-        match crate::cn_advance::step_of(attempt) {
-            crate::cn_advance::Step::Rt => {
-                crate::steplog::push(
-                    effects,
+        match (attempt - 1) % 4 {
+            0 => {
+                let pt = crate::cn_advance::locate_click_point_with_frame(
+                    ctx.ocr,
+                    Some(row),
+                    POPUP_OK_WORDS.as_slice(),
+                    ctx.frame,
                     attempt,
-                    attempt <= 1,
-                    format!("{}：第{attempt}轮·RT", tag),
                 );
-                StepOutcome::Act(ActionKind::Next)
+                let text = format!(
+                    "{}：第{attempt}轮·后台鼠标({} {:.3},{:.3})",
+                    tag, pt.where_, pt.x, pt.y
+                );
+                crate::steplog::push(effects, attempt, attempt <= 4, text);
+                effects.push(click_effect(pt.x, pt.y));
+                StepOutcome::Wait
             }
-            crate::cn_advance::Step::Confirm => {
-                crate::steplog::push(
+            1 => {
+                let text = format!(
+                    "{}：第{attempt}轮·后台鼠标(弹窗按钮行 {:.3},{:.3})",
+                    tag, row.0, row.1
+                );
+                crate::steplog::push(effects, attempt, attempt <= 4, text);
+                effects.push(click_effect(row.0, row.1));
+                StepOutcome::Wait
+            }
+            2 => {
+                // 两版弹窗的「确定」差 0.08：用另一版的按钮行互为保险。
+                let alt = if inbox { NEW_PLAYER_OK } else { INBOX_OK };
+                let text = format!(
+                    "{}：第{attempt}轮·后台鼠标(另一版按钮行 {:.3},{:.3})",
+                    tag, alt.0, alt.1
+                );
+                crate::steplog::push(effects, attempt, attempt <= 4, text);
+                effects.push(click_effect(alt.0, alt.1));
+                StepOutcome::Wait
+            }
+            _ => {
+                crate::steplog::push_with(
                     effects,
-                    attempt,
-                    true,
-                    format!("{}：RT 没反应，改按手柄 A（第{attempt}轮）", tag),
+                    "Warn",
+                    format!("{tag}：{attempt} 轮鼠标点不掉这个弹窗，按 B 退回上层菜单重来"),
                 );
-                StepOutcome::Act(ActionKind::Confirm)
+                StepOutcome::Act(ActionKind::Back)
             }
-            crate::cn_advance::Step::Mouse => match crate::cn_advance::popup_variant_of(attempt) {
-                crate::cn_advance::PopupVariant::OcrHit => {
-                    let pt = crate::cn_advance::locate_click_point_with_frame(
-                        ctx.ocr,
-                        Some(row),
-                        POPUP_OK_WORDS.as_slice(),
-                        ctx.frame,
-                        attempt,
-                    );
-                    let text = format!(
-                        "{}：第{attempt}轮·鼠标({} {:.3},{:.3})",
-                        tag, pt.where_, pt.x, pt.y
-                    );
-                    // 前 5 轮（一整个变体循环）都值得看见，之后交给心跳。
-                    crate::steplog::push(
-                        effects,
-                        attempt,
-                        attempt <= crate::cn_advance::POPUP_VARIANT_COUNT + 3,
-                        text,
-                    );
-                    effects.push(click_effect(pt.x, pt.y));
-                    StepOutcome::Wait
-                }
-                crate::cn_advance::PopupVariant::ButtonRow => {
-                    let text =
-                        format!("{}：第{attempt}轮·鼠标(弹窗按钮行 {:.3},{:.3})", tag, row.0, row.1);
-                    crate::steplog::push(
-                        effects,
-                        attempt,
-                        attempt <= crate::cn_advance::POPUP_VARIANT_COUNT + 3,
-                        text,
-                    );
-                    effects.push(click_effect(row.0, row.1));
-                    StepOutcome::Wait
-                }
-                crate::cn_advance::PopupVariant::AltButtonRow => {
-                    // 两版弹窗的「确定」差 0.08：这里用**另一版**的按钮行，
-                    // 而不是「当前行 +0.08」（+0.08 会跑到屏幕外或压在说明文字上）。
-                    let alt = if inbox { NEW_PLAYER_OK } else { INBOX_OK };
-                    let text = format!(
-                        "{}：第{attempt}轮·鼠标(另一版按钮行 {:.3},{:.3})",
-                        tag, alt.0, alt.1
-                    );
-                    crate::steplog::push(
-                        effects,
-                        attempt,
-                        attempt <= crate::cn_advance::POPUP_VARIANT_COUNT + 3,
-                        text,
-                    );
-                    effects.push(click_effect(alt.0, alt.1));
-                    StepOutcome::Wait
-                }
-                crate::cn_advance::PopupVariant::RetryRt => {
-                    crate::steplog::push(
-                        effects,
-                        attempt,
-                        false,
-                        format!("{}：第{attempt}轮·重发 RT（手柄通道偶发被吞）", tag),
-                    );
-                    StepOutcome::Act(ActionKind::Next)
-                }
-                crate::cn_advance::PopupVariant::Back => {
-                    // 弹窗关不掉是「用户必须知道」的事，每次按 B 都上屏。
-                    crate::steplog::push_with(
-                        effects,
-                        "Warn",
-                        format!("{tag}：{attempt} 轮点不掉这个弹窗，按 B 退回上层菜单重来"),
-                    );
-                    StepOutcome::Act(ActionKind::Back)
-                }
-            },
         }
     }
 }
@@ -1878,7 +1993,7 @@ mod tests {
 
     #[test]
     fn unreadable_pick_page_retries_then_falls_back() {
-        // 面板标题在、评级一个都读不出 → 前两拍 Wait（再认一拍），第三拍兜底选前锋。
+        // 面板标题在、评级一个都读不出 → 前两拍 Wait（再认一拍），第三拍随机保底选左/中/右之一。
         let o = ocr(&[
             ("前锋捆绑包", 0.2215, 0.271),
             ("中场捆绑包", 0.508, 0.271),
@@ -1897,9 +2012,13 @@ mod tests {
             })
             .collect();
         assert_eq!(clicks.len(), 1, "第三拍必须兜底点一次，不能一直空等");
-        assert!((clicks[0] - REWARD_PANEL_X[0]).abs() < 1e-9);
+        assert!(
+            REWARD_PANEL_X.iter().any(|&px| (clicks[0] - px).abs() < 1e-9),
+            "随机保底必须落在三张卡片之一，实际 x={}",
+            clicks[0]
+        );
         assert!(eff.iter().any(|e| match e {
-            SideEffect::Log { level, text } => *level == "Warn" && text.contains("兜底选前锋"),
+            SideEffect::Log { level, text } => *level == "Warn" && text.contains("三选一随机保底"),
             _ => false,
         }));
     }
@@ -1939,15 +2058,19 @@ mod tests {
         let mut st = RewardState::new();
         let mut eff = Vec::new();
         let ctx = ModuleContext {
-            screen: bot_engine::Screen::HasConfirm,
+            screen: bot_engine::Screen::CnWeeklyPage,
             ocr: &o,
-            streak: 5, // popup_variant_of(5) = AltButtonRow
+            streak: 1,
             matches_done: 0,
             key_matches: 0,
             frame: None,
             dets: &[], config: crate::ModuleConfig::default(),
         };
-        let _ = st.step(&ctx, &mut eff);
+        // 第 1 轮直接后台鼠标点 OCR「确定」；第 2 轮点本版按钮行；第 3 轮点另一版按钮行；第 4 轮 B 兜底。
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Act(ActionKind::Back)));
         let clicks: Vec<(f64, f64)> = eff
             .iter()
             .filter_map(|e| match e {
@@ -1955,10 +2078,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(clicks.len(), 1);
-        // inbox 版 → 备用行取「新球员加入」那版 (0.500, 0.877)
-        assert!((clicks[0].0 - NEW_PLAYER_OK.0).abs() < 1e-9);
-        assert!((clicks[0].1 - NEW_PLAYER_OK.1).abs() < 1e-9);
+        assert_eq!(clicks.len(), 3);
+        // 第 3 轮（clicks[2]）：inbox 版 → 备用行取「新球员加入」那版 (0.500, 0.877)
+        assert!((clicks[2].0 - NEW_PLAYER_OK.0).abs() < 1e-9);
+        assert!((clicks[2].1 - NEW_PLAYER_OK.1).abs() < 1e-9);
     }
 
     #[test]
@@ -2003,5 +2126,137 @@ mod tests {
         }
         assert_eq!(confirms, RECHALLENGE_CLICK_LIMIT);
         assert!(back, "连按上限后必须按 B，不许无限按 A");
+    }
+
+    #[test]
+    fn generic_three_pick_recognizes_unknown_variants_and_rejects_non_reward_pages() {
+        // 未知改版三选一：仅有 3 个「选择」按钮
+        let by_buttons = ocr(&[
+            ("神秘强化", 0.13, 0.11),
+            ("选择", 0.22, 0.72),
+            ("选择", 0.50, 0.72),
+            ("选择", 0.78, 0.72),
+            ("RT", 0.89, 0.93),
+            ("下一步", 0.93, 0.93),
+        ]);
+        assert!(is_generic_three_pick(&by_buttons));
+        assert!(is_level_reward_pick(&by_buttons));
+        assert_eq!(classify(&by_buttons), Some(RewardPage::LevelPick));
+
+        // 未知改版三选一：底部「选择一个…」+「下一步」
+        let by_prompt = ocr(&[
+            ("全新奖励", 0.13, 0.11),
+            ("选择一个战术强化", 0.50, 0.83),
+            ("下一步", 0.93, 0.93),
+        ]);
+        assert!(is_generic_three_pick(&by_prompt));
+        assert_eq!(classify(&by_prompt), Some(RewardPage::LevelPick));
+
+        // 活动主页或含捆绑包不得误命中通用三选一
+        let home = ocr(&[
+            ("前往比赛", 0.15, 0.25),
+            ("选择一个", 0.50, 0.83),
+            ("下一步", 0.93, 0.93),
+        ]);
+        assert!(!is_generic_three_pick(&home));
+
+        let bundle = ocr(&[
+            ("前锋捆绑包", 0.22, 0.27),
+            ("选择一个阵容强化奖励", 0.50, 0.83),
+            ("下一步", 0.93, 0.93),
+        ]);
+        assert!(!is_generic_three_pick(&bundle));
+        assert!(!is_level_reward_pick(&bundle));
+    }
+
+    #[test]
+    fn random_fallback_covers_all_three_slots_and_clicks_pick_button_when_present() {
+        let o = ocr(&[
+            ("选择", 0.222, 0.722),
+            ("选择", 0.500, 0.722),
+            ("选择", 0.778, 0.722),
+        ]);
+        let c0 = random_fallback_choice_with_seed(&o, 0);
+        let c1 = random_fallback_choice_with_seed(&o, 1);
+        let c2 = random_fallback_choice_with_seed(&o, 2);
+        assert_eq!(c0.slot, RewardSlot::Forward);
+        assert_eq!(c1.slot, RewardSlot::Midfield);
+        assert_eq!(c2.slot, RewardSlot::Backfield);
+        assert!((c1.click_x - 0.500).abs() < 0.01);
+        assert!((c1.click_y - 0.722).abs() < 0.01);
+    }
+
+    #[test]
+    fn chosen_state_also_accepts_active_blue_rt_next_button() {
+        // 卡顶仍是白底，但右下角 RT 下一步已变成高亮蓝
+        let rt_blue = frame(
+            1280,
+            720,
+            &[
+                (0.10, 0.32, 0.280, 0.330, (255, 255, 255)),
+                (0.797, 0.867, 0.914, 0.953, (220, 40, 10)),
+            ],
+        );
+        // 未选中时卡顶白底 + RT 按钮暗灰
+        let rt_gray = frame(
+            1280,
+            720,
+            &[
+                (0.10, 0.32, 0.280, 0.330, (255, 255, 255)),
+                (0.797, 0.867, 0.914, 0.953, (65, 60, 60)),
+            ],
+        );
+        assert!(is_reward_chosen(Some((&rt_blue, 1280, 720)), 0.2215));
+        assert!(!is_reward_chosen(Some((&rt_gray, 1280, 720)), 0.2215));
+
+        // 另一张卡（中场 0.508）呈深蓝选中态且 RT 变蓝时，检查前锋（0.2215）必须返回 false，
+        // 不能因为全局 RT 变蓝就误把别张卡的选中当成本目标卡已选中。
+        let other_chosen = frame(
+            1280,
+            720,
+            &[
+                (0.40, 0.61, 0.280, 0.330, (151, 0, 0)),
+                (0.797, 0.867, 0.914, 0.953, (220, 40, 10)),
+            ],
+        );
+        assert!(!is_reward_chosen(Some((&other_chosen, 1280, 720)), 0.2215));
+        assert!(is_reward_chosen(Some((&other_chosen, 1280, 720)), 0.508));
+    }
+
+    #[test]
+    fn partial_ocr_special_reward_and_next_stays_aligned_with_engine() {
+        // 仅读出「特殊奖励 + 下一步」或「特殊奖励 + 前场/中场」时，模块层与引擎 classify.rs 保持一致。
+        let partial = ocr(&[("特殊奖励", 0.13, 0.11), ("下一步", 0.93, 0.93)]);
+        assert!(is_level_reward_pick(&partial));
+        assert_eq!(classify(&partial), Some(RewardPage::LevelPick));
+
+        let positions = ocr(&[
+            ("特殊奖励", 0.13, 0.11),
+            ("前场球员", 0.22, 0.27),
+            ("中场球员", 0.50, 0.27),
+        ]);
+        assert!(is_level_reward_pick(&positions));
+        assert_eq!(classify(&positions), Some(RewardPage::LevelPick));
+    }
+
+    #[test]
+    fn popup_retries_reset_after_leaving_dialog() {
+        let popup = ocr(&[("新球员加入！", 0.50, 0.16), ("确定", 0.50, 0.74)]);
+        let home = ocr(&[("前往比赛", 0.15, 0.25), ("活动设置", 0.15, 0.40)]);
+        let mut st = RewardState::new();
+        let mut eff = Vec::new();
+        let ctx_popup = state_ctx(&popup, None);
+        let ctx_home = state_ctx(&home, None);
+
+        // 连续 3 次弹窗点击并离开（≥2 帧非奖励页复位）
+        for _ in 0..3 {
+            assert_eq!(st.step(&ctx_popup, &mut eff), Some(StepOutcome::Wait));
+            assert_eq!(st.step(&ctx_home, &mut eff), None);
+            assert_eq!(st.step(&ctx_home, &mut eff), None);
+        }
+        // 第 4 次新弹窗必须重新从第 1 轮鼠标点「确定」开始，绝不能继承计数直接按 B
+        eff.clear();
+        assert_eq!(st.step(&ctx_popup, &mut eff), Some(StepOutcome::Wait));
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { .. })));
     }
 }

@@ -507,13 +507,33 @@ pub fn is_cn_skip_confirm_dialog(ocr: &OcrResult) -> bool {
 /// 跳过比赛确认弹窗的完整退阶处理（默认光标在下方「关闭」）：
 /// - 第 1~2 轮：若青蓝焦点已在「确认跳过」则直接 A，否则 `UpConfirm`（先上移光标再 A）；
 /// - 第 3 轮：退阶后台鼠标点击「确认跳过」（OCR 定位，兜底 `(0.500, 0.660)`）；
-/// - 第 4 轮起：退阶前台鼠标点击「确认跳过」，彻底杜绝 45s 页面超时。
+/// 国服「跳过比赛确认弹窗」推进：
+/// - 命中高置信独立「确认跳过 / 确定跳过」OCR 按钮时：第 1 轮直接后台鼠标点击（实机 100% 一次生效，
+///   省去前两轮手柄上+A 白耗）；第 2 轮手柄兜底；第 3 轮后台鼠标兜底；第 4 轮起前台鼠标兜底。
+/// - 未命中独立 OCR 按钮时：保留原安全顺序（第 1~2 轮手柄上+A → 第 3 轮后台鼠标 → 第 4 轮起前台鼠标）。
 pub fn step_cn_skip_confirm_dialog(
     ctx: &ModuleContext<'_>,
     effects: &mut Vec<bot_engine::SideEffect>,
 ) -> StepOutcome {
     let attempt = ctx.streak.max(1);
-    if attempt <= 2 {
+    let ocr_pt = ctx
+        .ocr
+        .words
+        .iter()
+        .filter(|w| w.y >= 0.55 && w.y <= 0.72)
+        .find(|w| {
+            let s = w.norm().norm().to_string();
+            s.chars().count() <= 6 && (s.contains("确认跳过") || s.contains("确定跳过"))
+        })
+        .map(|w| (w.x, w.center_y(), "OCR确认跳过"));
+
+    // 高置信 OCR 按钮命中时首轮直接后台鼠标点；第 2 轮改走手柄兜底。
+    let prefer_gamepad = if ocr_pt.is_some() {
+        attempt == 2
+    } else {
+        attempt <= 2
+    };
+    if prefer_gamepad {
         let act = decide_cn_skip_confirm_action(ctx.ocr, ctx.frame);
         effects.push(bot_engine::SideEffect::Log {
             level: "Info",
@@ -528,22 +548,12 @@ pub fn step_cn_skip_confirm_dialog(
         });
         return StepOutcome::Act(act);
     }
-    let ocr_pt = ctx
-        .ocr
-        .words
-        .iter()
-        .filter(|w| w.y >= 0.55 && w.y <= 0.72)
-        .find(|w| {
-            let s = w.norm().norm().to_string();
-            s.contains("确认跳过") || s.contains("确定跳过")
-        })
-        .map(|w| (w.x, w.center_y(), "OCR确认跳过"));
     let (x, y, where_) = ocr_pt.unwrap_or((0.500, 0.660, "确认跳过兜底坐标"));
     let foreground = attempt >= 4;
     effects.push(bot_engine::SideEffect::Log {
         level: if foreground { "Warn" } else { "Info" },
         text: format!(
-            "跳过比赛确认弹窗（第{attempt}轮）：手柄上+A未生效，退阶{}鼠标点击({where_} {x:.3},{y:.3})",
+            "跳过比赛确认弹窗（第{attempt}轮）：{}鼠标点击({where_} {x:.3},{y:.3})",
             if foreground { "前台" } else { "后台" }
         ),
     });

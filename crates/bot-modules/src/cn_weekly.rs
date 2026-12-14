@@ -200,6 +200,10 @@ pub struct CnWeekly {
     ch_match_since_enter: bool,
     ch_edge_probes: u32,
     ch_last_visible: String,
+
+    // ---- 晋级之路「前往比赛」过场保护（避免开赛前 ~2s 过场 None 误发 B）----
+    match_transition_since: Option<std::time::Instant>,
+    transition_none_since: Option<std::time::Instant>,
 }
 
 impl Default for CnWeekly {
@@ -263,6 +267,8 @@ impl CnWeekly {
             ch_match_since_enter: false,
             ch_edge_probes: 0,
             ch_last_visible: String::new(),
+            match_transition_since: None,
+            transition_none_since: None,
         }
     }
 
@@ -435,14 +441,15 @@ impl CnWeekly {
         if let Some(r) = self.ai_fix_round {
             let elapsed_ms = self.round.saturating_sub(r) * POLL_MS as u64;
             if elapsed_ms < AI_CONTROL_COOLDOWN_MS as u64 {
-                // 刚点过：在晋级之路主页上继续拦住开赛，等「小人」真正亮起
-                return cw == CwScreen::PromotionRoadHome;
+                // 刚点过：在所有非主菜单的赛前页面上继续拦住推进，等「小人」真正亮起
+                return !cw.is_home();
             }
         }
         self.ai_fix_round = Some(self.round);
         self.ai_fix_tries += 1;
         let tries = self.ai_fix_tries;
-        let foreground = cw == CwScreen::PromotionRoadHome && tries >= 2;
+        let block_advance = !cw.is_home();
+        let foreground = block_advance && tries >= 2;
         self.info(format!(
             "控制方式：高光在「手柄」上 → 先点「小人」切教练模式（第 {tries}/{MAX_AI_CONTROL_FIX} 次，当前页 {}）",
             cw.label()
@@ -453,7 +460,7 @@ impl CnWeekly {
             hold_ms: 70,
             foreground,
         });
-        cw == CwScreen::PromotionRoadHome
+        block_advance
     }
 
     // ---- 重新挑战确认（走鼠标，默认焦点已在「资金」上）----
@@ -664,6 +671,11 @@ impl CnWeekly {
         // 避免用户在活动卡/子页面直接点「开始挂机」时被第一拍 B 踢回主页。
         if ctx.ocr.words.is_empty() {
             return self.wait(800);
+        }
+        // 任意页面切屏/加载过场常带 1~2 帧残留水印或过渡字：连续 ≥2 帧仍为未知页再按 B 逃生，
+        // 避免在选完奖励/进入活动/开赛过场时第 1 帧就误按 B 被踢回上级菜单。
+        if self.streak < 2 {
+            return self.wait(600);
         }
         self.nav_unknown += 1;
         if self.nav_unknown > MAX_UNKNOWN_ESCAPES {
@@ -1365,14 +1377,18 @@ impl CnWeekly {
                 self.attempts += 1;
                 if self.attempts > 6 {
                     self.warn("晋级之路主页前往比赛多次未生效，B 返回重导航");
+                    self.match_transition_since = None;
+                    self.transition_none_since = None;
                     self.set_phase(CwPhase::Flow);
                     return self.begin_one(ActionKind::Back, BACK_WAIT_MS);
                 }
+                self.match_transition_since = Some(std::time::Instant::now());
+                self.transition_none_since = None;
                 self.cn_advance_here(
                     ctx,
                     "晋级之路前往比赛",
                     Some((0.880, 0.930)),
-                    &["前往比赛", "下一步", "开始比赛"],
+                    &["前往比赛", "重新挑战", "下一步", "开始比赛"],
                 )
             }
             CwScreen::EventHomeTour => {
@@ -1498,6 +1514,8 @@ impl CnWeekly {
         if ctx.ocr.contains_any(&cn_advance::ADVANCE_WORDS)
             || ctx.ocr.contains_any(&cn_advance::ENTER_WORDS)
         {
+            self.match_transition_since = None;
+            self.transition_none_since = None;
             return self.cn_advance_here(
                 ctx,
                 "推进/确认弹窗",
@@ -1506,7 +1524,23 @@ impl CnWeekly {
             );
         }
         if ctx.screen == Screen::HasConfirm || ctx.screen == Screen::FullTime {
+            self.match_transition_since = None;
+            self.transition_none_since = None;
             return advance(ctx);
+        }
+        // 晋级之路刚按「前往比赛」后的开赛过场：首次落入 None 后保护 4s（总超时 15s），
+        // 期间只等待不发 B、不累计未知页计数，避免每次开赛都多按一次多余的 B。
+        if let Some(started) = self.match_transition_since {
+            if started.elapsed() < std::time::Duration::from_secs(15) {
+                let first_none = *self
+                    .transition_none_since
+                    .get_or_insert_with(std::time::Instant::now);
+                if first_none.elapsed() < std::time::Duration::from_secs(4) {
+                    return self.wait(600);
+                }
+            }
+            self.match_transition_since = None;
+            self.transition_none_since = None;
         }
         self.escape_unknown(ctx, "国服周活动")
     }
@@ -1835,6 +1869,8 @@ impl Scenario for CnWeekly {
         }
         self.queue_screen = ctx.screen;
         if ctx.screen == Screen::InMatch {
+            self.match_transition_since = None;
+            self.transition_none_since = None;
             self.pending_event_slot = None;
             self.event_move = None;
             self.queue.clear();
@@ -1929,6 +1965,10 @@ impl Scenario for CnWeekly {
         }
 
         // ---- 界面记忆（同名屏累加，换屏清零）----
+        if cw != CwScreen::None && cw != CwScreen::PromotionRoadHome {
+            self.match_transition_since = None;
+            self.transition_none_since = None;
+        }
         if cw == self.last_screen {
             self.streak = self.streak.saturating_add(1);
         } else {
@@ -2772,5 +2812,91 @@ mod tests {
         assert_eq!(m.slot_index, 0);
         assert!(!m.is_challenge_mode());
         assert_eq!(m.phase(), CwPhase::Flow);
+    }
+
+    #[test]
+    fn promotion_rechallenge_clicks_ai_icon_and_blocks_advance_until_switched() {
+        let (wf, hf) = (1024u32, 576u32);
+        let make_capsule = |left_lit: bool, right_lit: bool| -> Vec<u8> {
+            let mut frame = vec![0u8; (wf as usize) * (hf as usize) * 4];
+            for px in frame.chunks_mut(4) {
+                px[0] = 20;
+                px[1] = 20;
+                px[2] = 20;
+                px[3] = 255;
+            }
+            let (cx0, cx1) = ((0.672 * wf as f64) as u32, (0.750 * wf as f64) as u32);
+            let (cy0, cy1) = ((0.014 * hf as f64) as u32, (0.076 * hf as f64) as u32);
+            for y in cy0..=cy1 {
+                for x in cx0..=cx1 {
+                    if x < cx0 + 2 || x + 2 > cx1 || y < cy0 + 2 || y + 2 > cy1 {
+                        let i = ((y * wf + x) * 4) as usize;
+                        frame[i] = 235;
+                        frame[i + 1] = 235;
+                        frame[i + 2] = 235;
+                    }
+                }
+            }
+            let fill = |f: &mut [u8], fx0: f64, fx1: f64, lum: u8| {
+                for y in (0.030 * hf as f64) as u32..(0.060 * hf as f64) as u32 {
+                    for x in (fx0 * wf as f64) as u32..(fx1 * wf as f64) as u32 {
+                        let i = ((y * wf + x) * 4) as usize;
+                        f[i] = lum;
+                        f[i + 1] = lum;
+                        f[i + 2] = lum;
+                    }
+                }
+            };
+            fill(&mut frame, 0.678, 0.703, if left_lit { 235 } else { 95 });
+            fill(&mut frame, 0.722, 0.744, if right_lit { 235 } else { 95 });
+            frame
+        };
+
+        let o = ocr_words(vec![
+            word("晋级挑战", 0.51, 0.18),
+            word("通关奖励", 0.87, 0.62),
+            word("重试次数 1/3", 0.50, 0.77),
+            word("重置", 0.30, 0.93),
+            word("重新挑战", 0.92, 0.93),
+        ]);
+        let pad_frame = make_capsule(true, false);
+        let ai_frame = make_capsule(false, true);
+
+        let mut m = CnWeekly::new();
+        m.streak = 2;
+        m.last_screen = CwScreen::PromotionRoadHome;
+
+        // 第 1 拍：手柄亮 → 点小人并拦住推进（Wait，不发 RT）
+        let c_pad = ModuleContext {
+            screen: Screen::MainMenu,
+            ocr: &o,
+            streak: 2,
+            matches_done: 0,
+            key_matches: 0,
+            frame: Some((&pad_frame, wf, hf)),
+            dets: &[],
+            config: ModuleConfig::default(),
+        };
+        let out1 = m.step(&c_pad);
+        assert_eq!(out1, StepOutcome::Wait, "点小人同拍绝不能直接推进开赛");
+        let eff1 = m.take_effects();
+        assert!(
+            eff1.iter().any(|e| matches!(
+                e,
+                SideEffect::Click { x, y, .. }
+                    if (*x - brain::AI_AGENT_ICON_X).abs() < 1e-9
+                    && (*y - brain::AI_AGENT_ICON_Y).abs() < 1e-9
+            )),
+            "必须发出点小人的点击事件"
+        );
+
+        // 切到小人亮后，放行推进（RT 重新挑战）
+        m.cooldown = 0;
+        let c_ai = ModuleContext {
+            frame: Some((&ai_frame, wf, hf)),
+            ..c_pad
+        };
+        let out2 = m.step(&c_ai);
+        assert_eq!(out2, StepOutcome::Act(ActionKind::Next), "切到小人后应正常 RT 重新挑战");
     }
 }
