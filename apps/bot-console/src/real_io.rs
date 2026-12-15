@@ -2059,6 +2059,7 @@ impl EngineIo for RealIo {
             note: hit.note,
             hold_ms: hit.hold_ms,
             use_trigger: hit.use_trigger,
+            click_pos: hit.click_pos,
         })
     }
 

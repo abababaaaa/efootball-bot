@@ -135,6 +135,8 @@ pub struct QuickHit {
     /// 按 A 等于空按（2026-12-05 实机：整场录像照播、比分不变，比赛空跑 5~6 分钟）。
     /// 其余「下一步 / 继续 / 底栏推进键 / 像素兜底」保持 A。
     pub use_trigger: bool,
+    /// 可选的按钮归一化坐标 `(x, y)`，供快通道连按无效时退阶后台点击。
+    pub click_pos: Option<(f64, f64)>,
 }
 
 fn joined(ocr: &OcrResult) -> String {
@@ -263,6 +265,22 @@ pub fn quick_advance(
     quick_advance_for(ocr, frame, true)
 }
 
+/// 右下角（`x >= 0.72 && y >= 0.80`）推进键坐标（用于连按 A 无效时的后台点击退阶）。
+fn find_bottom_right_push_pos(ocr: &OcrResult) -> Option<(f64, f64)> {
+    ocr.words
+        .iter()
+        .find(|w| {
+            w.x >= 0.72
+                && w.y >= 0.80
+                && (w.text.contains("下一步")
+                    || w.text.contains("继续")
+                    || w.text.contains("繼續")
+                    || w.text.trim().eq_ignore_ascii_case("next")
+                    || w.text.trim().eq_ignore_ascii_case("continue"))
+        })
+        .map(|w| (w.x, w.y))
+}
+
 /// 区分服务器引擎的右下角「下一步」快通道：
 /// - 国服（老引擎，`cn = true`）：过场「跳过」按 **RT**；
 /// - 国际服（新引擎，`cn = false`）：**无 RT 跳过/下一步**，所有过场与推进一律按 **A**。
@@ -311,6 +329,7 @@ pub fn quick_advance_for(
                         note: format!("底栏读到「{skip}」（国服该键是 RT，A 不推进）"),
                         hold_ms: 400,
                         use_trigger: true,
+                        click_pos: None,
                     });
                 }
                 return Some(QuickHit {
@@ -318,6 +337,7 @@ pub fn quick_advance_for(
                     note: format!("底栏读到「{skip}」（国际服新引擎按 A，无 RT 跳过）"),
                     hold_ms: 350,
                     use_trigger: false,
+                    click_pos: None,
                 });
             }
 
@@ -328,6 +348,7 @@ pub fn quick_advance_for(
                     note: "命中「下一步/继续」".into(),
                     hold_ms: 200,
                     use_trigger: false,
+                    click_pos: find_bottom_right_push_pos(ocr),
                 });
             }
         }
@@ -342,6 +363,7 @@ pub fn quick_advance_for(
             note: format!("右下蓝占比 ≥ {PIXEL_STRONG_MIN:.2} 且无弹窗按钮"),
             hold_ms: 350,
             use_trigger: false,
+            click_pos: None,
         });
     }
 
@@ -373,25 +395,29 @@ pub fn in_match_advance_for(
         }
     }
     // 仅赛中明确出现在右下角的下一步可以抢占回放跳过。
-    if ocr.is_some_and(|o| o.words.iter().any(|w| {
-        w.x >= 0.72 && w.y >= 0.80 && (w.text.contains("下一步") || w.text.trim().eq_ignore_ascii_case("next"))
-    })) {
+    if let Some(w) = ocr.and_then(|o| {
+        o.words.iter().find(|w| {
+            w.x >= 0.72 && w.y >= 0.80 && (w.text.contains("下一步") || w.text.trim().eq_ignore_ascii_case("next"))
+        })
+    }) {
         return Some(QuickHit {
             reason: "赛中右下角下一步",
             note: "优先于回放跳过".into(),
             hold_ms: if cn { 400 } else { 350 },
             use_trigger: false,
+            click_pos: Some((w.x, w.y)),
         });
     }
-    // ① 过场提示上的「跳过 / SKIP」：国服老引擎按 RT，国际服新引擎按 A。
+    // ① 过场提示上的「跳过 / SKIP」：国服老引擎先按 RT（引擎层连续未跳过会自动交替 A），国际服新引擎按 A。
     if let Some(ocr) = ocr {
         if let Some(skip) = find_skip_word(ocr) {
             if cn {
                 return Some(QuickHit {
                     reason: "比赛过场跳过提示：快按 RT 跳过",
-                    note: format!("读到「{skip}」（国服该键是 RT，A 在比赛内不推进）"),
+                    note: format!("读到「{skip}」（国服优先 RT，未跳过自动交替 A）"),
                     hold_ms: 400,
                     use_trigger: true,
+                    click_pos: None,
                 });
             }
             return Some(QuickHit {
@@ -399,24 +425,30 @@ pub fn in_match_advance_for(
                 note: format!("读到「{skip}」（国际服新引擎按 A，无 RT 跳过）"),
                 hold_ms: 350,
                 use_trigger: false,
+                click_pos: None,
             });
         }
     }
-    // ①b 国际服新引擎专属过场快通道：回放/进球提示词 或 右上角粉红跳过胶囊 `[≡ ▶]`，直接快按 A。
-    if !cn {
-        if let Some(ocr) = ocr {
-            if let Some(w) = INTL_IN_MATCH_CUTSCENE_WORDS
-                .iter()
-                .find(|k| ocr.contains(k))
-            {
-                return Some(QuickHit {
-                    reason: "国际服赛中回放/进球提示：快按 A 跳过",
-                    note: format!("读到「{w}」"),
-                    hold_ms: 350,
-                    use_trigger: false,
-                });
-            }
+    // ①b 赛中回放/进球提示词（双服通用，快按 A 跳过）；右上角粉红跳过胶囊 `[≡ ▶]` 仅限国际服。
+    if let Some(ocr) = ocr {
+        if let Some(w) = INTL_IN_MATCH_CUTSCENE_WORDS
+            .iter()
+            .find(|k| ocr.contains(k))
+        {
+            return Some(QuickHit {
+                reason: if cn {
+                    "国服赛中回放/进球提示：快按 A 跳过"
+                } else {
+                    "国际服赛中回放/进球提示：快按 A 跳过"
+                },
+                note: format!("读到「{w}」"),
+                hold_ms: 350,
+                use_trigger: false,
+                click_pos: None,
+            });
         }
+    }
+    if !cn {
         if let Some((bgra, w, h)) = frame {
             if has_top_right_skip_capsule(bgra, w, h) {
                 return Some(QuickHit {
@@ -424,6 +456,7 @@ pub fn in_match_advance_for(
                     note: "检测到右上角粉红描边跳过胶囊".into(),
                     hold_ms: 350,
                     use_trigger: false,
+                    click_pos: None,
                 });
             }
         }
@@ -439,6 +472,7 @@ pub fn in_match_advance_for(
                 note: "命中比赛中推进键词表".into(),
                 hold_ms: if cn { 400 } else { 350 },
                 use_trigger: false,
+                click_pos: find_bottom_right_push_pos(ocr),
             });
         }
         if let Some(push) = find_bottom_push_word(ocr, BOTTOM_PUSH_MIN_Y) {
@@ -447,6 +481,7 @@ pub fn in_match_advance_for(
                 note: format!("底栏读到「{push}」"),
                 hold_ms: if cn { 400 } else { 350 },
                 use_trigger: false,
+                click_pos: find_bottom_right_push_pos(ocr),
             });
         }
         // ② 国际服新引擎过场（进球庆祝/入场）常伴随左上比分词（3~8词），右下角 12px 蓝底小字
@@ -475,6 +510,7 @@ fn strong_pixel_hit(frame: Option<(&[u8], u32, u32)>, why: &str) -> Option<Quick
             note: format!("{why}，右下蓝占比 ≥ {PIXEL_STRONG_MIN:.2}"),
             hold_ms: 350,
             use_trigger: false,
+            click_pos: None,
         });
     }
     None

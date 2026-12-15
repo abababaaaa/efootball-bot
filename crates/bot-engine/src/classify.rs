@@ -1048,18 +1048,21 @@ pub fn classify(
         hit!(Screen::InMatch, "转播比分条或技术统计");
     }
 
-    // ---- 19b2. 比赛回放 / 今天的进球：双服分流 ----
+    // ---- 19b2. 比赛回放 / 今天的进球：双服统一快通道 ----
     // 位于 18（国服暂停菜单）之后，不会打断国服暂停菜单里的「比赛回放」项。
-    // - 国际服（新引擎）：球场背景、无弹窗暗遮罩的「比赛回放 / 今天的进球 / 本场进球」是赛中过场
-    //   （右下角为「跳过 (A) >」蓝条），必须归为 `Screen::InMatch` 才能立即走赛中快通道按 A 跳过；
-    //   若误判为 `HasConfirm` 会跳过 `quick_hint()` 且因无「确定/OK」弹窗按钮导致干等。
-    // - 国服（老引擎）或带暗遮罩/居中弹窗面板时：仍判 `Screen::HasConfirm`。
+    // 球场背景、无弹窗暗遮罩且无居中弹窗面板的「比赛回放 / 今天的进球 / 本场进球」是赛中过场，
+    // 必须归为 `Screen::InMatch` 才能立即走赛中快通道跳过；若落入 `HasConfirm` 会跳过 `quick_hint()`
+    // 且因无弹窗按钮词按 `retap_after_ms`（~3s）干等 9~12 秒。
+    // 仅当带暗遮罩或居中弹窗面板时才判 `Screen::HasConfirm`。
     if contains_any(
         &j,
         &["今天的进球", "今天的進球", "比赛回放", "比賽回放", "本场进球", "本場進球"],
     ) {
-        if !ctx.cn && !has_popup_mask(probe, &t) && !dets.center_dialog_panel {
-            hit!(Screen::InMatch, "国际服比赛回放/进球过场");
+        if !has_popup_mask(probe, &t) && !dets.center_dialog_panel {
+            if !ctx.cn {
+                hit!(Screen::InMatch, "国际服比赛回放/进球过场");
+            }
+            hit!(Screen::InMatch, "国服比赛回放/进球过场");
         }
         hit!(Screen::HasConfirm, "赛中/赛后弹窗");
     }

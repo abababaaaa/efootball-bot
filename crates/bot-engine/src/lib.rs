@@ -870,6 +870,9 @@ pub struct Engine<I: EngineIo> {
     last_quick_ms: Option<u64>,
     /// 这一拍的动作是快通道给的（跳过 `retap_after_ms` 重发窗口）。
     quick_due: bool,
+    /// 同一画面连续命中同一快通道理由的次数（用于 RT↔A 交替及连按 A 无效时退阶后台点击）。
+    quick_repeat_reason: &'static str,
+    quick_repeat_streak: u32,
     /// 手柄输入活性判定器（对应 C# `InputLivenessProbe`）。
     ///
     /// 为什么必须做：掌机 / 笔记本睡眠唤醒后 Steam Input 转发层偶发卡死，
@@ -936,6 +939,8 @@ impl<I: EngineIo> Engine<I> {
             popup_last_log_streak: 0,
             last_quick_ms: None,
             quick_due: false,
+            quick_repeat_reason: "",
+            quick_repeat_streak: 0,
             liveness: LivenessWatch::new(),
             perf: PerfTrace::new(),
             last_perf_log_ms: None,
@@ -1015,6 +1020,8 @@ impl<I: EngineIo> Engine<I> {
         self.popup_last_note = None;
         self.popup_last_log_streak = 0;
         self.last_quick_ms = None;
+        self.quick_repeat_reason = "";
+        self.quick_repeat_streak = 0;
         self.liveness.reset();
         // 上一场的分段耗时混进本轮会让用户以为「新会话变慢了」——
         // 其实是上一场加载页/结算页的陈旧数据。
@@ -1066,6 +1073,8 @@ impl<I: EngineIo> Engine<I> {
         self.popup_last_note = None;
         self.popup_last_log_streak = 0;
             self.last_quick_ms = None;
+        self.quick_repeat_reason = "";
+        self.quick_repeat_streak = 0;
             self.loading_since_ms = None;
             self.last_loading_hint_ms = None;
             self.liveness.reset();
@@ -1599,6 +1608,10 @@ impl<I: EngineIo> Engine<I> {
         {
             self.io.quick_hint()
         } else { None };
+        if hint.is_none() || self.last_screen != page {
+            self.quick_repeat_reason = "";
+            self.quick_repeat_streak = 0;
+        }
         // 只接管明确识别的普通弹窗，付款、购买和关键比赛保留独立策略。
         let popup = if page == Screen::HasConfirm && can_prompt {
             self.io.popup_probe()
@@ -1610,7 +1623,11 @@ impl<I: EngineIo> Engine<I> {
                 reason: "优先处理已识别弹窗".into() }
         } else if let Some(hint) = hint {
             allow_idle = false;
-            self.match_prompt(hint, now)
+            let (dec, clicked) = self.match_prompt(hint, now);
+            if clicked {
+                side_effect_acted = true;
+            }
+            dec
         } else if let navigation::Route::Move { action, next, goal } = route {
             if self.navigation.sent >= 3 && now.saturating_sub(self.last_action_ms) >= self.config.retap_after_ms {
                 let reason = format!("导航停滞：{} 已尝试 3 次，预期进入{}", page.label(), next.label());
@@ -1808,6 +1825,8 @@ impl<I: EngineIo> Engine<I> {
                                         self.last_action_ms = 0;
                                         self.last_idle_ms = None;
                                         self.last_quick_ms = None;
+        self.quick_repeat_reason = "";
+        self.quick_repeat_streak = 0;
                                         self.last_click_ms = 0;
                                         self.last_click_x = f64::NAN;
                                         self.last_click_y = f64::NAN;
@@ -2223,27 +2242,81 @@ impl<I: EngineIo> Engine<I> {
         }
     }
 
-    fn match_prompt(&mut self, hint: QuickHint, now: u64) -> Decision {
+    fn match_prompt(&mut self, hint: QuickHint, now: u64) -> (Decision, bool) {
         let mut decision = Decision { action: ActionKind::None, match_finished: false,
             key_match: false, reason: hint.reason.into() };
         if self.last_quick_ms.is_some_and(|last| now.saturating_sub(last) < hint.hold_ms as u64) {
-            return decision;
+            return (decision, false);
         }
-        // 按哪枚键由 hint 决定：过场「RT 跳过」只有 RT 管用 —— 国服比赛内按 A
-        // 什么都不发生，录像照播、比赛空跑到终场（2026-12-05 实机）。
-        decision.action = if hint.use_trigger {
-            ActionKind::Next
+        if self.quick_repeat_reason == hint.reason {
+            self.quick_repeat_streak = self.quick_repeat_streak.saturating_add(1);
         } else {
-            ActionKind::Confirm
-        };
+            self.quick_repeat_reason = hint.reason;
+            self.quick_repeat_streak = 1;
+        }
+        let streak = self.quick_repeat_streak;
+        if hint.use_trigger {
+            // 国服过场「跳过」先试 RT；若同页未跳过（偶数轮）立刻交替试按 A，避免连按 10 次 RT 干等回放播完。
+            if streak % 2 == 1 {
+                decision.action = ActionKind::Next;
+                self.io
+                    .log("Debug", &format!("{} —— {}", hint.reason, hint.note));
+            } else {
+                decision.action = ActionKind::Confirm;
+                self.io.log(
+                    "Debug",
+                    &format!("{} —— 连续 RT 未跳过，改试 A（第 {streak} 轮）", hint.reason),
+                );
+            }
+        } else {
+            // 下一步/推进键：前 2 轮按 A；若仍同页不动，第 3 轮优先后台点击按钮坐标（无坐标则试 RT），第 4 轮试 RT。
+            match streak % 4 {
+                1 | 2 => {
+                    decision.action = ActionKind::Confirm;
+                    self.io
+                        .log("Debug", &format!("{} —— {}", hint.reason, hint.note));
+                }
+                3 => {
+                    if let Some((x, y)) = hint.click_pos {
+                        if let Err(e) = self.io.click_norm_mode(x, y, 70, false) {
+                            self.io.log("Warn", &format!("{} —— 退阶后台点击失败：{e}", hint.reason));
+                            decision.action = ActionKind::Next;
+                        } else {
+                            self.last_quick_ms = Some(now);
+                            self.last_idle_ms = Some(now);
+                            self.liveness.note_action();
+                            self.io.log(
+                                "Debug",
+                                &format!(
+                                    "{} —— 连按 A 未推进，退阶后台点击({x:.3},{y:.3})（第 {streak} 轮）",
+                                    hint.reason
+                                ),
+                            );
+                            return (decision, true);
+                        }
+                    } else {
+                        decision.action = ActionKind::Next;
+                        self.io.log(
+                            "Debug",
+                            &format!("{} —— 连按 A 未推进，改试 RT（第 {streak} 轮）", hint.reason),
+                        );
+                    }
+                }
+                _ => {
+                    decision.action = ActionKind::Next;
+                    self.io.log(
+                        "Debug",
+                        &format!("{} —— 退阶试按 RT（第 {streak} 轮）", hint.reason),
+                    );
+                }
+            }
+        }
         // 复用自己的节奏：告诉动作分发处「这一拍不受 `retap_after_ms` 约束」。
         self.quick_due = true;
         self.last_quick_ms = Some(now);
         // 同步刷新保活计时，避免刚发完过场快通道跳过紧接着又补一次随机保活点击。
         self.last_idle_ms = Some(now);
-        self.io
-            .log("Debug", &format!("{} —— {}", hint.reason, hint.note));
-        decision
+        (decision, false)
     }
 
     /// 跑一次完整的输入活性探测序列：依次按 下 / A / B，每次之后强制重读一次
@@ -3754,6 +3827,7 @@ mod tests {
             note: "命中「下一步/继续」".into(),
             hold_ms,
             use_trigger: false,
+            click_pos: None,
         }
     }
 
@@ -3764,6 +3838,7 @@ mod tests {
             note: "读到「RT跳过)」".into(),
             hold_ms,
             use_trigger: true,
+            click_pos: None,
         }
     }
 
@@ -4212,5 +4287,60 @@ mod tests {
         e.io_mut().vision_pending_flag = true;
         e.step();
         assert_eq!(e.io_mut().observe_calls, 2);
+    }
+
+    #[test]
+    fn quick_hint_rt_alternates_with_confirm_when_stuck_on_same_cutscene() {
+        let mut io = FakeIo::new(vec![
+            obs(Screen::InMatch),
+            obs(Screen::InMatch),
+            obs(Screen::InMatch),
+        ]);
+        for _ in 0..3 {
+            io.quicks
+                .push_back(Some(quick_hint_rt("比赛过场跳过提示：快按 RT 跳过", 100)));
+        }
+        io.clock_step = 500;
+        let mut e = Engine::new(io, cfg());
+        e.start("cnmyleague", None).unwrap();
+        for _ in 0..3 {
+            e.step();
+        }
+        assert_eq!(
+            e.io_mut().actions,
+            vec![ActionKind::Next, ActionKind::Confirm, ActionKind::Next],
+            "国服过场跳过连续未跳过时应 RT ↔ A 交替"
+        );
+    }
+
+    #[test]
+    fn quick_hint_next_escalates_to_background_click_and_rt_after_two_confirms() {
+        let mut io = FakeIo::new(vec![
+            obs(Screen::InMatch),
+            obs(Screen::InMatch),
+            obs(Screen::InMatch),
+            obs(Screen::InMatch),
+        ]);
+        for _ in 0..4 {
+            io.quicks.push_back(Some(QuickHint {
+                reason: "赛中右下角下一步",
+                note: "优先于回放跳过".into(),
+                hold_ms: 100,
+                use_trigger: false,
+                click_pos: Some((0.92, 0.93)),
+            }));
+        }
+        io.clock_step = 500;
+        let mut e = Engine::new(io, cfg());
+        e.start("cnmyleague", None).unwrap();
+        for _ in 0..4 {
+            e.step();
+        }
+        assert_eq!(
+            e.io_mut().actions,
+            vec![ActionKind::Confirm, ActionKind::Confirm, ActionKind::Next],
+            "第 1、2 轮按 A，第 3 轮后台点击，第 4 轮试 RT"
+        );
+        assert_eq!(e.io_mut().clicks, vec![(0.92, 0.93)]);
     }
 }

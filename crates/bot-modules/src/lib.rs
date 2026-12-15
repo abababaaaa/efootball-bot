@@ -347,10 +347,19 @@ pub fn can_skip_cn_match(ocr: &bot_vision::OcrResult, frame: Option<(&[u8], u32,
 /// 比赛中是否出现可立即按 A 跳过的过场/回放/庆祝/右下角下一步小框（任一命中即立刻按 A）：
 /// 1. OCR 出现「比赛回放 / 比賽回放 / 今天的进球 / 今天的進球 / 本场进球」；
 /// 2. 右下角出现「下一步 / Next / 继续」小框（`x >= 0.72 && y >= 0.80`）；
-/// 3. 右上角出现粉红描边黑色跳过胶囊 `[≡ ▶]`（`x ∈ [0.84, 0.975], y ∈ [0.035, 0.120]`）。
+/// 3. 国际服（`cn == false`）右上角出现粉红描边黑色跳过胶囊 `[≡ ▶]`（`x ∈ [0.84, 0.975], y ∈ [0.035, 0.120]`）。
+///    国服赛中 HUD 会误触该粉红胶囊探针导致纯踢球阶段每 3 秒发 A，因此 `cn == true` 时跳过像素胶囊检查。
 pub fn is_in_match_cutscene_skip(
     ocr: &bot_vision::OcrResult,
     frame: Option<(&[u8], u32, u32)>,
+) -> bool {
+    is_in_match_cutscene_skip_for(ocr, frame, false)
+}
+
+pub fn is_in_match_cutscene_skip_for(
+    ocr: &bot_vision::OcrResult,
+    frame: Option<(&[u8], u32, u32)>,
+    cn: bool,
 ) -> bool {
     if ocr.contains_any(&[
         "比赛回放",
@@ -379,6 +388,9 @@ pub fn is_in_match_cutscene_skip(
         if has_br_next {
             return true;
         }
+    }
+    if cn {
+        return false;
     }
     let Some((bgra, w, h)) = frame else {
         return false;

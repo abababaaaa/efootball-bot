@@ -869,7 +869,7 @@ impl Scenario for CnMyLeague {
             if crate::can_skip_cn_match(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Start);
             }
-            if crate::is_in_match_cutscene_skip(ctx.ocr, ctx.frame) {
+            if crate::is_in_match_cutscene_skip_for(ctx.ocr, ctx.frame, true) {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
             return StepOutcome::Yield;

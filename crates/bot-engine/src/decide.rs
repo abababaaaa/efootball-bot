@@ -409,6 +409,8 @@ pub struct QuickHint {
     /// 国服比赛内 A 不推进任何东西（用户 2026-11-25 的要求，见 `Session::idle_tap`），
     /// 2026-12-05 实机就是因为按 A「跳过」导致整场录像照播、比赛空跑 5~6 分钟。
     pub use_trigger: bool,
+    /// 可选的按钮归一化坐标 `(x, y)`，供快通道连按无效时退阶后台点击。
+    pub click_pos: Option<(f64, f64)>,
 }
 
 /// 弹窗按键规则轮数（对应 `MatchBrain.Types.cs`）。
