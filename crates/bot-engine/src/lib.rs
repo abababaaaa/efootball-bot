@@ -207,6 +207,19 @@ pub trait EngineIo {
         None
     }
 
+    /// 是否有在途异步 OCR 或待全图回退的视觉任务需要尽快收割（默认 `false`）。
+    fn vision_pending(&self) -> bool {
+        false
+    }
+
+    /// 比赛态轻量像素探测（仅取帧 + 像素探针，不跑 OCR/YOLO）。
+    ///
+    /// 返回 `true` 表示检测到候选推进/过场/弹窗信号（如右下蓝块、遮罩、居中弹窗、
+    /// 右上跳过胶囊、草地消失）或已有待收割的视觉结果，引擎应立刻唤醒完整 `observe()`。
+    fn probe_match_wake(&mut self) -> bool {
+        false
+    }
+
     /// 上一拍 `observe()` 内部的分段耗时（取帧 / 指纹 / OCR / YOLO）。
     ///
     /// 返回 `None` 表示「这个 IO 不统计」（测试 / 演练）：此时引擎的分段统计
@@ -885,6 +898,10 @@ pub struct Engine<I: EngineIo> {
     loading_since_ms: Option<u64>,
     /// 上一次输出加载卡顿提示的时刻（节流，避免 5 分钟宽限期内刷屏）。
     last_loading_hint_ms: Option<u64>,
+    /// 上次赛中轻量像素探测的时刻（300ms 节流）。
+    last_match_probe_ms: u64,
+    /// 赛中候选信号唤醒后的短时加速窗口截止时刻（毫秒）。
+    match_burst_until_ms: u64,
     /// 本次自动停机是否属于「非正常结束」（超时、循环停机、输入失活、抓帧/手柄失败、模块报错等）。
     /// 正常结束（`ModuleStep::Done` / 达到目标场次上限 / 用户手动 `stop()`）为 `false`。
     stop_abnormal: bool,
@@ -929,6 +946,8 @@ impl<I: EngineIo> Engine<I> {
             flow_diag: FlowDiag::default(),
             loading_since_ms: None,
             last_loading_hint_ms: None,
+            last_match_probe_ms: 0,
+            match_burst_until_ms: 0,
             stop_abnormal: false,
         }
     }
@@ -986,6 +1005,8 @@ impl<I: EngineIo> Engine<I> {
         // 新会话必须清掉上一轮的死状态，否则 resume 一个失败过的会话什么都不会发生。
         self.halted = false;
         self.stop_abnormal = false;
+        self.last_match_probe_ms = 0;
+        self.match_burst_until_ms = 0;
         self.last_black_log_ms = None;
         self.reconnect.reset();
         self.last_reconnect_ms = None;
@@ -1119,14 +1140,22 @@ impl<I: EngineIo> Engine<I> {
             return LoopOutcome::Continue;
         }
 
-        // 节流：不到 OcrIntervalMs 就不抓帧（比赛态用更宽的间隔）。
+        // 节流：不到 OcrIntervalMs 就不抓帧（比赛态用更宽的间隔，但支持轻量探针与在途 OCR 唤醒）。
         // 单步不吃节流——用户点了按钮就立刻要看到这一拍的结果。
         let now = self.io.now_ms();
         if !force {
-            let interval = if self.flow.awaiting_confirmation() {
+            let vision_pending = self.io.vision_pending();
+            let interval = if vision_pending {
+                // 在途异步 OCR / ROI 全图回退：100ms 快速收割，避免错过同步等待后白等一整拍（2500ms）。
+                self.config.ocr_interval_ms.min(100)
+            } else if self.flow.awaiting_confirmation() {
                 self.config.ocr_interval_ms.min(240)
             } else if self.session.in_match() {
-                self.config.ocr_interval_in_match_ms
+                if now < self.match_burst_until_ms {
+                    self.config.ocr_interval_ms.min(250)
+                } else {
+                    self.config.ocr_interval_in_match_ms
+                }
             } else if self.last_action.is_direction() {
                 // 多步方向键导航序列（如主页 10 键归位）放宽至 250ms/步，避免 1 键/秒拖满 10 秒并触发页面超时
                 self.config.ocr_interval_ms.min(250)
@@ -1134,12 +1163,27 @@ impl<I: EngineIo> Engine<I> {
                 self.config.ocr_interval_ms
             };
             if now.saturating_sub(self.last_observe_ms) < interval {
-                // 非比赛页面变化并稳定后提前回读。
-                let early = now.saturating_sub(self.last_observe_ms) >= 150
-                    && !self.session.in_match()
-                    && self.io.ui_settled_after_action() == Some(true);
-                if !early {
-                    return LoopOutcome::Continue;
+                if self.session.in_match() && !vision_pending {
+                    // 赛中三频调度：300ms 轻量探针（仅取帧+像素，不跑 OCR/YOLO），
+                    // 一旦出现右下蓝块/遮罩/居中弹窗/跳过胶囊/草地消失立刻唤醒完整 observe()。
+                    if now.saturating_sub(self.last_match_probe_ms) >= 300 {
+                        self.last_match_probe_ms = now;
+                        if self.io.probe_match_wake() {
+                            self.match_burst_until_ms = now.saturating_add(1_500);
+                        } else {
+                            return LoopOutcome::Continue;
+                        }
+                    } else {
+                        return LoopOutcome::Continue;
+                    }
+                } else {
+                    // 非比赛页面变化并稳定后提前回读。
+                    let early = now.saturating_sub(self.last_observe_ms) >= 150
+                        && !self.session.in_match()
+                        && self.io.ui_settled_after_action() == Some(true);
+                    if !early {
+                        return LoopOutcome::Continue;
+                    }
                 }
             }
         }
@@ -2375,6 +2419,12 @@ impl<I: EngineIo> EngineIo for Box<I> {
     fn last_timing(&self) -> Option<crate::perf::IoTiming> {
         (**self).last_timing()
     }
+    fn vision_pending(&self) -> bool {
+        (**self).vision_pending()
+    }
+    fn probe_match_wake(&mut self) -> bool {
+        (**self).probe_match_wake()
+    }
     fn reset_pad(&mut self) -> anyhow::Result<()> {
         (**self).reset_pad()
     }
@@ -2463,6 +2513,12 @@ impl EngineIo for Box<dyn EngineIo> {
     fn last_timing(&self) -> Option<crate::perf::IoTiming> {
         (**self).last_timing()
     }
+    fn vision_pending(&self) -> bool {
+        (**self).vision_pending()
+    }
+    fn probe_match_wake(&mut self) -> bool {
+        (**self).probe_match_wake()
+    }
     fn reset_pad(&mut self) -> anyhow::Result<()> {
         (**self).reset_pad()
     }
@@ -2527,6 +2583,14 @@ mod tests {
         fail_clicks_left: u32,
         /// 成功发出的后台点击坐标。
         clicks: Vec<(f64, f64)>,
+        /// `observe()` 被调用的次数（用于验证赛中节流与唤醒）。
+        observe_calls: u32,
+        /// `probe_match_wake()` 被调用的次数。
+        match_probe_calls: u32,
+        /// 模拟 `vision_pending()` 返回值。
+        vision_pending_flag: bool,
+        /// 模拟 `probe_match_wake()` 返回值队列。
+        match_wakes: VecDeque<bool>,
     }
 
     impl FakeIo {
@@ -2550,12 +2614,17 @@ mod tests {
                 fail_tap: false,
                 fail_clicks_left: 0,
                 clicks: Vec::new(),
+                observe_calls: 0,
+                match_probe_calls: 0,
+                vision_pending_flag: false,
+                match_wakes: VecDeque::new(),
             }
         }
     }
 
     impl EngineIo for FakeIo {
         fn observe(&mut self) -> anyhow::Result<Observation> {
+            self.observe_calls += 1;
             if self.fail_observe {
                 anyhow::bail!("模拟抓帧失败");
             }
@@ -2631,6 +2700,13 @@ mod tests {
         }
         fn local_now(&self) -> Option<(i64, u32)> {
             self.local
+        }
+        fn vision_pending(&self) -> bool {
+            self.vision_pending_flag
+        }
+        fn probe_match_wake(&mut self) -> bool {
+            self.match_probe_calls += 1;
+            self.match_wakes.pop_front().unwrap_or(false)
         }
         fn reset_pad(&mut self) -> anyhow::Result<()> {
             self.pad_resets = self.pad_resets.saturating_add(1);
@@ -4084,5 +4160,57 @@ mod tests {
             diag.observe_page_recovery(Screen::MainMenu, Some("主页"), "", 46_000);
         assert_eq!(second_action, LoopRecovery::Halt, "90秒内复发应升级停机");
         assert!(msg.as_deref().is_some_and(|m| m.contains("[流程循环停机]")));
+    }
+
+    #[test]
+    fn in_match_lightweight_probe_wakes_before_interval() {
+        let mut io = FakeIo::new(vec![obs(Screen::InMatch), obs(Screen::InMatch)]);
+        io.clock_step = 300;
+        io.match_wakes.push_back(false); // 300ms：纯踢球，不唤醒
+        io.match_wakes.push_back(true);  // 600ms：发现候选信号，立即唤醒
+
+        let mut c = cfg();
+        c.ocr_interval_ms = 900;
+        c.ocr_interval_in_match_ms = 2500;
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        // 首拍（t=2800）：进入 InMatch
+        e.io_mut().clock = 2500;
+        e.step();
+        assert!(e.session().in_match());
+        assert_eq!(e.io_mut().observe_calls, 1);
+
+        // t=600：probe_match_wake 返回 false → 不调用 observe()
+        e.step();
+        assert_eq!(e.io_mut().match_probe_calls, 1);
+        assert_eq!(e.io_mut().observe_calls, 1);
+
+        // t=900：probe_match_wake 返回 true → 远早于 2500ms 立即唤醒 observe()
+        e.step();
+        assert_eq!(e.io_mut().match_probe_calls, 2);
+        assert_eq!(e.io_mut().observe_calls, 2);
+    }
+
+    #[test]
+    fn vision_pending_harvests_quickly_in_match() {
+        let mut io = FakeIo::new(vec![obs(Screen::InMatch), obs(Screen::InMatch)]);
+        io.clock_step = 100;
+        let mut c = cfg();
+        c.ocr_interval_ms = 900;
+        c.ocr_interval_in_match_ms = 2500;
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        // 首拍（t=100）进入 InMatch（注意此时 clock=100 < 2500，需先推过首拍）
+        e.io_mut().clock = 2500;
+        e.step();
+        assert!(e.session().in_match());
+        assert_eq!(e.io_mut().observe_calls, 1);
+
+        // 标记有在途 OCR：仅过 100ms 即可收割，不等 2500ms
+        e.io_mut().vision_pending_flag = true;
+        e.step();
+        assert_eq!(e.io_mut().observe_calls, 2);
     }
 }

@@ -697,6 +697,11 @@ impl VisionClient {
         self.state == VisionState::Ready
     }
 
+    /// 当前是否有尚未收割的在途异步 OCR 请求。
+    pub fn has_pending_ocr(&self) -> bool {
+        self.pending_ocr.is_some()
+    }
+
     pub fn drain_log(&mut self) -> Vec<String> {
         std::mem::take(&mut self.log)
     }

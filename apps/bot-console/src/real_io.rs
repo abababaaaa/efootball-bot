@@ -193,6 +193,12 @@ pub struct RealIo {
     last_center_dialog_panel: bool,
     /// 当前帧右上角是否存在国际服跳过胶囊 `[≡ ▶]`。
     last_top_right_skip_capsule: bool,
+    /// 上一帧是否处于赛中非稳态候选（右下蓝块/遮罩/弹窗/跳过胶囊/草地消失），用于边沿唤醒。
+    last_match_candidate: bool,
+    /// 赛中轻量探针刚检测到候选信号出现，本拍绕过 dHash 门控立刻提交 OCR。
+    match_wake_event: bool,
+    /// 轻量探针刚预取到的帧结果，供紧随其后的 `observe()` 直接复用，避免重复抓帧。
+    cached_probe: Option<(Option<bot_engine::classify::ProbeInput>, String, u64, bool)>,
     /// 当前绑定的游戏窗口句柄（游戏重启后会更新）。
     active_hwnd: isize,
 }
@@ -454,6 +460,9 @@ impl RealIo {
             grab_timeout_ms: 200,
             last_center_dialog_panel: false,
             last_top_right_skip_capsule: false,
+            last_match_candidate: false,
+            match_wake_event: false,
+            cached_probe: None,
             active_hwnd: hwnd,
         }
     }
@@ -1030,6 +1039,27 @@ impl RealIo {
 
         Ok((Some(probe_input), evidence, fp, true))
     }
+    /// 当前像素探针是否属于「纯踢球稳态」（草地充足、无暗遮罩、无右下蓝键、无弹窗与跳过胶囊）。
+    fn is_steady_match_probe(&self) -> bool {
+        steady_match_probe(
+            &self.last_probe,
+            self.last_center_dialog_panel,
+            self.last_top_right_skip_capsule,
+        )
+    }
+}
+
+/// 纯踢球稳态判据（自由函数，便于在借用 `self.vision` 时调用）。
+fn steady_match_probe(
+    p: &bot_engine::classify::ProbeInput,
+    center_dialog_panel: bool,
+    top_right_skip_capsule: bool,
+) -> bool {
+    p.pitch_ratio >= 0.08
+        && p.mask_dark_ratio <= 0.15
+        && p.blue_advance_ratio <= 0.015
+        && !center_dialog_panel
+        && !top_right_skip_capsule
 }
 
 /// 把 `bot_vision::ProbeResult` + 白底判定映射为共享分类器的 [`bot_engine::classify::ProbeInput`]。
@@ -1199,7 +1229,11 @@ impl EngineIo for RealIo {
     }
 
     fn observe(&mut self) -> anyhow::Result<Observation> {
-        let (_probe_opt, probe_note, fp, got_new) = self.grab_and_probe()?;
+        let (_probe_opt, probe_note, fp, got_new) = if let Some(cached) = self.cached_probe.take() {
+            cached
+        } else {
+            self.grab_and_probe()?
+        };
         let got_new = std::mem::take(&mut self.peeked_new) || got_new;
 
         if self.last_was_black {
@@ -1302,15 +1336,19 @@ impl EngineIo for RealIo {
                 self.last_det_total = 0;
             }
             // 比赛内（稳定草地画面、无暗遮罩弹窗、无右下推进蓝键、无居中弹窗与右上跳过胶囊）：
-            // - 国服老引擎 OCR 节流至 4000ms；国际服新引擎赛中弹窗/半透明过场多，缩短至 1500ms；
-            // - 一旦像素探针发现弹窗遮罩、草地消失、右下蓝键或右上跳过胶囊，立刻恢复全速 OCR + YOLO。
+            // - 国服老引擎 OCR 节流至 2500ms（兼顾无蓝底白字提示与低功耗）；国际服新引擎 1500ms；
+            // - 一旦像素探针发现弹窗遮罩、草地消失、右下蓝键或右上跳过胶囊，立刻打破稳态并绕过 dHash 门控。
             let in_steady_match = self.last_screen == Screen::InMatch
-                && self.last_probe.pitch_ratio >= 0.08
-                && self.last_probe.mask_dark_ratio <= 0.15
-                && self.last_probe.blue_advance_ratio <= 0.015
-                && !self.last_center_dialog_panel
-                && !self.last_top_right_skip_capsule;
-            let steady_interval_ms = if self.is_cn { 4_000 } else { 1_500 };
+                && steady_match_probe(
+                    &self.last_probe,
+                    self.last_center_dialog_panel,
+                    self.last_top_right_skip_capsule,
+                );
+            let match_candidate = self.last_screen == Screen::InMatch && !in_steady_match;
+            let match_ui_event = std::mem::take(&mut self.match_wake_event)
+                || (match_candidate && !self.last_match_candidate);
+            self.last_match_candidate = match_candidate;
+            let steady_interval_ms = if self.is_cn { 2_500 } else { 1_500 };
             let vision_due = if in_steady_match {
                 self.last_vision_submit_ms
                     .map_or(true, |t| now_det.saturating_sub(t) >= steady_interval_ms)
@@ -1337,7 +1375,7 @@ impl EngineIo for RealIo {
                 && self.last_screen == Screen::InMatch
                 && !self.last_center_dialog_panel
                 && self.last_probe.mask_dark_ratio < 0.45;
-            if self.force_ocr || (sample_due && vision_due && gate_open) {
+            if self.force_ocr || (sample_due && (match_ui_event || (vision_due && gate_open))) {
                 let was_forced = self.force_ocr;
                 if (was_forced || ui_changed) && !suppress_match_hold {
                     self.pending_ocr_check = true;
@@ -1369,7 +1407,9 @@ impl EngineIo for RealIo {
                     self.force_ocr = false;
                     self.roi_force_full = false;
                     self.last_roi = roi;
-                    let result = if (was_forced || ui_changed) && (!in_steady_match || !suppress_match_hold) {
+                    let result = if (was_forced || ui_changed || match_ui_event || self.last_screen == Screen::InMatch)
+                        && (!in_steady_match || !suppress_match_hold)
+                    {
                         vision.wait_ocr_full(request, 300)
                     } else {
                         None
@@ -1873,6 +1913,47 @@ impl EngineIo for RealIo {
         }
         self.action_watch = Some((base, at_ms, Some(cur)));
         Some(false)
+    }
+
+    fn vision_pending(&self) -> bool {
+        let Some(vision) = self.vision.as_ref() else {
+            return false;
+        };
+        if !vision.is_ready() {
+            return false;
+        }
+        self.pending_ocr_check
+            || self.force_ocr
+            || self.roi_force_full
+            || vision.has_pending_ocr()
+    }
+
+    fn probe_match_wake(&mut self) -> bool {
+        if self.vision_pending() {
+            return true;
+        }
+        let saved = self.grab_timeout_ms;
+        self.grab_timeout_ms = 0;
+        let r = self.grab_and_probe();
+        self.grab_timeout_ms = saved;
+        let Ok(res @ (_, _, _, true)) = r else {
+            return false;
+        };
+        if self.last_was_black {
+            self.cached_probe = Some(res);
+            return true;
+        }
+        let candidate = !self.is_steady_match_probe();
+        if candidate {
+            if !self.last_match_candidate {
+                self.match_wake_event = true;
+            }
+            self.last_match_candidate = true;
+            self.cached_probe = Some(res);
+            return true;
+        }
+        self.last_match_candidate = false;
+        false
     }
 
     fn last_timing(&self) -> Option<bot_engine::IoTiming> {

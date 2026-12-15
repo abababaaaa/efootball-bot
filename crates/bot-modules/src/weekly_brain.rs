@@ -208,6 +208,14 @@ pub fn is_event_home(ocr: &OcrResult) -> bool {
 /// 收「活动已完成」是因为赛程打完的主页没有「下一场比赛」行，不收就会漏成 None
 /// → 场景层按弹窗盲按 A，在已完成的活动上反复按前往比赛（2026-11-27 实机）。
 pub fn is_team_effort_home(ocr: &OcrResult) -> bool {
+    if ocr.joined_contains("选择赛事等级")
+        || ocr.joined_contains("赛程表")
+        || ocr.joined_contains("我的联赛积分")
+        || ocr.joined_contains("兑换积分")
+        || ocr.joined_contains("赛季纪录")
+    {
+        return false;
+    }
     ocr.joined_contains("前往比赛")
         && ocr.joined_contains("赛程")
         && (ocr.joined_contains("下一场比赛")

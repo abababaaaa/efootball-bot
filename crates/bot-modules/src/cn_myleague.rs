@@ -88,6 +88,57 @@ pub fn is_cn_myleague_home(ocr: &OcrResult) -> bool {
             || ocr.contains("我的联赛积分"))
 }
 
+/// 当前帧是否属于本模块的难度选择页（兼容 OCR 拆词「选择」「赛事等级」）。
+pub fn is_difficulty_page(ctx: &ModuleContext<'_>) -> bool {
+    ctx.screen == Screen::DifficultyPage
+        || ctx.ocr.joined_contains("选择赛事等级")
+        || ctx.ocr.joined_contains("选择比赛难度")
+}
+
+/// 画面背景/正文是否包含国服「我的联赛」专属证据（用于区分半透明难度页与周活动残留难度页）。
+fn has_league_overlay_evidence(ocr: &OcrResult) -> bool {
+    ocr.joined_contains("我的联赛")
+        || ocr.joined_contains("赛程表")
+        || ocr.joined_contains("兑换积分")
+        || ocr.joined_contains("赛季纪录")
+        || ocr.joined_contains("可赚取的我")
+}
+
+/// 画面是否包含周活动专属证据（用于识别从周活动残留难度页启动我的联赛的场景）。
+fn has_weekly_event_evidence(ocr: &OcrResult) -> bool {
+    [
+        "总活动积分",
+        "胜场积分",
+        "球员加分",
+        "主要奖励",
+        "通关奖励",
+        "挑战清单",
+        "晋级之路",
+        "活动加成",
+        "活动设置",
+        "巡回活动",
+    ]
+    .iter()
+    .any(|w| ocr.joined_contains(w))
+}
+
+/// 在我的联赛主页左上区域定位「前往比赛」按钮中心（找不到时返回 `None`，由调用方回退实机验证兜底坐标）。
+fn find_go_match_point(ocr: &OcrResult) -> Option<(f64, f64)> {
+    let mut best: Option<&bot_vision::OcrWord> = None;
+    for w in &ocr.words {
+        if w.x >= 0.45 || w.y >= 0.55 {
+            continue;
+        }
+        if !w.norm().contains("前往比赛") {
+            continue;
+        }
+        if best.is_none_or(|b| w.text.chars().count() < b.text.chars().count()) {
+            best = Some(w);
+        }
+    }
+    best.map(|w| (w.x, w.y))
+}
+
 /// 国服天梯巅峰赛的页级判据。只用于「别的模块残留页」，**不含主页底部那张卡**
 /// （主界面底部「天梯巅峰赛」在 y≈0.79，天梯选择页的「天梯巅峰赛-手动/教练」在 y≈0.605，
 /// 教练主页标题「教练天梯巅峰赛」在 y≈0.093 —— 三处都含这四个字，不能只看词存不存在）。
@@ -406,6 +457,10 @@ pub struct CnMyLeague {
     effects: Vec<SideEffect>,
     /// 主页导航连败次数。
     home_attempts: u32,
+    /// 联赛主页点「前往比赛」的连续尝试次数（独立于 `ctx.streak`，避免把等待/队列拍算成失败）。
+    league_enter_attempts: u32,
+    /// 本会话是否已进入过我的联赛主页（用于区分「从联赛主页点出的难度页」与「周活动残留难度页」）。
+    seen_league_home: bool,
     /// 残留页 B 退连败次数。
     escape_attempts: u32,
     /// 旧版难度页的确认次数。
@@ -435,12 +490,14 @@ impl CnMyLeague {
             cooldown: 0,
             effects: Vec::new(),
             home_attempts: 0,
+            league_enter_attempts: 0,
+            seen_league_home: false,
             escape_attempts: 0,
             diff_attempts: 0,
             diff_round: 0,
             key_match_rounds: 0,
             next_match_is_key: false,
-            purchase: crate::purchase::ItemPurchase::new(Vec::new()),
+            purchase: crate::purchase::ItemPurchase::new(Vec::new()).with_cn_click_nav(true),
         }
     }
 
@@ -710,8 +767,22 @@ impl CnMyLeague {
         }
     }
 
+    /// 当前难度页是否归属本模块（而非周活动残留难度页）。
+    fn is_own_difficulty_page(&self, ctx: &ModuleContext<'_>) -> bool {
+        if !is_difficulty_page(ctx) {
+            return false;
+        }
+        if self.seen_league_home || has_league_overlay_evidence(ctx.ocr) {
+            return true;
+        }
+        !has_weekly_event_evidence(ctx.ocr)
+    }
+
     /// 判定当前帧是不是「别的模块的残留页」，返回可读名。
     fn residual_name(&self, ctx: &ModuleContext<'_>) -> Option<String> {
+        if self.is_own_difficulty_page(ctx) || is_cn_myleague_home(ctx.ocr) {
+            return None;
+        }
         if is_peak_ladder_mode_select(ctx.ocr) {
             return Some("天梯选择页".into());
         }
@@ -748,13 +819,13 @@ impl Scenario for CnMyLeague {
     }
 
     fn apply_config(&mut self, cfg: &crate::ModuleConfig) {
-        self.purchase = crate::purchase::ItemPurchase::from_config(cfg);
+        self.purchase = crate::purchase::ItemPurchase::from_config(cfg).with_cn_click_nav(true);
     }
 
     fn reset(&mut self) {
         let targets = self.purchase.targets().to_vec();
         *self = Self::new();
-        self.purchase = crate::purchase::ItemPurchase::new(targets);
+        self.purchase = crate::purchase::ItemPurchase::new(targets).with_cn_click_nav(true);
     }
 
     fn take_effects(&mut self) -> Vec<SideEffect> {
@@ -849,21 +920,47 @@ impl Scenario for CnMyLeague {
         }
         // 已进入比赛流程（难度页 / 起始页 / 比赛 / 终场）= 弹窗这一关过去了：阶梯清零。
         let in_launch_chain = ctx.screen == Screen::FullTime
-            || ctx.ocr.contains("选择赛事等级")
-            || ctx.ocr.contains("选择比赛难度")
-            || ctx.ocr.contains("开始比赛");
+            || is_difficulty_page(ctx)
+            || ctx.ocr.contains("开始比赛")
+            || ctx.ocr.contains("開始比賽");
         if in_launch_chain {
             self.key_match_rounds = 0;
+            self.league_enter_attempts = 0;
         }
 
         // ---- ② 主页：饱和归位导航进我的联赛 ----
         if is_cn_home(ctx.ocr) || ctx.screen == Screen::MainMenu && ctx.ocr.contains("推荐") {
             self.phase = CnMlPhase::Home;
+            self.league_enter_attempts = 0;
+            self.seen_league_home = false;
             return self.home_nav();
         }
 
+        // ---- ②b 起始页：底栏印「RT 下一步」，先于残留页/主页，防止背景词干扰 ----
+        if ctx.ocr.contains("开始比赛") || ctx.ocr.contains("開始比賽") {
+            self.home_attempts = 0;
+            self.escape_attempts = 0;
+            self.phase = CnMlPhase::StartPage;
+            return self.confirm_like(ctx, "起始页", Some((0.850, 0.920)));
+        }
+
+        // ---- ②c 难度页：半透明盖在联赛主页上，必须先于残留页与购买/主页判定 ----
+        // 否则背景透出的「前往比赛 + 赛程表」叠加前景「选择赛事等级 + 确认」会被
+        // `weekly_brain::classify` 误判为「周活动·入场弹窗」并按 B 退回主页形成死循环；
+        // 但若未见过联赛主页且带有周活动专属词（周活动残留难度页），仍交由残留页按 B 退回。
+        if self.is_own_difficulty_page(ctx) {
+            self.home_attempts = 0;
+            self.escape_attempts = 0;
+            if has_bottom_confirm_row(ctx.ocr) {
+                return self.modern_difficulty(ctx);
+            }
+            return self.legacy_difficulty(ctx, ctx.streak);
+        }
+        self.diff_attempts = 0;
+
         // ---- ③ 其他模块残留页：B 退回主页 ----
         if let Some(what) = self.residual_name(ctx) {
+            self.league_enter_attempts = 0;
             return self.escape_residual(&what);
         }
         // 离开主页 / 残留页（已进联赛或过场）：两个预算复位，下次回主页从零计。
@@ -871,45 +968,54 @@ impl Scenario for CnMyLeague {
         self.escape_attempts = 0;
 
         // ---- ③b 联赛物品购买（继承自正式版 `MyLeagueScenario`，配置勾选时介入）----
+        if is_cn_myleague_home(ctx.ocr) {
+            self.seen_league_home = true;
+        }
         if let Some(out) = self.purchase.step(ctx.screen, ctx.ocr, ctx.frame) {
             return out;
         }
 
-        // ---- ③c 我的联赛主页：先饱和上左归位到左上角「前往比赛」再按 A（防焦点停在赛季纪录/兑换积分上误点）----
+        // ---- ③c 我的联赛主页：优先后台点击「前往比赛」，失败再回退 7 键手柄归位 ----
         if is_cn_myleague_home(ctx.ocr) {
             self.phase = CnMlPhase::Home;
-            if ctx.streak <= 3 {
-                self.info("我的联赛主页：饱和归位左上角「前往比赛」（动作：🎮↑↑↑←←←A）");
-                return self.begin(
-                    &[
-                        ActionKind::Up,
-                        ActionKind::Up,
-                        ActionKind::Up,
-                        ActionKind::Left,
-                        ActionKind::Left,
-                        ActionKind::Left,
-                        ActionKind::Confirm,
-                    ],
-                    3200,
-                );
+            self.seen_league_home = true;
+            self.league_enter_attempts = self.league_enter_attempts.saturating_add(1);
+            match self.league_enter_attempts {
+                1 | 2 => {
+                    let (nx, ny) = find_go_match_point(ctx.ocr).unwrap_or((0.130, 0.240));
+                    self.info(format!(
+                        "我的联赛主页：后台点击「前往比赛」（第 {} 次，{nx:.3},{ny:.3}）",
+                        self.league_enter_attempts
+                    ));
+                    self.effects.push(SideEffect::Click {
+                        x: nx,
+                        y: ny,
+                        hold_ms: 70,
+                        foreground: false,
+                    });
+                    return self.wait(BACK_WAIT_MS);
+                }
+                3 => {
+                    self.info("我的联赛主页：点击未切页，回退饱和归位左上角「前往比赛」（动作：🎮↑↑↑←←←A）");
+                    return self.begin(
+                        &[
+                            ActionKind::Up,
+                            ActionKind::Up,
+                            ActionKind::Up,
+                            ActionKind::Left,
+                            ActionKind::Left,
+                            ActionKind::Left,
+                            ActionKind::Confirm,
+                        ],
+                        3200,
+                    );
+                }
+                _ => {
+                    return self.confirm_like(ctx, "我的联赛·前往比赛", Some((0.130, 0.240)));
+                }
             }
-            return self.confirm_like(ctx, "我的联赛·前往比赛", Some((0.130, 0.240)));
         }
-
-        // ---- ④ 起始页：底栏印「RT 下一步」，走国服键序 ----
-        if ctx.ocr.contains("开始比赛") || ctx.ocr.contains("開始比賽") {
-            self.phase = CnMlPhase::StartPage;
-            return self.confirm_like(ctx, "起始页", Some((0.850, 0.920)));
-        }
-
-        // ---- ⑤ 难度页：按底行结构分派两套配方 ----
-        if ctx.ocr.contains("选择赛事等级") || ctx.ocr.contains("选择比赛难度") {
-            if has_bottom_confirm_row(ctx.ocr) {
-                return self.modern_difficulty(ctx);
-            }
-            return self.legacy_difficulty(ctx, ctx.streak);
-        }
-        self.diff_attempts = 0;
+        self.league_enter_attempts = 0;
 
         // ---- ⑥ 终场 / 赛后小结：国服键序推进一步 ----
         if ctx.screen == Screen::FullTime {
@@ -1273,6 +1379,110 @@ mod tests {
         assert_eq!(
             m.step(&ctx(&o_victory, Screen::CnMatchPause)),
             StepOutcome::Act(ActionKind::Confirm)
+        );
+    }
+
+    #[test]
+    fn difficulty_overlay_beats_weekly_entry_popup() {
+        // 实机 2026-12-15 反馈包复现：半透明「选择赛事等级」盖在我的联赛主页上，
+        // 透出「前往比赛」「赛程表」，叠加前景「选择赛事等级」「确认」曾被 weekly_brain 误判为「周活动·入场弹窗」按 B 退回。
+        let o = ocr(vec![
+            word("选择赛事等级", 0.18, 0.11),
+            word("选择符合你技术水平的难度级别", 0.30, 0.17),
+            word("前往比赛", 0.13, 0.24),
+            word("赛程表", 0.13, 0.45),
+            word("我的联赛积分", 0.72, 0.12),
+            word("新手", 0.10, 0.30),
+            word("超级球星", 0.10, 0.60),
+            word("取消", 0.30, 0.93),
+            word("确认", 0.66, 0.93),
+        ]);
+        let c = ctx(&o, Screen::DifficultyPage);
+        let mut m = CnMyLeague::new();
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m.phase(), CnMlPhase::Difficulty);
+        // 即使 Screen 尚未识别成 DifficultyPage（如 MainMenu/HasConfirm），同样必须走难度页而不是 B 退回
+        let mut m2 = CnMyLeague::new();
+        assert_eq!(m2.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m2.phase(), CnMlPhase::Difficulty);
+    }
+
+    #[test]
+    fn difficulty_split_ocr_words_and_purchase_priority() {
+        // OCR 把「选择赛事等级」拆成两个词，且开启自动买经验加成时，仍必须优先走难度页而非购买或 B 退回。
+        let o = ocr(vec![
+            word("选择", 0.15, 0.11),
+            word("赛事等级", 0.23, 0.11),
+            word("前往比赛", 0.13, 0.24),
+            word("赛程表", 0.13, 0.45),
+            word("超级球星", 0.10, 0.60),
+            word("取消", 0.30, 0.93),
+            word("确认", 0.66, 0.93),
+        ]);
+        let mut cfg = ModuleConfig::default();
+        cfg.buy_exp_boost = true;
+        cfg.exp_boost_level = "4x".into();
+        let mut m = CnMyLeague::new();
+        m.apply_config(&cfg);
+        let c = ModuleContext {
+            screen: Screen::DifficultyPage,
+            ocr: &o,
+            streak: 1,
+            matches_done: 0,
+            key_matches: 0,
+            frame: None,
+            dets: &[],
+            config: cfg,
+        };
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m.phase(), CnMlPhase::Difficulty);
+    }
+
+    #[test]
+    fn league_home_clicks_go_match_first_then_falls_back_to_dpad() {
+        let o = ocr(vec![
+            word("前往比赛", 0.14, 0.25),
+            word("赛程表", 0.14, 0.48),
+            word("兑换积分", 0.42, 0.48),
+        ]);
+        let c = ctx(&o, Screen::LeaguePage);
+        let mut m = CnMyLeague::new();
+
+        // 第 1 次：优先后台点击 OCR 定位到的「前往比赛」
+        assert_eq!(m.step(&c), StepOutcome::Wait);
+        let fx1 = m.take_effects();
+        assert!(fx1.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, foreground: false, .. }
+            if (*x - 0.14).abs() < 1e-6 && (*y - 0.25).abs() < 1e-6
+        )));
+
+        // 第 2 次：再次后台点击
+        m.cooldown = 0;
+        assert_eq!(m.step(&c), StepOutcome::Wait);
+        let fx2 = m.take_effects();
+        assert!(fx2.iter().any(|e| matches!(e, SideEffect::Click { foreground: false, .. })));
+
+        // 第 3 次：回退原 7 键手柄归位（首键为 Up）
+        m.cooldown = 0;
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Up));
+    }
+
+    #[test]
+    fn weekly_residual_difficulty_still_backs_out() {
+        // 若启动我的联赛时恰好停在周活动的难度页（含周活动特征词、无联赛背景词且未进过联赛主页），
+        // 必须识别为残留页按 B 退回，绝不能误开周活动比赛。
+        let o = ocr(vec![
+            word("选择赛事等级", 0.18, 0.11),
+            word("新手", 0.10, 0.30),
+            word("超级球星", 0.10, 0.60),
+            word("总活动积分", 0.72, 0.25),
+            word("主要奖励", 0.72, 0.55),
+        ]);
+        let mut m = CnMyLeague::new();
+        assert_eq!(
+            m.step(&ctx(&o, Screen::DifficultyPage)),
+            StepOutcome::Act(ActionKind::Back)
         );
     }
 }

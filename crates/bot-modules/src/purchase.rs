@@ -59,6 +59,29 @@ const fn frames(ms: u32) -> u32 {
     ms.div_ceil(POLL_MS)
 }
 
+/// 在我的联赛主页定位「兑换积分」按钮（含行合并词，限定在页面主卡片区域，避免顶栏/底栏误点）。
+fn find_exchange_points_word(ocr: &OcrResult) -> Option<(f64, f64)> {
+    let mut best: Option<bot_vision::OcrWord> = None;
+    for w in ocr.merged_words() {
+        let cx = w.x;
+        let cy = w.y;
+        if !(0.12..=0.88).contains(&cx) || !(0.15..=0.88).contains(&cy) {
+            continue;
+        }
+        let norm = w.norm();
+        if !(norm.contains("兑换积分") || norm.contains("兌換積分")) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|b| w.text.chars().count() < b.text.chars().count())
+        {
+            best = Some(w);
+        }
+    }
+    best.map(|w| (w.x, w.y))
+}
+
 /// 重验几次仍缺项就放弃本场（正式版 `_verifyRetries > 2`）。
 const MAX_VERIFY_RETRIES: u32 = 3;
 /// 面板切换最多试几次（正式版 `++_navAttempts > 3`）。
@@ -124,6 +147,8 @@ pub struct ItemPurchase {
     item_scan_steps: u32,
     item_stall_rounds: u32,
     item_last_rows: Option<String>,
+    /// 国服模式：进入「兑换积分」优先 OCR 定位后台点击，找不到或失败时回退原 16 键盲归位。
+    cn_click_nav: bool,
 }
 
 impl ItemPurchase {
@@ -152,7 +177,14 @@ impl ItemPurchase {
             item_scan_steps: 0,
             item_stall_rounds: 0,
             item_last_rows: None,
+            cn_click_nav: false,
         }
+    }
+
+    /// 启用/关闭国服后台点击导航（仅 `CnMyLeague` 开启，国际服保持纯手柄导航）。
+    pub fn with_cn_click_nav(mut self, enabled: bool) -> Self {
+        self.cn_click_nav = enabled;
+        self
     }
 
     /// 按配置构造。全部开关都关时返回一个「不介入」的实例。
@@ -216,7 +248,8 @@ impl ItemPurchase {
 
     pub fn reset(&mut self) {
         let targets = std::mem::take(&mut self.targets);
-        *self = Self::new(targets);
+        let cn_click_nav = self.cn_click_nav;
+        *self = Self::new(targets).with_cn_click_nav(cn_click_nav);
     }
 
     // ---------------- 内部工具 ----------------
@@ -526,6 +559,22 @@ impl ItemPurchase {
             if self.nav_attempts > MAX_POINTS_NAV_ATTEMPTS {
                 self.reset_phase("兑换积分导航失败");
                 return None;
+            }
+            if self.cn_click_nav && self.nav_attempts <= 2 {
+                if let Some((nx, ny)) = find_exchange_points_word(ocr) {
+                    let n = self.nav_attempts;
+                    self.info(format!(
+                        "国服兑换积分：后台点击「兑换积分」（第 {n} 次，{nx:.3},{ny:.3}）"
+                    ));
+                    self.effects.push(SideEffect::Click {
+                        x: nx,
+                        y: ny,
+                        hold_ms: 70,
+                        foreground: false,
+                    });
+                    self.cooldown = frames(2500);
+                    return Some(StepOutcome::Wait);
+                }
             }
             // 全程只走用户确认的确定边：
             // 归位前往比赛（左×4 + 上×6）→ 下(赛程表) → 下(赛事信息) → 右(建议)
@@ -1153,5 +1202,48 @@ mod tests {
     fn league_home_needs_the_go_match_button() {
         assert!(is_league_home(&home_challenge()));
         assert!(!is_league_home(&ocr(vec![word("挑战", 0.8, 0.4)])));
+    }
+
+    #[test]
+    fn cn_going_points_clicks_exchange_word_first_then_falls_back() {
+        let home_with_exchange = ocr(vec![
+            word("前往比赛", 0.14, 0.24),
+            word("挑战", 0.80, 0.40),
+            word("兑换积分", 0.46, 0.48),
+        ]);
+
+        // 国服模式：前 2 次优先后台点击 OCR 识别到的「兑换积分」，第 3 次回退 16 键手柄盲归位
+        let mut cn_buyer = buyer_exp4x().with_cn_click_nav(true);
+        cn_buyer.phase = PurchasePhase::GoingPoints;
+        assert_eq!(
+            cn_buyer.step(Screen::LeaguePage, &home_with_exchange, None),
+            Some(StepOutcome::Wait)
+        );
+        let fx = cn_buyer.take_effects();
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, foreground: false, .. }
+            if (*x - 0.46).abs() < 1e-6 && (*y - 0.48).abs() < 1e-6
+        )));
+
+        cn_buyer.cooldown = 0;
+        assert_eq!(
+            cn_buyer.step(Screen::LeaguePage, &home_with_exchange, None),
+            Some(StepOutcome::Wait)
+        );
+        cn_buyer.cooldown = 0;
+        assert_eq!(
+            cn_buyer.step(Screen::LeaguePage, &home_with_exchange, None),
+            Some(StepOutcome::Act(ActionKind::Left)),
+            "前两次点击未切页后必须回退原手柄盲归位"
+        );
+
+        // 国际服模式：保持原纯手柄导航不变
+        let mut intl_buyer = buyer_exp4x();
+        intl_buyer.phase = PurchasePhase::GoingPoints;
+        assert_eq!(
+            intl_buyer.step(Screen::LeaguePage, &home_with_exchange, None),
+            Some(StepOutcome::Act(ActionKind::Left))
+        );
     }
 }
