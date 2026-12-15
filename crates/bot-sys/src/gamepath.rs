@@ -681,10 +681,13 @@ mod win {
         ) -> i32;
     }
 
-    /// 枚举所有同名进程的 pid（大小写不敏感，比较不带扩展名的进程名）。
+    /// 枚举所有同名进程的 pid（大小写不敏感，入参与系统进程名均统一去掉 `.exe` 后缀比较）。
     pub fn pids_of(process_name: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        let want = process_name.to_ascii_lowercase();
+        let want = super::normalize_process_stem(process_name);
+        if want.is_empty() {
+            return out;
+        }
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot == 0 || snapshot == INVALID_HANDLE_VALUE {
@@ -695,12 +698,7 @@ mod win {
             let mut ok = Process32FirstW(snapshot, &mut entry);
             while ok != 0 {
                 let name = wide_to_string(&entry.sz_exe_file);
-                let stem = name
-                    .strip_suffix(".exe")
-                    .or_else(|| name.strip_suffix(".EXE"))
-                    .unwrap_or(&name)
-                    .to_ascii_lowercase();
-                if stem == want {
+                if super::normalize_process_stem(&name) == want {
                     out.push(entry.th32_process_id);
                 }
                 ok = Process32NextW(snapshot, &mut entry);
@@ -840,7 +838,13 @@ pub fn process_image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// 按进程名（不带扩展名）列出所有 pid。
+/// 规范化进程名用于比较：去首尾空白、转小写、去掉末尾 `.exe`（兼容带与不带扩展名的调用方）。
+pub(crate) fn normalize_process_stem(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// 按进程名（带或不带 `.exe` 扩展名均可）列出所有 pid。
 pub fn pids_of(process_name: &str) -> Vec<u32> {
     #[cfg(windows)]
     {
@@ -1000,5 +1004,14 @@ mod tests {
         // 只有两个引号的（键没有值）不能当成路径
         assert_eq!(second_quoted("\"path\""), None);
         assert_eq!(second_quoted("\"0\""), None);
+    }
+
+    #[test]
+    fn normalize_process_stem_strips_exe_case_insensitively() {
+        assert_eq!(normalize_process_stem("eFootball.exe"), "efootball");
+        assert_eq!(normalize_process_stem("eFootball.EXE"), "efootball");
+        assert_eq!(normalize_process_stem("eFootball"), "efootball");
+        assert_eq!(normalize_process_stem("  uu.Exe "), "uu");
+        assert_eq!(normalize_process_stem("eFootballOnline.exe"), "efootballonline");
     }
 }

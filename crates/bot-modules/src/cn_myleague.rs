@@ -181,7 +181,7 @@ pub fn is_cn_home(ocr: &OcrResult) -> bool {
 /// 我的联赛积分和经验值。」；按钮是「确定 / 取消」。主页与赛程表从不出现这两句，
 /// 固定文案即可安全区分；整句漏读时用「关键比赛 + 中部有确定/取消 按钮词」兜底。
 pub fn is_key_match_popup(ocr: &OcrResult) -> bool {
-    if !ocr.contains("关键比赛") && !ocr.contains("重要比赛") {
+    if !ocr.joined_contains("关键比赛") && !ocr.joined_contains("重要比赛") {
         return false;
     }
     if ocr.joined_contains("即将进行的是关键比赛") || ocr.joined_contains("下一场比赛有固定的赛事等级")
@@ -844,7 +844,7 @@ impl Scenario for CnMyLeague {
             return StepOutcome::Done(reason);
         }
 
-        let key_popup = is_key_match_popup(ctx.ocr);
+        let key_popup = ctx.screen == Screen::KeyMatchDialog || is_key_match_popup(ctx.ocr);
         let navigating = self.phase == CnMlPhase::Navigating;
         if self.queue_screen != ctx.screen || ctx.screen.is_in_match_like()
             || matches!(ctx.screen, Screen::FullTime | Screen::CnMatchPause)

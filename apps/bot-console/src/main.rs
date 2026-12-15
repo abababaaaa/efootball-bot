@@ -6294,13 +6294,8 @@ impl Render for ConsoleApp {
                                             .cursor_pointer()
                                             .on_click(move |_, _, cx| {
                                                 let dir_clone = dir.clone();
-                                                let _ = weak_open.update(cx, |me, _| {
-                                                    if let Err(e) = bot_sys::shell::open_dir(&dir_clone) {
-                                                        me.log_at(
-                                                            bot_sys::LogLevel::Warn,
-                                                            &format!("打开截图目录失败：{e}"),
-                                                        );
-                                                    }
+                                                let _ = weak_open.update(cx, |me, cx| {
+                                                    me.open_folder(&dir_clone, "截图目录", cx);
                                                 });
                                             })
                                             .child(ui::btn_outline("打开截图目录")),

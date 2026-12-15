@@ -3,6 +3,13 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v8.3.4
+
+### 反馈问题修复
+- **修复游戏内监控识别不到游戏与加速器进程**：`gamepath::pids_of` 新增进程名双向规范化（入参与系统进程名均统一去掉 `.exe` 后缀并忽略大小写比较），修复 `eFootball.exe` / `eFootballOnline.exe` 与 UU 等加速器进程始终匹配不到、导致 Npcap 监控面板一直停在「等待启动游戏」的问题。
+- **修复国服我的联赛「即将进行的是关键比赛」弹窗死循环停机**：扩展 `classify` 中 `Screen::KeyMatchDialog` 识别以覆盖国服关键比赛弹窗正文（「即将进行的是关键比赛 / 下一场比赛有固定的赛事等级」）与居中双键（「确定 + 取消」），避免落入通用 `HasConfirm` 被抢先连按 A；同步加固 `cn_myleague` 判定以稳定进入关键比赛九轮阶梯（含 RT / 上+A / 后台点击「确定」）。
+- **修复异常停机弹窗点击「打开截图目录」触发 GPUI 崩溃**：将 `abnormal-stop-open-dir` 按钮由 UI 线程同步 `ShellExecuteW` 改为复用后台线程 `open_folder`，消除消息泵重入导致的 `RefCell already borrowed` 闪退。
+
 ## v8.3.3
 
 ### 国服我的联赛修复与导航优化

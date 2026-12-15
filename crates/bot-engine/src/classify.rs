@@ -769,12 +769,23 @@ pub fn classify(
     }
 
     // ---- 2. 关键比赛弹窗 ----
-    // 含「关键比赛」+「OK」。必须先于 MatchHub 兜底 —— 弹窗文案带
-    // 「我的联赛积分」字样会被误判。「重要比赛」为同义别名（防游戏文案改版）；
-    // OK 是白底白字小字，OCR 常漏读或读成 0K（2026-10-15 实测：传奇级弹窗整帧
-    // 漏掉 OK → 落 HasConfirm 盲按 A → 按在默认焦点「取消」上 → 前往比赛↔弹窗死循环）。
-    if contains_any(&j, &["关键比赛", "重要比赛"]) && has_ok_button(&j, &ws) {
-        hit!(Screen::KeyMatchDialog, "关键比赛 + OK");
+    // 国际服含「关键比赛」+「OK」；国服为「即将进行的是关键比赛 / 下一场比赛有固定的赛事等级」
+    // 或居中弹窗双键「确定 + 取消」。必须先于 HasConfirm 与 MatchHub/LeaguePage 兜底 ——
+    // 否则国服弹窗会落入 HasConfirm 被通用弹窗探针抢先连按 A，导致 CnMyLeague::key_match_ladder 永不触发。
+    if contains_any(&j, &["关键比赛", "重要比赛"]) {
+        let cn_body = contains_any(&j, &["即将进行的是关键比赛", "下一场比赛有固定的赛事等级"]);
+        let has_cn_confirm = ws.iter().any(|w| {
+            w.y > 0.30 && w.y < 0.92 && w.x > 0.10 && w.x < 0.90 && w.norm.contains("确定")
+        });
+        let has_cn_cancel = ws.iter().any(|w| {
+            w.y > 0.30 && w.y < 0.92 && w.x > 0.10 && w.x < 0.90 && w.norm.contains("取消")
+        });
+        if has_ok_button(&j, &ws) {
+            hit!(Screen::KeyMatchDialog, "关键比赛 + OK");
+        }
+        if cn_body || (has_cn_confirm && has_cn_cancel) {
+            hit!(Screen::KeyMatchDialog, "国服关键比赛弹窗");
+        }
     }
 
     // ---- 3. 我的联赛·首发站位页 ----
@@ -1550,6 +1561,46 @@ mod tests {
             ClassifyContext::default(),
         );
         assert_eq!(s, Screen::KeyMatchDialog);
+    }
+
+    #[test]
+    fn cn_key_match_dialog_beats_has_confirm_and_league_home() {
+        let s = run(
+            vec![
+                w("前往比赛", 0.13, 0.25),
+                w("即将进行的是关键比赛", 0.50, 0.32),
+                w("下一场比赛有固定的赛事等级", 0.50, 0.40),
+                w("确定", 0.50, 0.59),
+                w("取消", 0.50, 0.67),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::KeyMatchDialog);
+
+        // 漏读正文时，只要居中出现「确定 + 取消」也归为关键比赛弹窗
+        let s2 = run(
+            vec![
+                w("关键比赛", 0.50, 0.32),
+                w("确定", 0.50, 0.59),
+                w("取消", 0.50, 0.67),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s2, Screen::KeyMatchDialog);
+
+        // 赛程表/主页仅带「关键比赛」字样但不含弹窗正文与双键，不得误判
+        let s3 = run(
+            vec![
+                w("前往比赛", 0.13, 0.25),
+                w("关键比赛", 0.30, 0.55),
+                w("赛程表", 0.20, 0.40),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_ne!(s3, Screen::KeyMatchDialog);
     }
 
     #[test]
