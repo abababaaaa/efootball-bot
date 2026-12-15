@@ -1902,6 +1902,23 @@ impl Scenario for CnWeekly {
         }
 
 
+        // 赛前球场「比赛起始页」（右下角「RT 前往比赛 >」）：直接按国服键序推进开球，
+        // 避免落入前置菜单/控制方式核验/未知页逃生。
+        if ctx.screen == Screen::MatchStartPage {
+            self.match_transition_since = None;
+            self.transition_none_since = None;
+            self.queue.clear();
+            self.queue_from_home_nav = false;
+            self.cooldown = 0;
+            return self.cn_advance_here(
+                ctx,
+                "起始页",
+                Some((0.880, 0.920)),
+                &["前往比赛", "开始比赛", "下一步"],
+            );
+        }
+
+
         if !self.check_event_queue(ctx, cw) { return StepOutcome::Wait; }
         // 主页已切到其他页签时丢弃旧操作，防止在商店、签约等页面误按。
         if cw.is_home() && !(cw == CwScreen::HomeRecommended && self.queue_from_home_nav) {

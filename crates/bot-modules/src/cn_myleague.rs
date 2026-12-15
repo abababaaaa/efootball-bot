@@ -821,6 +821,14 @@ impl Scenario for CnMyLeague {
             return StepOutcome::Act(ActionKind::Back);
         }
 
+        if ctx.screen == Screen::MatchStartPage {
+            self.queue.clear();
+            self.cooldown = 0;
+            self.key_match_rounds = 0;
+            self.phase = CnMlPhase::StartPage;
+            return self.confirm_like(ctx, "起始页", Some((0.880, 0.920)));
+        }
+
         // 完赛回到联赛菜单后复位道具核验，下一场重新检查加成道具
         if matches!(self.phase, CnMlPhase::InMatch | CnMlPhase::Result)
             && matches!(ctx.screen, Screen::MainMenu | Screen::LeaguePage)

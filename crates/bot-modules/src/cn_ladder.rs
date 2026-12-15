@@ -55,19 +55,79 @@ const MOUSE_FALLBACK_ATTEMPT: u32 = 4;
 /// 同一页面上第几轮起开始「落点微调」（后台鼠标兜底后连续点不动才微调）。
 const NUDGE_FROM_ATTEMPT: u32 = MOUSE_FALLBACK_ATTEMPT + 2;
 
-/// 国服主页手柄导航序列（对齐 `cn_myleague::HOME_NAV`）：
-/// 上×2 归位顶栏 → 左×4 回最左「推荐」→ 右进「比赛」页签 → 下落焦「天梯巅峰赛」卡 → A。
-const HOME_NAV: [ActionKind; 9] = [
+/// 国服五栏主页切到「比赛」页签的手柄序列（只切页签，**绝不盲按 Down+A**，避免焦点漂移误入我的联赛/学院）：
+/// 上×2 归位顶栏 → 左×6 饱和回最左「推荐」（兼容从最右 ≡/🎁 图标起手）→ 右进「比赛」页签。
+const HOME_TAB_MATCH_NAV: [ActionKind; 9] = [
     ActionKind::Up,
     ActionKind::Up,
+    ActionKind::Left,
+    ActionKind::Left,
     ActionKind::Left,
     ActionKind::Left,
     ActionKind::Left,
     ActionKind::Left,
     ActionKind::Right,
-    ActionKind::Down,
-    ActionKind::Confirm,
 ];
+
+/// 判断当前画面是否明显属于**非天梯业务页面**（我的联赛 / 难度选择 / 周活动 / 学院训练）。
+///
+/// 只要不在五栏主页上，命中任一外模块强特征即判定为误入，必须立刻清空队列并按 B 退回，
+/// 绝不允许在我的联赛或周活动里开赛。
+pub fn is_foreign_mode_page(screen: Screen, ocr: &OcrResult) -> bool {
+    if bot_vision::has_top_tabs(ocr) {
+        return false;
+    }
+    if screen == Screen::DifficultyPage
+        || ocr.contains("选择赛事等级")
+        || ocr.contains("選擇賽事等級")
+        || ocr.contains("选择比赛难度")
+        || ocr.contains("選擇比賽難度")
+    {
+        return true;
+    }
+    if crate::cn_myleague::is_cn_myleague_home(ocr)
+        || ocr.contains("我的联赛积分")
+        || ocr.contains("我的聯賽積分")
+        || ocr.contains("兑换积分")
+        || ocr.contains("兌換積分")
+        || ocr.contains("赛程表")
+        || ocr.contains("賽程表")
+        || ocr.contains("赛季纪录")
+        || ocr.contains("賽季紀錄")
+    {
+        return true;
+    }
+    if ocr.contains("活动设置")
+        || ocr.contains("晋级挑战")
+        || ocr.contains("通关奖励")
+        || ocr.contains("挑战清单")
+        || ocr.contains("阵容奖励")
+        || ocr.contains("特殊奖励")
+    {
+        return true;
+    }
+    ocr.contains("技巧训练") || ocr.contains("自由训练")
+}
+
+/// 教练天梯巅峰赛主页正特征（防止仅凭孤立「前往比赛」把其它模式误判成教练天梯）。
+pub fn has_ladder_home_evidence(ocr: &OcrResult) -> bool {
+    ocr.contains("天梯")
+        || ocr.contains("巅峰赛")
+        || ocr.contains("巔峰賽")
+        || ocr.contains("可参赛场次")
+        || ocr.contains("可參賽場次")
+        || ocr.contains("本周剩余")
+        || ocr.contains("剩余参赛")
+        || ocr.contains("剩余场次")
+        || parse_playable_count(ocr).is_some()
+        || ocr.contains("全服排名")
+        || ocr.contains("当前段位")
+        || ocr.contains("當前段位")
+        || ocr.contains("排行榜")
+        || ocr.contains("晋级所需")
+        || ocr.contains("连续自动比赛")
+        || ocr.contains("历史最高")
+}
 
 /// 天梯模式选择页（2×2 卡片）手柄导航：右 → 下（落焦右下「天梯巅峰赛-教练」）→ A。
 const MODE_SELECT_NAV: [ActionKind; 3] = [ActionKind::Right, ActionKind::Down, ActionKind::Confirm];
@@ -77,8 +137,6 @@ const MODE_DIALOG_NAV: [ActionKind; 3] = [ActionKind::Up, ActionKind::Up, Action
 
 /// 启动页「开始游戏」按钮的兜底归一化坐标。
 const FALLBACK_START: (f64, f64) = (0.517, 0.808);
-/// 主界面底部「天梯巅峰赛」大卡的兜底坐标。
-const FALLBACK_LADDER_TILE: (f64, f64) = (0.122, 0.790);
 /// 天梯选择页「天梯巅峰赛-教练」卡的兜底坐标。
 const FALLBACK_COACH_CARD: (f64, f64) = (0.549, 0.605);
 /// 教练主页「前往比赛」的兜底坐标。
@@ -283,6 +341,8 @@ pub struct CnLadder {
     finishing_zero_left: bool,
     /// 剩余 0 场收尾阶段已尝试关闭弹窗的拍数（防死等）。
     zero_finish_ticks: u32,
+    /// 连续检测到误入外模块（我的联赛/难度选择/周活动/学院）并按 B 退回的次数。
+    foreign_escapes: u32,
 }
 
 impl CnLadder {
@@ -301,6 +361,7 @@ impl CnLadder {
             match_result_recorded: false,
             finishing_zero_left: false,
             zero_finish_ticks: 0,
+            foreign_escapes: 0,
         }
     }
 
@@ -472,6 +533,7 @@ impl Scenario for CnLadder {
         self.match_result_recorded = false;
         self.finishing_zero_left = false;
         self.zero_finish_ticks = 0;
+        self.foreign_escapes = 0;
     }
 
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
@@ -519,6 +581,7 @@ impl Scenario for CnLadder {
             self.cooldown = 0;
             self.mode_dialog_visits = 0;
             self.match_result_recorded = false;
+            self.foreign_escapes = 0;
             self.phase = LadderPhase::InMatch;
             if crate::can_skip_cn_match(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Start);
@@ -578,6 +641,44 @@ impl Scenario for CnLadder {
             self.phase = LadderPhase::Result;
             self.record_match_outcome_if_seen(ctx.ocr);
             return StepOutcome::Act(ActionKind::AdvanceResult);
+        }
+
+        // ---- 赛前球场「比赛起始页」（已匹配进场，右下角「RT 前往比赛 >」）----
+        // 画面上不会出现「天梯」字样，不能被下方教练主页正特征校验拦住；直接按国服键序推进开球。
+        if ctx.screen == Screen::MatchStartPage {
+            self.queue.clear();
+            self.cooldown = 0;
+            self.foreign_escapes = 0;
+            return crate::cn_advance::advance_at(
+                ctx,
+                self.attempt,
+                "国服天梯·比赛起始页",
+                Some((0.880, 0.920)),
+                &["前往比赛", "开始比赛", "下一步"],
+                &mut self.effects,
+            );
+        }
+
+        // ---- 防误入外模块守卫（最高优先级，先于队列吐键与所有主页/推进分支）----
+        // 若不慎进入「我的联赛 / 难度选择 / 周活动 / 学院」，立即清空残留队列并按 B 退回，
+        // 绝不允许在非天梯模式里自动开赛。
+        if is_foreign_mode_page(ctx.screen, ctx.ocr) {
+            self.queue.clear();
+            self.cooldown = 0;
+            self.foreign_escapes = self.foreign_escapes.saturating_add(1);
+            if self.foreign_escapes > 6 {
+                return StepOutcome::Error(
+                    "国服天梯：连续误入非天梯页面（我的联赛/难度选择/周活动/学院）且未能退回，已停止挂机防止打错模式".into(),
+                );
+            }
+            self.effects.push(SideEffect::Log {
+                level: "Warn",
+                text: format!(
+                    "国服天梯：检测到误入非天梯页面（我的联赛/难度选择/周活动/学院），按 B 退出回主页（第 {} 次）",
+                    self.foreign_escapes
+                ),
+            });
+            return StepOutcome::Act(ActionKind::Back);
         }
 
         // 先吐完正在执行的手柄组合键队列（绑定来源页，切页或弹窗自动作废）。
@@ -820,8 +921,16 @@ impl Scenario for CnLadder {
             return StepOutcome::Wait;
         }
 
-        // 3) 教练天梯主页 → 优先手柄（A / RT），后台鼠标兜底点「前往比赛」
+        // 3) 教练天梯主页 → 必须同时满足天梯正特征才允许推进（禁止仅凭孤立「前往比赛」盲开赛）
         if ctx.ocr.contains("前往比赛") || ctx.ocr.contains("前往比賽") {
+            if !has_ladder_home_evidence(ctx.ocr) {
+                self.effects.push(SideEffect::Log {
+                    level: "Warn",
+                    text: "国服天梯：读到「前往比赛」但缺少天梯特征，暂停操作等待复核（禁止盲开赛）".into(),
+                });
+                return StepOutcome::Wait;
+            }
+            self.foreign_escapes = 0;
             self.phase = LadderPhase::LadderHome;
             if self.attempt < MOUSE_FALLBACK_ATTEMPT {
                 let act = if self.attempt == 1 {
@@ -852,6 +961,7 @@ impl Scenario for CnLadder {
             .filter(|w| w.y >= 0.40 && w.y <= 0.90 && w.norm().contains("教练"))
             .max_by(|a, b| a.y.total_cmp(&b.y));
         if let Some(w) = coach_card {
+            self.foreign_escapes = 0;
             self.phase = LadderPhase::ModeSelect;
             if self.attempt < MOUSE_FALLBACK_ATTEMPT {
                 return self.begin_pad_seq(
@@ -868,6 +978,7 @@ impl Scenario for CnLadder {
 
         // 4b) 确认是选择页但没读全卡片文字 → 同样优先手柄，后台鼠标兜底
         if ctx.ocr.contains("手动") || ctx.ocr.contains("手動") {
+            self.foreign_escapes = 0;
             self.phase = LadderPhase::ModeSelect;
             if self.attempt < MOUSE_FALLBACK_ATTEMPT {
                 return self.begin_pad_seq(
@@ -881,30 +992,45 @@ impl Scenario for CnLadder {
             return StepOutcome::Wait;
         }
 
-        // 5) 主界面 → 优先手柄导航（上×2 → 左×4 → 右进比赛页签 → 下落焦天梯巅峰赛 → A），
-        //    手柄未切页再走后台鼠标兜底。
-        let home_tile = Self::find_in_band(ctx.ocr, "天梯巅峰赛", 0.72, 1.0)
-            .or_else(|| Self::find_in_band(ctx.ocr, "天梯巅峰賽", 0.72, 1.0));
-        if home_tile.is_some() || bot_vision::has_top_tabs(ctx.ocr) {
+        // 5) 主界面：
+        //    - 已在「比赛」页签看到「天梯巅峰赛」卡片（y ∈ [0.55, 0.95]）→ 直接后台鼠标点击卡片中心，
+        //      彻底杜绝手柄盲按超调误进「我的联赛 / 学院」；
+        //    - 在其它页签（推荐/俱乐部/签约/商店）→ 先点顶栏「比赛」页签或用无 Confirm 的切页序列
+        //      切到「比赛」页签，下一拍再精准点击「天梯巅峰赛」卡片。
+        let home_tile = Self::find_in_band(ctx.ocr, "天梯巅峰赛", 0.55, 0.95)
+            .or_else(|| Self::find_in_band(ctx.ocr, "天梯巅峰賽", 0.55, 0.95));
+        if let Some(w) = home_tile {
             self.phase = LadderPhase::Home;
-            if self.attempt < MOUSE_FALLBACK_ATTEMPT {
-                return self.begin_pad_seq(
-                    ctx.screen,
-                    &HOME_NAV,
-                    2,
-                    "国服天梯：主界面 → 手柄导航进天梯巅峰赛",
-                );
-            }
-            // OCR 读到的「天梯巅峰赛」字样位于卡片下方（实测 y≈0.852），兜底点击上移至卡片图标中心。
-            let fallback = match home_tile {
-                Some(w) => {
-                    let target_y = if w.y > 0.80 { (w.y - 0.08).max(0.68) } else { w.y };
-                    (w.x, target_y)
-                }
-                None => FALLBACK_LADDER_TILE,
+            let target = if self.attempt % 2 == 1 {
+                let target_y = if w.y > 0.62 {
+                    (w.y - 0.12).clamp(0.45, 0.78)
+                } else {
+                    w.y
+                };
+                (w.x, target_y)
+            } else {
+                (w.x, w.y)
             };
-            self.click_word(None, fallback, "天梯巅峰赛");
+            self.click_word(None, target, "天梯巅峰赛");
             return StepOutcome::Wait;
+        }
+        if bot_vision::has_top_tabs(ctx.ocr) {
+            self.phase = LadderPhase::Home;
+            if self.attempt == 1 {
+                if let Some(tab) = Self::find_in_band(ctx.ocr, "比赛", 0.0, 0.16)
+                    .or_else(|| Self::find_in_band(ctx.ocr, "比賽", 0.0, 0.16))
+                {
+                    let (x, y) = (tab.x, tab.y);
+                    self.click_word(Some(tab), (x, y), "比赛页签");
+                    return StepOutcome::Wait;
+                }
+            }
+            return self.begin_pad_seq(
+                ctx.screen,
+                &HOME_TAB_MATCH_NAV,
+                2,
+                "国服天梯：主界面 → 切到「比赛」页签（不盲按 A）",
+            );
         }
 
         // 6) 启动页 → 优先手柄（A / Start），后台鼠标兜底点「开始游戏」
@@ -1099,28 +1225,46 @@ mod tests {
     }
 
     #[test]
-    fn home_uses_pad_nav_first_then_background_click_fallback() {
-        // 主界面：优先手柄导航（上×2 → 左×4 → 右 → 下 → A），不直接点鼠标
+    fn home_with_visible_ladder_tile_clicks_card_directly_without_blind_pad_confirm() {
+        // 主界面「比赛」页签已看到「天梯巅峰赛」卡片（含新版 y=0.70 与我的联赛并排）→
+        // 直接后台点击天梯卡片，绝不盲按手柄 Confirm 导致误入我的联赛。
         let o = ocr(vec![
-            ("推荐", 0.257, 0.108),
-            ("天梯巅峰赛", 0.122, 0.790),
-            ("活动中心", 0.300, 0.791),
+            ("推荐", 0.25, 0.08),
+            ("比赛", 0.38, 0.08),
+            ("俱乐部", 0.50, 0.08),
+            ("签约", 0.62, 0.08),
+            ("商店", 0.74, 0.08),
+            ("比赛活动", 0.14, 0.70),
+            ("天梯巅峰赛", 0.44, 0.70),
+            ("我的联赛", 0.74, 0.41),
         ]);
         let mut m = CnLadder::new();
+        assert_eq!(
+            m.step(&ctx_streak(Screen::MatchHub, &o, cfg(), 1)),
+            StepOutcome::Wait
+        );
+        let cs = clicks(&mut m);
+        assert_eq!(cs.len(), 1);
+        assert!((cs[0].0 - 0.44).abs() < 1e-6);
+        assert!(cs[0].1 < 0.70 && cs[0].1 >= 0.45);
+        assert!(foreground_clicks(&mut m).is_empty());
+
+        // 若不在「比赛」页签（无天梯卡片）且无顶栏「比赛」词 → 走无 Confirm 的切页序列
+        let other_tab = ocr(vec![
+            ("推荐", 0.25, 0.08),
+            ("签约", 0.62, 0.08),
+            ("商店", 0.74, 0.08),
+        ]);
+        let mut m2 = CnLadder::new();
         let mut seq = Vec::new();
-        for s in 1..=HOME_NAV.len() as u32 {
-            if let StepOutcome::Act(a) = m.step(&ctx_streak(Screen::MainMenu, &o, cfg(), s)) {
+        for s in 1..=HOME_TAB_MATCH_NAV.len() as u32 {
+            if let StepOutcome::Act(a) = m2.step(&ctx_streak(Screen::MainMenu, &other_tab, cfg(), s))
+            {
                 seq.push(a);
             }
         }
-        assert_eq!(seq, HOME_NAV.to_vec());
-        assert!(clicks(&mut m).is_empty());
-
-        // 若手柄导航后仍停在主界面（streak >= MOUSE_FALLBACK_ATTEMPT），退回后台鼠标点击
-        let mut m2 = CnLadder::new();
-        m2.step(&ctx_streak(Screen::MainMenu, &o, cfg(), MOUSE_FALLBACK_ATTEMPT));
-        assert_eq!(clicks(&mut m2), vec![(0.122, 0.790)]);
-        assert!(foreground_clicks(&mut m2).is_empty());
+        assert_eq!(seq, HOME_TAB_MATCH_NAV.to_vec());
+        assert!(!seq.contains(&ActionKind::Confirm), "切页序列绝不能盲按 Confirm");
     }
 
     #[test]
@@ -1361,7 +1505,7 @@ mod tests {
 
     #[test]
     fn home_page_with_league_word_is_not_poster() {
-        // 主界面顶部也有「超级联赛」入口时，不能把它当海报页按 B，而应走主页手柄导航。
+        // 主界面顶部也有「超级联赛」入口时，不能把它当海报页按 B，而应直接点击「天梯巅峰赛」卡片。
         let o = ocr(vec![
             ("超级联赛", 0.150, 0.100),
             ("天梯巅峰赛", 0.115, 0.809),
@@ -1369,7 +1513,8 @@ mod tests {
         ]);
         let mut m = CnLadder::new();
         let step = m.step(&ctx_with(Screen::MainMenu, &o, cfg()));
-        assert_eq!(step, StepOutcome::Act(ActionKind::Up));
+        assert_eq!(step, StepOutcome::Wait);
+        assert_eq!(clicks(&mut m).len(), 1);
     }
 
     #[test]
@@ -1437,7 +1582,10 @@ mod tests {
     #[test]
     fn fallback_clicks_never_steal_foreground() {
         // 无论卡住多少轮，鼠标兜底点击一律走后台消息，绝不抢前台鼠标。
-        let o = ocr(vec![("前往比赛", 0.105, 0.247)]);
+        let o = ocr(vec![
+            ("教练天梯巅峰赛", 0.114, 0.093),
+            ("前往比赛", 0.105, 0.247),
+        ]);
         let mut m = CnLadder::new();
         let mut bg_clicks = 0;
         for streak in 1..=30 {
@@ -1456,7 +1604,10 @@ mod tests {
     #[test]
     fn stuck_click_point_gets_nudged_within_the_widget() {
         // 同一点连续点不动就换邻近落点，但位移必须很小（不能跳到旁边按钮上）。
-        let o = ocr(vec![("前往比赛", 0.105, 0.247)]);
+        let o = ocr(vec![
+            ("教练天梯巅峰赛", 0.114, 0.093),
+            ("前往比赛", 0.105, 0.247),
+        ]);
         let mut m = CnLadder::new();
         let mut points = std::collections::BTreeSet::new();
         for streak in NUDGE_FROM_ATTEMPT..(NUDGE_FROM_ATTEMPT + 6) {
@@ -1549,5 +1700,81 @@ mod tests {
             }
             other => panic!("应输出战绩并停止，实际：{other:?}"),
         }
+    }
+
+    #[test]
+    fn foreign_modes_with_go_match_are_rejected_and_backed_out_immediately() {
+        // 1) 误入「我的联赛主页」（含「前往比赛 + 赛程表/兑换积分」）→ 必须按 B 退出，绝不按 A/RT
+        let my_league = ocr(vec![
+            ("前往比赛", 0.13, 0.24),
+            ("赛程表", 0.30, 0.24),
+            ("兑换积分", 0.50, 0.24),
+            ("赛季纪录", 0.70, 0.24),
+        ]);
+        let mut m = CnLadder::new();
+        assert_eq!(
+            m.step(&ctx_streak(Screen::LeaguePage, &my_league, cfg(), 1)),
+            StepOutcome::Act(ActionKind::Back)
+        );
+
+        // 2) 误入「难度选择页」（Screen::DifficultyPage + 前往比赛）→ 必须按 B 退出
+        let diff_page = ocr(vec![
+            ("选择赛事等级", 0.50, 0.10),
+            ("传奇", 0.20, 0.40),
+            ("前往比赛", 0.85, 0.92),
+        ]);
+        let mut m2 = CnLadder::new();
+        assert_eq!(
+            m2.step(&ctx_streak(Screen::DifficultyPage, &diff_page, cfg(), 1)),
+            StepOutcome::Act(ActionKind::Back)
+        );
+
+        // 3) 误入「周活动主页」（含前往比赛 + 活动设置）→ 必须按 B 退出
+        let weekly = ocr(vec![
+            ("前往比赛", 0.15, 0.24),
+            ("活动设置", 0.15, 0.40),
+        ]);
+        let mut m3 = CnLadder::new();
+        assert_eq!(
+            m3.step(&ctx_streak(Screen::CnWeeklyPage, &weekly, cfg(), 1)),
+            StepOutcome::Act(ActionKind::Back)
+        );
+
+        // 4) 仅有孤立「前往比赛」而无任何天梯正特征 → 只能 Wait，禁止盲按 A/RT 开赛
+        let bare = ocr(vec![("前往比赛", 0.13, 0.24)]);
+        let mut m4 = CnLadder::new();
+        assert_eq!(
+            m4.step(&ctx_streak(Screen::LeaguePage, &bare, cfg(), 1)),
+            StepOutcome::Wait
+        );
+
+        // 5) 连续误入超过 6 次仍未退回 → 返回 Error 停止挂机防止死循环打错模式
+        let mut m5 = CnLadder::new();
+        for _ in 0..6 {
+            assert_eq!(
+                m5.step(&ctx_streak(Screen::LeaguePage, &my_league, cfg(), 1)),
+                StepOutcome::Act(ActionKind::Back)
+            );
+        }
+        assert!(matches!(
+            m5.step(&ctx_streak(Screen::LeaguePage, &my_league, cfg(), 1)),
+            StepOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn match_start_page_advances_immediately_without_ladder_home_evidence() {
+        // 赛前球场「比赛起始页」右下角印「RT 前往比赛 >」，画面没有「天梯」字样，
+        // 必须直接发 RT 开球，绝不能被教练主页正特征守卫拦住。
+        let start_page = ocr(vec![
+            ("巴黎圣日耳曼", 0.35, 0.20),
+            ("球队阵容", 0.50, 0.93),
+            ("前往比赛", 0.88, 0.93),
+        ]);
+        let mut m = CnLadder::new();
+        assert_eq!(
+            m.step(&ctx_streak(Screen::MatchStartPage, &start_page, cfg(), 1)),
+            StepOutcome::Act(ActionKind::Next)
+        );
     }
 }
