@@ -119,6 +119,12 @@ pub struct MyLeague {
     nav_queue: crate::GuardedQueue,
     /// 主菜单 / 比赛大厅导航后的冷却拍数。
     nav_cooldown: u32,
+    /// 比赛大厅连续右移查找「我的联赛」的步数（用于第 4 格滚出视口时右滚并避免绝对偏移误按）。
+    hub_scroll_steps: u8,
+    /// 比赛大厅视口已右滚且白框未亮时的等待计数（超时后左归位重扫）。
+    hub_unlit_waits: u8,
+    /// 新版难度页改选尝试次数（防死循环，上限 3 次）。
+    diff_attempts: u8,
 }
 
 impl Default for MyLeague {
@@ -169,6 +175,9 @@ impl MyLeague {
             skip_fail_streak: 0,
             nav_queue: crate::GuardedQueue::new(),
             nav_cooldown: 0,
+            hub_scroll_steps: 0,
+            hub_unlit_waits: 0,
+            diff_attempts: 0,
         }
     }
 
@@ -274,6 +283,15 @@ impl MyLeague {
     /// 同一套：中央 15%~85%、4px 步进、三通道都 >180 且 ≥60%），
     /// 不能退化成「平均亮度」—— 白底黑字文档会被黑字拉低均值而漏判。
     fn is_league_info_page(ctx: &ModuleContext<'_>) -> bool {
+        // 难度选择弹窗（「选择赛事等级」）本身是大块白底面板（实机亮度 0.61），
+        // 绝不能误判成「我的联赛说明页」按 B 关掉导致来回开关死循环。
+        if ctx.screen == Screen::DifficultyPage
+            || ctx.ocr.joined_contains("选择赛事等级")
+            || ctx.ocr.joined_contains("选择难度")
+            || ctx.ocr.joined_contains("可赚取的我的联赛积分")
+        {
+            return false;
+        }
         // 词数下限 5：白底对话框（确认/取消两枚词）不是说明页；
         // 反过来说明页实机 30 词，5 是个很松的闸门，只为挡两三个词的弹窗。
         if ctx.ocr.words.len() < 5 {
@@ -509,17 +527,19 @@ impl MyLeague {
     /// 从 OCR 判断当前是不是在比赛内（HUD 有比分）。
     ///
     /// 判据与 C# `MatchBrain.HasLiveMatchHud` 一致：比分形如「1 - 0」「2－1」，
-    /// 归一化后是「数字-数字」。
+    /// 归一化后是「数字-数字」，且每侧最多 2 位（排除 `Rank 1-100,000` 排名区间、年份日期等误判）。
     fn looks_like_match_hud(ocr: &OcrResult) -> bool {
         ocr.words.iter().any(|w| {
             let n = w.norm();
             let s = n.norm();
-            // 形如 1-0 / 12-3：两边都是数字且中间有连字符
+            // 形如 1-0 / 12-3：两边都是 1~2 位数字且中间有连字符
             if let Some(pos) = s.find('-') {
                 let (l, r) = s.split_at(pos);
                 let r = &r[1..];
                 !l.is_empty()
                     && !r.is_empty()
+                    && l.len() <= 2
+                    && r.len() <= 2
                     && l.chars().all(|c| c.is_ascii_digit())
                     && r.chars().all(|c| c.is_ascii_digit())
             } else {
@@ -532,6 +552,240 @@ impl MyLeague {
         self.nav_queue.replace_on(screen, seq);
         self.nav_cooldown = 3;
         self.nav_queue.peek_for(screen).map_or(StepOutcome::Wait, StepOutcome::Act)
+    }
+
+    fn reset_hub_navigation(&mut self) {
+        self.hub_scroll_steps = 0;
+        self.hub_unlit_waits = 0;
+    }
+
+    /// 新版居中难度弹窗（「选择赛事等级」+ 底行「取消 | 确认」）：
+    /// 读取弹窗内 `x ∈ [0.20, 0.45], y ∈ [0.25, 0.85]` 的可选难度行（按 y 升序）。
+    /// 不复用老版 `layout_diff::detect_available_levels`（后者硬编码左对齐 `x ≈ 0.085`）。
+    fn detect_modal_difficulty_levels(
+        ocr: &OcrResult,
+    ) -> Vec<(&'static str, f64, f64, f64)> {
+        const LEVELS: [&str; 7] = [
+            "新手",
+            "业余",
+            "标准",
+            "职业",
+            "顶尖球员",
+            "超级球星",
+            "传奇",
+        ];
+        let mut out: Vec<(&'static str, f64, f64, f64)> = Vec::new();
+        for w in &ocr.words {
+            if !(0.20..=0.45).contains(&w.x) || !(0.25..=0.85).contains(&w.y) {
+                continue;
+            }
+            let norm = w.norm();
+            for level in LEVELS {
+                if norm.contains(level) && !out.iter().any(|(n, _, _, _)| *n == level) {
+                    out.push((level, w.x, w.y, w.w));
+                    break;
+                }
+            }
+        }
+        out.sort_by(|a, b| a.2.total_cmp(&b.2));
+        out
+    }
+
+    /// 新版居中难度弹窗：检测左侧青蓝对勾（✓）所在档位。
+    /// 实机标定（2026-12-16）：勾选行 115 蓝像素，其余 6 行全 0；不依赖国服 `cn_myleague`。
+    fn detect_modal_checked_difficulty(
+        frame: Option<(&[u8], u32, u32)>,
+        levels: &[(&'static str, f64, f64, f64)],
+    ) -> Option<&'static str> {
+        let (bgra, w, h) = frame?;
+        if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        let mut best: Option<&'static str> = None;
+        let mut best_blue = 0u32;
+        for &(name, cx, cy, cw) in levels {
+            let x_left = (cx - cw / 2.0 - 0.036).clamp(0.215, 0.255);
+            let x_right = (cx - cw / 2.0 - 0.002).clamp(x_left + 0.010, 0.275);
+            let xa = (w as f64 * x_left) as usize;
+            let xb = ((w as f64 * x_right) as usize).min(w as usize);
+            let ya = ((h as f64 * (cy - 0.016)).max(0.0) as usize).min(h as usize);
+            let yb = ((h as f64 * (cy + 0.016)).max(0.0) as usize).min(h as usize);
+            let mut blue = 0u32;
+            for y in ya..yb {
+                for x in xa..xb {
+                    let i = (y * w as usize + x) * 4;
+                    let b = bgra[i] as i32;
+                    let r = bgra[i + 2] as i32;
+                    if b >= 150 && b >= r + 40 {
+                        blue += 1;
+                    }
+                }
+            }
+            if blue > best_blue {
+                best_blue = blue;
+                best = Some(name);
+            }
+        }
+        (best_blue >= 20).then_some(best?)
+    }
+
+    /// 新版难度页是否带底部「取消 | 确认」双键行。
+    fn has_modal_confirm_row(ocr: &OcrResult) -> bool {
+        ocr.contains("取消")
+            && ocr.contains("确认")
+            && ocr
+                .words
+                .iter()
+                .any(|w| (w.norm().contains("取消") || w.norm().contains("确认")) && w.y > 0.85)
+    }
+
+    /// 新版难度页（「选择赛事等级」底行「取消 | 确认」）底部右侧「确认」按钮是否处于蓝色聚焦态。
+    /// 实机标定（2026-12-16）：聚焦「确认」蓝占比 0.999，未聚焦「取消」0.000。
+    fn is_diff_confirm_focused(frame: Option<(&[u8], u32, u32)>) -> bool {
+        let Some((bgra, w, h)) = frame else {
+            return false;
+        };
+        if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+            return false;
+        }
+        let xa = (w as f64 * 0.50) as usize;
+        let xb = ((w as f64 * 0.80) as usize).min(w as usize);
+        let ya = (h as f64 * 0.90) as usize;
+        let yb = ((h as f64 * 0.96) as usize).min(h as usize);
+        if xb <= xa || yb <= ya {
+            return false;
+        }
+        let mut total = 0u32;
+        let mut blue = 0u32;
+        let mut y = ya;
+        while y < yb {
+            let mut x = xa;
+            while x < xb {
+                let i = (y * w as usize + x) * 4;
+                let b = bgra[i] as i32;
+                let r = bgra[i + 2] as i32;
+                total += 1;
+                if b >= 150 && b >= r + 40 {
+                    blue += 1;
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+        total > 0 && (blue as f64 / total as f64) >= 0.45
+    }
+
+    /// 比赛大厅（MatchHub）磁贴闭环导航：
+    /// 1. 白框确认落在「我的联赛」物理槽位 → 直接按 A 进入；
+    /// 2. 白框落在其他槽位且「我的联赛」在视口内 → 按物理槽位相对方向单步移动（统一受 8 步上限约束，不走 `Left×4`）；
+    /// 3. 白框未亮但「我的联赛」在视口内 → 优先等待白框闪烁确认（最多 10 拍覆盖 5~10s 闪烁周期），
+    ///    绝不凭历史右移次数盲按 Confirm；超时后若「锦标赛」在物理槽位 0 则按物理槽位归位进入，否则仅 `Left×4` 归位重扫；
+    /// 4. 「我的联赛」不在视口内但可见磁贴 ≥2 枚（或已在 `MatchHub` 右滚途中经过未收录卡片）→ 单步右移查找（上限 8 步，超限 `Left×8` 重置）。
+    fn step_match_hub(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        const MAX_RIGHT_STEPS: u8 = 8;
+        const MAX_UNLIT_WAITS: u8 = 10;
+
+        let target_slot = crate::hub_tile::find_tile_slot(ctx.ocr, "我的联赛").or_else(|| {
+            if ctx.screen == Screen::MatchHub {
+                crate::hub_tile::find_tile_slot_relaxed(ctx.ocr, "我的联赛")
+            } else {
+                None
+            }
+        });
+
+        let focused = crate::hub_tile::focused_tile(ctx.ocr, ctx.frame);
+        let focused_slot = focused
+            .map(|(slot, _)| slot)
+            .or_else(|| {
+                if ctx.screen == Screen::MatchHub {
+                    crate::hub_tile::focused_slot(ctx.frame)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(fs) = focused_slot {
+            if focused.map(|(_, t)| t) == Some("我的联赛")
+                || (target_slot == Some(fs))
+            {
+                self.reset_hub_navigation();
+                self.nav_cooldown = 2;
+                self.info("比赛页：白框确认焦点在「我的联赛」，按 A 进入");
+                return StepOutcome::Act(ActionKind::Confirm);
+            }
+            if let Some(slot) = target_slot {
+                self.hub_unlit_waits = 0;
+                if fs < slot {
+                    if self.hub_scroll_steps < MAX_RIGHT_STEPS {
+                        self.hub_scroll_steps += 1;
+                        self.nav_cooldown = 1;
+                        self.info(format!(
+                            "比赛页：当前焦点在格{}，向右移向「我的联赛」(格{})",
+                            fs + 1,
+                            slot + 1
+                        ));
+                        return StepOutcome::Act(ActionKind::Right);
+                    }
+                    self.reset_hub_navigation();
+                    self.warn("比赛页：连续右移 8 步仍未切到「我的联赛」，左×8归位重扫");
+                    return self.navigate_seq(ctx.screen, vec![ActionKind::Left; 8]);
+                }
+                if fs > slot {
+                    self.reset_hub_navigation();
+                    self.nav_cooldown = 1;
+                    self.info(format!(
+                        "比赛页：当前焦点在格{}，向左移向「我的联赛」(格{})",
+                        fs + 1,
+                        slot + 1
+                    ));
+                    return StepOutcome::Act(ActionKind::Left);
+                }
+                return StepOutcome::Wait;
+            }
+        }
+
+        if let Some(slot) = target_slot {
+            if self.hub_unlit_waits < MAX_UNLIT_WAITS {
+                self.hub_unlit_waits += 1;
+                return StepOutcome::Wait;
+            }
+            self.reset_hub_navigation();
+            if crate::hub_tile::find_tile_slot(ctx.ocr, "锦标赛") == Some(0) {
+                self.info(format!(
+                    "比赛页：白框长时间未亮，按未滚动物理槽位（格{}）归位进入「我的联赛」",
+                    slot + 1
+                ));
+                return self.navigate_seq(ctx.screen, crate::hub_tile::hub_tile_seq(slot));
+            }
+            self.info("比赛页：视口已滚动且白框长时间未亮，先左×4归位再查找「我的联赛」");
+            return self.navigate_seq(
+                ctx.screen,
+                vec![ActionKind::Left; crate::hub_tile::HUB_LEFT_SAT],
+            );
+        }
+
+        let can_scroll_right = crate::hub_tile::visible_title_count(ctx.ocr) >= 2
+            || (ctx.screen == Screen::MatchHub
+                && self.hub_scroll_steps > 0
+                && ctx.ocr.words.len() >= 3);
+        if can_scroll_right {
+            if self.hub_scroll_steps < MAX_RIGHT_STEPS {
+                self.hub_scroll_steps += 1;
+                self.hub_unlit_waits = 0;
+                self.nav_cooldown = 1;
+                self.info(format!(
+                    "比赛页：当前可见磁贴未见「我的联赛」，右移查找（第 {}/{MAX_RIGHT_STEPS} 步）",
+                    self.hub_scroll_steps
+                ));
+                return StepOutcome::Act(ActionKind::Right);
+            }
+            self.reset_hub_navigation();
+            self.warn("比赛页：连续右移 8 步仍未见「我的联赛」，左×8归位重扫");
+            return self.navigate_seq(ctx.screen, vec![ActionKind::Left; 8]);
+        }
+
+        self.hub_unlit_waits = 0;
+        StepOutcome::Wait
     }
 }
 
@@ -583,6 +837,9 @@ impl Scenario for MyLeague {
         self.home_guide.reset();
         self.nav_queue.clear();
         self.nav_cooldown = 0;
+        self.hub_scroll_steps = 0;
+        self.hub_unlit_waits = 0;
+        self.diff_attempts = 0;
     }
 
     fn reset(&mut self) {
@@ -606,6 +863,9 @@ impl Scenario for MyLeague {
         self.skip_countdown_logged = false;
         self.nav_queue.clear();
         self.nav_cooldown = 0;
+        self.hub_scroll_steps = 0;
+        self.hub_unlit_waits = 0;
+        self.diff_attempts = 0;
     }
 
     fn take_effects(&mut self) -> Vec<SideEffect> {
@@ -633,10 +893,21 @@ impl Scenario for MyLeague {
         }
 
         // 先看实际界面，再决定阶段（界面是权威，阶段只是记忆）
-        let hud = Self::looks_like_match_hud(ctx.ocr);
-        if hud || !matches!(ctx.screen, Screen::MainMenu | Screen::MatchHub) {
+        // 比赛大厅卡面上的排名徽标（如 `Rank 1-100,000` / `1-10`）绝不能误判成比赛内比分 HUD。
+        let hud = ctx.screen != Screen::MatchHub && Self::looks_like_match_hud(ctx.ocr);
+        if hud
+            || !matches!(
+                ctx.screen,
+                Screen::MainMenu | Screen::MatchHub | Screen::LeaguePage | Screen::DifficultyPage
+            )
+        {
             self.nav_queue.clear();
             self.nav_cooldown = 0;
+            self.hub_scroll_steps = 0;
+            self.hub_unlit_waits = 0;
+        }
+        if ctx.screen != Screen::DifficultyPage {
+            self.diff_attempts = 0;
         }
         if hud || ctx.screen == Screen::InMatch {
             self.phase = MlPhase::InMatch;
@@ -829,31 +1100,34 @@ impl Scenario for MyLeague {
                 StepOutcome::Act(ActionKind::AdvanceResult)
             }
             Screen::MatchHub => {
-                // 比赛大厅三格磁贴页：焦点已在「我的联赛」则直接按 A，否则用共享紧凑序列导航。
-                let Some(off) = crate::hub_tile::find_tile_offset(ctx.ocr, "我的联赛") else {
-                    if crate::hub_tile::is_focused_on_target(ctx.ocr, ctx.frame, "我的联赛")
-                        == Some(true)
-                    {
-                        return StepOutcome::Act(ActionKind::Confirm);
-                    }
-                    return StepOutcome::Wait;
-                };
-                let (focused, seq) =
-                    crate::hub_tile::hub_nav_seq(ctx.ocr, ctx.frame, "我的联赛", off);
-                if focused {
-                    return StepOutcome::Act(ActionKind::Confirm);
+                // 若共享分类将顶层主菜单抖动判为 MatchHub，仍优先走主菜单进入比赛大厅。
+                if let Some(off) = crate::hub_tile::find_main_menu_match_offset(ctx.ocr) {
+                    self.reset_hub_navigation();
+                    return self.navigate_seq(
+                        ctx.screen,
+                        crate::hub_tile::main_menu_match_seq(off),
+                    );
                 }
-                self.navigate_seq(ctx.screen, seq)
+                self.step_match_hub(ctx)
             }
             Screen::MainMenu | Screen::LeaguePage | Screen::DifficultyPage => {
                 // 若在顶层主菜单（底部「比赛 / 我的球队 / 合约」卡片行可读）：先进「比赛」大厅
                 if ctx.screen == Screen::MainMenu {
                     if let Some(off) = crate::hub_tile::find_main_menu_match_offset(ctx.ocr) {
+                        self.reset_hub_navigation();
                         return self.navigate_seq(
                             ctx.screen,
                             crate::hub_tile::main_menu_match_seq(off),
                         );
                     }
+                    // 若共享分类因 YOLO 误报把比赛大厅判成 MainMenu，仅在无「游戏主菜单」导航条
+                    // 且 OCR 认出磁贴行（≥2 枚）时接管比赛大厅闭环导航，避免误触真实主菜单。
+                    if !ctx.ocr.joined_contains("游戏主菜单")
+                        && crate::hub_tile::visible_title_count(ctx.ocr) >= 2
+                    {
+                        return self.step_match_hub(ctx);
+                    }
+                    self.reset_hub_navigation();
                 }
 
                 // **页面确认闸门**：`MainMenu` 作为宽泛分类时必须读到特征词才动作；
@@ -874,7 +1148,62 @@ impl Scenario for MyLeague {
                     return StepOutcome::Wait;
                 }
 
-                // 关键比赛受限难度页不改选难度，直接按默认确认开赛
+                // 新版难度选择弹窗（「选择赛事等级」+ 底行「取消 | 确认」+ 左侧蓝勾）：
+                // 优先用像素检测蓝勾所在档位与底部「确认」按钮蓝色聚焦态，精准切换至配置难度后再确认。
+                // 关键比赛受限弹窗（如仅开放 标准~传奇 5 档）只要配置难度在可选列表内也同样切换；
+                // 若配置难度被限制不在列表内，再按关键比赛默认直接确认开赛。
+                if ctx.screen == Screen::DifficultyPage && Self::has_modal_confirm_row(ctx.ocr) {
+                    let available = Self::detect_modal_difficulty_levels(ctx.ocr);
+                    let wanted_norm = bot_vision::OcrText::new(&ctx.config.difficulty);
+                    let target_idx = available.iter().position(|(n, _, _, _)| {
+                        bot_vision::OcrText::new(*n).norm() == wanted_norm.norm()
+                    });
+                    if let (Some(checked), Some(t_idx)) = (
+                        Self::detect_modal_checked_difficulty(ctx.frame, &available),
+                        target_idx,
+                    ) {
+                        let confirm_focused = Self::is_diff_confirm_focused(ctx.frame);
+                        if bot_vision::OcrText::new(checked).norm() == wanted_norm.norm() {
+                            self.difficulty_ok = true;
+                            if confirm_focused {
+                                self.info(format!(
+                                    "难度页：蓝勾已在「{}」且焦点在确认键，按 A 开赛",
+                                    ctx.config.difficulty
+                                ));
+                                return StepOutcome::Act(ActionKind::Confirm);
+                            }
+                            let downs = available.len().saturating_sub(t_idx).max(1);
+                            let mut seq = vec![ActionKind::Down; downs];
+                            seq.push(ActionKind::Right);
+                            seq.push(ActionKind::Confirm);
+                            self.info(format!(
+                                "难度页：蓝勾已切至「{}」，下×{downs}→右→A 确认开赛",
+                                ctx.config.difficulty
+                            ));
+                            return self.navigate_seq(ctx.screen, seq);
+                        } else if self.diff_attempts < 3 {
+                            self.diff_attempts += 1;
+                            let ups = available.len().saturating_sub(t_idx).max(1);
+                            let mut seq = Vec::new();
+                            if !confirm_focused {
+                                // 若当前不在底部行，先下移到底行统一基准位，再上移至目标档位
+                                seq.extend(std::iter::repeat_n(ActionKind::Down, available.len()));
+                            }
+                            seq.extend(std::iter::repeat_n(ActionKind::Up, ups));
+                            seq.push(ActionKind::Confirm);
+                            self.info(format!(
+                                "难度页：当前蓝勾在「{checked}」，切换至「{}」（上×{ups}→A，第 {}/3 次）",
+                                ctx.config.difficulty, self.diff_attempts
+                            ));
+                            return self.navigate_seq(ctx.screen, seq);
+                        }
+                    }
+                    if self.next_match_is_key && target_idx.is_none() {
+                        return StepOutcome::Act(ActionKind::Confirm);
+                    }
+                }
+
+                // 关键比赛受限难度页（非新版居中弹窗兜底）：不改选难度，直接按默认确认开赛
                 if ctx.screen == Screen::DifficultyPage && self.next_match_is_key {
                     return StepOutcome::Act(ActionKind::Confirm);
                 }
@@ -882,13 +1211,7 @@ impl Scenario for MyLeague {
                 // 回到主页的「场次 +1 / 购买复位」已在 `step` 开头统一处理，
                 // 这里不再重复（否则同一场会被计两次、`reset_after_match`
                 // 也会把刚买到的记录清掉）。
-                // 难度核验：读得到且与配置不一致时，真的改选。
-                //
-                // 用 `layout_diff` 的坐标标定 + `CursorMover` 的方向键序列：
-                // 先读当前页**实际可选**的档位，找目标索引，再一步步移过去。
-                //
-                // 为什么必须先读可选档位：游戏按活动内容限制上限，
-                // 直接按常量表数第 N 行可能点到「返回」按钮。
+                // 难度核验：读得到且与配置不一致时，真的改选（老版 `>` 光标页兜底）。
                 if let Some(current) = crate::read_difficulty(ctx.ocr) {
                     if current != ctx.config.difficulty && !self.difficulty_ok {
                         let available = crate::layout_diff::detect_available_levels(ctx.ocr);
@@ -944,11 +1267,47 @@ impl Scenario for MyLeague {
                     }
                 }
 
+                // 开赛前核对联赛主页焦点：购买道具退回主页后光标停在「兑换积分」上，
+                // 直接按 A 会重新进入积分页。检测到焦点不在「前往比赛」时先走最短路径归位。
+                if ctx.screen != Screen::DifficultyPage {
+                    if let Some(focused_card) =
+                        crate::purchase::detect_league_home_focus(ctx.frame, ctx.ocr)
+                    {
+                        let nav_to_go: Option<(&str, Vec<ActionKind>)> = match focused_card {
+                            "前往比赛" => None,
+                            "兑换积分" => Some((
+                                "兑换积分 → 左→上 回到「前往比赛」",
+                                vec![ActionKind::Left, ActionKind::Up],
+                            )),
+                            "赛程表" => Some(("赛程表 → 上 回到「前往比赛」", vec![ActionKind::Up])),
+                            "赛事信息" => Some((
+                                "赛事信息 → 上×2 回到「前往比赛」",
+                                vec![ActionKind::Up, ActionKind::Up],
+                            )),
+                            "赛季纪录" => Some((
+                                "赛季纪录 → 上→左→上 回到「前往比赛」",
+                                vec![ActionKind::Up, ActionKind::Left, ActionKind::Up],
+                            )),
+                            "建议" => Some((
+                                "建议 → 左→上×2 回到「前往比赛」",
+                                vec![ActionKind::Left, ActionKind::Up, ActionKind::Up],
+                            )),
+                            _ => None,
+                        };
+                        if let Some((desc, seq)) = nav_to_go {
+                            self.info(format!("联赛主页焦点纠偏：{desc}"));
+                            return self.navigate_seq(ctx.screen, seq);
+                        }
+                    }
+                }
+
                 // 满级换人巡检已在本函数开头 `step_swap` 里接管（排位在道具
                 // 购买之前），这里只剩「要不要开赛」。旧实现在这里按 A 冒充
                 // 「打开比赛计划」—— A 进的是「前往比赛」，巡检永远不会发生。
                 StepOutcome::Act(ActionKind::StartMatch)
             }
+            // 购买流程已满足或未开启时若误入积分页/物品页，按 B 退回联赛主页。
+            Screen::PointsPage | Screen::ItemList => StepOutcome::Act(ActionKind::Back),
             _ => advance(ctx),
         }
     }
@@ -978,6 +1337,369 @@ mod tests {
         let c = ctx(&o, Screen::MatchHub, ModuleConfig::default());
         assert_eq!(m.step(&c), StepOutcome::Wait);
         assert!(m.nav_queue.is_empty());
+    }
+
+    fn hub_ocr(tiles: &[(&str, f64)]) -> OcrResult {
+        OcrResult {
+            words: tiles
+                .iter()
+                .map(|(t, x)| OcrWord::new(*t, *x, 0.72, 0.10, 0.03))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn frame_with_ring(slot: usize) -> (Vec<u8>, u32, u32) {
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![20u8; (w * h * 4) as usize];
+        let slots = [(0.050, 0.340), (0.355, 0.645), (0.650, 0.950)];
+        let (x0, x1) = slots[slot];
+        let xa = (w as f64 * x0) as usize;
+        let xb = (w as f64 * x1) as usize;
+        let ya = (h as f64 * 0.22) as usize;
+        let yb = (h as f64 * 0.78) as usize;
+        for y in ya..yb {
+            for x in xa..xb {
+                if x < xa + 3 || x >= xb - 3 || y < ya + 3 || y >= yb - 3 {
+                    let i = (y * w as usize + x) * 4;
+                    buf[i] = 245;
+                    buf[i + 1] = 245;
+                    buf[i + 2] = 245;
+                    buf[i + 3] = 255;
+                }
+            }
+        }
+        (buf, w, h)
+    }
+
+    #[test]
+    fn hidden_my_league_tile_scrolls_right_and_waits_for_focus_before_confirm() {
+        // 实机 2026-12-16：前 3 格为锦标赛 / 活动 / eFootball™联赛，「我的联赛」在第 4 格不可见。
+        let before = hub_ocr(&[("锦标赛", 0.18), ("活动", 0.48), ("eFootball™联赛", 0.78)]);
+        let after = hub_ocr(&[("活动", 0.18), ("eFootball™联赛", 0.48), ("我的联赛", 0.78)]);
+        let (px2, w, h) = frame_with_ring(2);
+        let mut m = ml();
+
+        // 即使共享分类误判成 MainMenu（且无「游戏主菜单」导航条），OCR 磁贴行也必须接管并右移查找
+        assert_eq!(
+            m.step(&ctx(&before, Screen::MainMenu, ModuleConfig::default())),
+            StepOutcome::Act(ActionKind::Right)
+        );
+        // 冷却 1 拍防连发
+        assert_eq!(
+            m.step(&ctx(&before, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Wait
+        );
+        // 第 2 次右移
+        assert_eq!(
+            m.step(&ctx(&before, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Act(ActionKind::Right)
+        );
+        assert_eq!(
+            m.step(&ctx(&before, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Wait
+        );
+        // 右滚后「我的联赛」进入第 3 格，但本帧白框未亮（frame=None）→ 必须 Wait 等待白框，绝不盲按 A 或 Left×4
+        assert_eq!(
+            m.step(&ctx(&after, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Wait
+        );
+        assert!(m.nav_queue.is_empty());
+
+        // 下一帧白框确认落在「我的联赛」→ 立即 Confirm
+        let mut c_lit = ctx(&after, Screen::MatchHub, ModuleConfig::default());
+        c_lit.frame = Some((&px2, w, h));
+        assert_eq!(m.step(&c_lit), StepOutcome::Act(ActionKind::Confirm));
+        assert!(m.nav_queue.is_empty());
+    }
+
+    #[test]
+    fn real_main_menu_nav_bar_blocks_match_hub_fallback() {
+        let mut o = hub_ocr(&[("锦标赛", 0.18), ("活动", 0.48)]);
+        o.words.push(OcrWord::new("游戏主菜单", 0.12, 0.08, 0.10, 0.03));
+        let mut m = ml();
+        assert_eq!(
+            m.step(&ctx(&o, Screen::MainMenu, ModuleConfig::default())),
+            StepOutcome::Wait
+        );
+    }
+
+    #[test]
+    fn visible_target_right_move_is_bounded_and_never_confirms_without_ring() {
+        let after = hub_ocr(&[("活动", 0.18), ("eFootball™联赛", 0.48), ("我的联赛", 0.78)]);
+        let (px0, w, h) = frame_with_ring(0);
+        let mut m = ml();
+
+        let mut c0 = ctx(&after, Screen::MatchHub, ModuleConfig::default());
+        c0.frame = Some((&px0, w, h));
+        // 焦点卡在格 0（活动），连续右移 8 步后必须触发左归位恢复，而不是无限右移
+        for _ in 0..8 {
+            assert_eq!(m.step(&c0), StepOutcome::Act(ActionKind::Right));
+            assert_eq!(m.step(&c0), StepOutcome::Wait);
+        }
+        assert_eq!(m.step(&c0), StepOutcome::Act(ActionKind::Left));
+        assert_eq!(m.hub_scroll_steps, 0);
+    }
+
+    #[test]
+    fn match_hub_rank_badge_is_never_mistaken_for_match_hud() {
+        // 2026-12-16 12:27 实机回归（abnormal_20261216_122720.png）：
+        // eFootball™联赛卡面徽标 `1-100,000` 归一化后为 `1-100000`，绝不能被当成比赛比分导致原地发呆。
+        assert!(!MyLeague::looks_like_match_hud(&ocr_with(&["1-100,000"])));
+        assert!(!MyLeague::looks_like_match_hud(&ocr_with(&["2026-12"])));
+        let mut o = hub_ocr(&[("锦标赛", 0.18), ("活动", 0.48), ("eFootball™联赛", 0.78)]);
+        o.words.push(OcrWord::new("1-100,000", 0.72, 0.24, 0.08, 0.03));
+        let mut m = ml();
+        assert_eq!(
+            m.step(&ctx(&o, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Act(ActionKind::Right)
+        );
+    }
+
+    #[test]
+    fn scroll_past_unfamiliar_tiles_still_reaches_and_confirms_my_league() {
+        // 实机 2026-12-16：第 4 格起出现未收录在 TITLES 的「初级... / 好友对战」卡，右滚途中不能卡住，
+        // 滚出「我的联赛」且白框亮在对应槽位时应直接按 A 进入。
+        let start = hub_ocr(&[("锦标赛", 0.18), ("活动", 0.48), ("eFootball™联赛", 0.78)]);
+        let mid = hub_ocr(&[("eFootball™联赛", 0.18), ("初级比赛", 0.48), ("好友对战", 0.78)]);
+        let end = hub_ocr(&[("初级比赛", 0.18), ("好友对战", 0.48), ("我的联赛", 0.78)]);
+        let (px2, w, h) = frame_with_ring(2);
+        let mut m = ml();
+
+        assert_eq!(
+            m.step(&ctx(&start, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Act(ActionKind::Right)
+        );
+        assert_eq!(
+            m.step(&ctx(&mid, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Wait
+        );
+        // 经过未收录卡片时继续右移
+        assert_eq!(
+            m.step(&ctx(&mid, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Act(ActionKind::Right)
+        );
+        assert_eq!(
+            m.step(&ctx(&end, Screen::MatchHub, ModuleConfig::default())),
+            StepOutcome::Wait
+        );
+        // 滚出「我的联赛」且白框落在格 2 → 即使另两张卡不在 TITLES 里也能直接 Confirm
+        let mut c_end = ctx(&end, Screen::MatchHub, ModuleConfig::default());
+        c_end.frame = Some((&px2, w, h));
+        assert_eq!(m.step(&c_end), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
+    fn league_home_moves_back_from_exchange_points_to_go_match_before_starting() {
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![30u8; (w * h * 4) as usize];
+        // 将「兑换积分」(0.42, 0.38) 卡片涂成纯白焦点
+        for y in (h as f64 * 0.34) as usize..(h as f64 * 0.48) as usize {
+            for x in (w as f64 * 0.35) as usize..(w as f64 * 0.62) as usize {
+                let i = (y * w as usize + x) * 4;
+                buf[i] = 248;
+                buf[i + 1] = 248;
+                buf[i + 2] = 248;
+                buf[i + 3] = 255;
+            }
+        }
+        let home = OcrResult {
+            words: vec![
+                OcrWord::new("前往比赛", 0.14, 0.24, 0.10, 0.03),
+                OcrWord::new("兑换积分", 0.42, 0.38, 0.10, 0.03),
+            ],
+            ..Default::default()
+        };
+        let mut cfg = ModuleConfig::default();
+        cfg.buy_exp_boost = false;
+        cfg.buy_coach_boost = false;
+        cfg.buy_condition_boost = false;
+        let mut m = MyLeague::from_config(&cfg);
+        let mut c = ctx(&home, Screen::LeaguePage, cfg.clone());
+        c.frame = Some((&buf, w, h));
+
+        // 光标在「兑换积分」时不得直接按 A，应先发 左→上 回到「前往比赛」
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Left));
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Up));
+
+        // 购买未开启时若意外落在积分页，直接按 B 退回
+        let pts = ocr_with(&["我的联赛积分", "租借球员"]);
+        assert_eq!(
+            m.step(&ctx(&pts, Screen::PointsPage, cfg)),
+            StepOutcome::Act(ActionKind::Back)
+        );
+    }
+
+    #[test]
+    fn difficulty_page_with_white_modal_is_never_treated_as_info_page() {
+        // 2026-12-16 13:26 实机回归：「选择赛事等级」大白底弹窗（亮度 0.61）绝不能被
+        // `is_league_info_page` 误判成说明页按 B 关掉。
+        let (white_px, w, h) = frame_of(200, 120, true);
+        let diff_ocr = OcrResult {
+            words: vec![
+                OcrWord::new("选择赛事等级", 0.30, 0.12, 0.20, 0.04),
+                OcrWord::new("新手", 0.30, 0.33, 0.10, 0.03),
+                OcrWord::new("业余", 0.30, 0.40, 0.10, 0.03),
+                OcrWord::new("超级球星", 0.30, 0.67, 0.10, 0.03),
+                OcrWord::new("传奇", 0.30, 0.74, 0.10, 0.03),
+                OcrWord::new("确认", 0.65, 0.93, 0.10, 0.03),
+            ],
+            ..Default::default()
+        };
+        let mut cfg = ModuleConfig::default();
+        cfg.buy_exp_boost = false;
+        cfg.buy_coach_boost = false;
+        cfg.buy_condition_boost = false;
+        cfg.difficulty = "传奇".into();
+        let mut m = MyLeague::from_config(&cfg);
+        let mut c = ctx(&diff_ocr, Screen::DifficultyPage, cfg);
+        c.frame = Some((&white_px, w, h));
+        c.streak = 2;
+        assert_ne!(
+            m.step(&c),
+            StepOutcome::Act(ActionKind::Back),
+            "难度选择白底弹窗绝不能按 B 关闭"
+        );
+    }
+
+    #[test]
+    fn modern_difficulty_page_selects_legend_from_confirm_btn_then_confirms() {
+        let (w, h) = (640u32, 360u32);
+        let draw_diff_frame = |check_y: f64, confirm_blue: bool| {
+            let mut buf = vec![240u8; (w * h * 4) as usize];
+            // 在左侧 (x=0.23..0.255, y=check_y±0.014) 画蓝色对勾
+            let xa = (w as f64 * 0.23) as usize;
+            let xb = (w as f64 * 0.255) as usize;
+            let ya = (h as f64 * (check_y - 0.012)) as usize;
+            let yb = (h as f64 * (check_y + 0.012)) as usize;
+            for y in ya..yb {
+                for x in xa..xb {
+                    let i = (y * w as usize + x) * 4;
+                    buf[i] = 240; // B
+                    buf[i + 1] = 140; // G
+                    buf[i + 2] = 20; // R
+                    buf[i + 3] = 255;
+                }
+            }
+            if confirm_blue {
+                let cxa = (w as f64 * 0.50) as usize;
+                let cxb = (w as f64 * 0.80) as usize;
+                let cya = (h as f64 * 0.90) as usize;
+                let cyb = (h as f64 * 0.96) as usize;
+                for y in cya..cyb {
+                    for x in cxa..cxb {
+                        let i = (y * w as usize + x) * 4;
+                        buf[i] = 240;
+                        buf[i + 1] = 160;
+                        buf[i + 2] = 10;
+                        buf[i + 3] = 255;
+                    }
+                }
+            }
+            buf
+        };
+
+        let diff_ocr = OcrResult {
+            words: vec![
+                OcrWord::new("选择赛事等级", 0.30, 0.12, 0.20, 0.04),
+                OcrWord::new("新手", 0.30, 0.33, 0.08, 0.03),
+                OcrWord::new("业余", 0.30, 0.40, 0.08, 0.03),
+                OcrWord::new("标准", 0.30, 0.47, 0.08, 0.03),
+                OcrWord::new("职业", 0.30, 0.53, 0.08, 0.03),
+                OcrWord::new("顶尖球员", 0.30, 0.60, 0.08, 0.03),
+                OcrWord::new("超级球星", 0.30, 0.67, 0.08, 0.03),
+                OcrWord::new("传奇", 0.30, 0.73, 0.08, 0.03),
+                OcrWord::new("取消", 0.35, 0.93, 0.08, 0.03),
+                OcrWord::new("确认", 0.65, 0.93, 0.08, 0.03),
+            ],
+            ..Default::default()
+        };
+
+        let mut cfg = ModuleConfig::default();
+        cfg.buy_exp_boost = false;
+        cfg.buy_coach_boost = false;
+        cfg.buy_condition_boost = false;
+        cfg.difficulty = "传奇".into();
+        let mut m = MyLeague::from_config(&cfg);
+
+        // 第 1 步：蓝勾在「超级球星」(y=0.67)，焦点在底部「确认」→ 发 上×1 → A 选中「传奇」
+        let f1 = draw_diff_frame(0.67, true);
+        let mut c1 = ctx(&diff_ocr, Screen::DifficultyPage, cfg.clone());
+        c1.frame = Some((&f1, w, h));
+        assert_eq!(m.step(&c1), StepOutcome::Act(ActionKind::Up));
+        assert_eq!(m.step(&c1), StepOutcome::Act(ActionKind::Confirm));
+        // 清掉 nav_cooldown
+        m.nav_cooldown = 0;
+
+        // 第 2 步：蓝勾已切到「传奇」(y=0.73)，焦点还在列表行（确认键未变蓝）→ 发 下×1 → 右 → A
+        let f2 = draw_diff_frame(0.73, false);
+        let mut c2 = ctx(&diff_ocr, Screen::DifficultyPage, cfg);
+        c2.frame = Some((&f2, w, h));
+        assert_eq!(m.step(&c2), StepOutcome::Act(ActionKind::Down));
+        assert_eq!(m.step(&c2), StepOutcome::Act(ActionKind::Right));
+        assert_eq!(m.step(&c2), StepOutcome::Act(ActionKind::Confirm));
+
+        // 关键比赛受限 5 档弹窗（标准~传奇），只要配置难度「传奇」在列表内同样要改选，不得直接 Confirm
+        let key_diff_ocr = OcrResult {
+            words: vec![
+                OcrWord::new("选择赛事等级", 0.30, 0.12, 0.20, 0.04),
+                OcrWord::new("即将进行的是关键比赛", 0.35, 0.20, 0.30, 0.03),
+                OcrWord::new("标准", 0.30, 0.33, 0.08, 0.03),
+                OcrWord::new("职业", 0.30, 0.40, 0.08, 0.03),
+                OcrWord::new("顶尖球员", 0.30, 0.47, 0.08, 0.03),
+                OcrWord::new("超级球星", 0.30, 0.53, 0.08, 0.03),
+                OcrWord::new("传奇", 0.30, 0.60, 0.08, 0.03),
+                OcrWord::new("取消", 0.35, 0.93, 0.08, 0.03),
+                OcrWord::new("确认", 0.65, 0.93, 0.08, 0.03),
+            ],
+            ..Default::default()
+        };
+        let mut cfg_key = ModuleConfig::default();
+        cfg_key.buy_exp_boost = false;
+        cfg_key.buy_coach_boost = false;
+        cfg_key.buy_condition_boost = false;
+        cfg_key.difficulty = "传奇".into();
+        let mut mk = MyLeague::from_config(&cfg_key);
+        let fk = draw_diff_frame(0.53, true);
+        let mut ck = ctx(&key_diff_ocr, Screen::DifficultyPage, cfg_key);
+        ck.frame = Some((&fk, w, h));
+        assert_eq!(mk.step(&ck), StepOutcome::Act(ActionKind::Up));
+        assert_eq!(mk.step(&ck), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
+    fn scrolled_viewport_uses_relative_move_when_focus_ring_known() {
+        let after = hub_ocr(&[("活动", 0.18), ("eFootball™联赛", 0.48), ("我的联赛", 0.78)]);
+        let (px1, w, h) = frame_with_ring(1);
+        let (px2, _, _) = frame_with_ring(2);
+        let mut m = ml();
+
+        let mut c1 = ctx(&after, Screen::MatchHub, ModuleConfig::default());
+        c1.frame = Some((&px1, w, h));
+        // 焦点在 eFootball联赛（格 1），目标在格 2 → 相对右移 1 格，绝不按 A 也绝不 Left×4
+        assert_eq!(m.step(&c1), StepOutcome::Act(ActionKind::Right));
+        assert!(m.nav_queue.is_empty());
+        // 冷却 1 拍
+        assert_eq!(m.step(&c1), StepOutcome::Wait);
+
+        let mut c2 = ctx(&after, Screen::MatchHub, ModuleConfig::default());
+        c2.frame = Some((&px2, w, h));
+        // 白框已落在「我的联赛」→ 直接按 A
+        assert_eq!(m.step(&c2), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
+    fn scroll_right_bounded_resets_left_after_six_steps() {
+        let before = hub_ocr(&[("锦标赛", 0.18), ("活动", 0.48), ("eFootball™联赛", 0.78)]);
+        let mut m = ml();
+        let c = ctx(&before, Screen::MatchHub, ModuleConfig::default());
+        for _ in 0..8 {
+            assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Right));
+            assert_eq!(m.step(&c), StepOutcome::Wait);
+        }
+        // 第 9 次触发左归位重置，避免无限右移
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Left));
+        assert_eq!(m.hub_scroll_steps, 0);
     }
 
     fn ml() -> MyLeague {

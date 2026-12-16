@@ -72,7 +72,8 @@ pub fn hub_nav_seq(
 }
 
 /// 磁贴标题（大字印在卡片下半部；描述句不是整词，不参与）。
-const TITLES: [&str; 3] = ["锦标赛", "活动", "我的联赛"];
+/// 注：不收录与「我的联赛」同列上下叠放的「自定义锦标赛」，避免同 x 去重互相遮蔽。
+const TITLES: [&str; 4] = ["锦标赛", "活动", "我的联赛", "初出茅庐"];
 
 /// 主菜单底部卡片行的固定标签词。
 ///
@@ -117,52 +118,151 @@ pub fn visible_title_count(ocr: &OcrResult) -> usize {
     collect_tiles(ocr).len()
 }
 
+/// 目标磁贴所在的物理槽位（0..3，对应 `SLOTS`）。
+///
+/// 与 `find_tile_offset` 的区别：即使中间卡片漏识别，仍返回目标卡片真实的物理槽位，
+/// 与 `focused_tile` 的物理槽位保持同一坐标系。读不全（少于 2 枚）返回 `None`。
+pub fn find_tile_slot(ocr: &OcrResult, target: &str) -> Option<usize> {
+    let tiles = collect_tiles_for_focus(ocr);
+    if tiles.len() < 2 {
+        return None;
+    }
+    let (x, _) = tiles.iter().find(|(_, t)| *t == target)?;
+    SLOTS.iter().position(|(x0, x1)| *x >= *x0 && *x < *x1)
+}
+
+/// 仅在调用方已确认处于 `Screen::MatchHub` 时使用：在磁贴区直接定位 `target` 的物理槽位（0..3），
+/// 不要求同屏另有 `TITLES` 里的其他已知磁贴（右滚经过「初级/好友对战/快速比赛」等未收录卡时避免漏判）。
+pub fn find_tile_slot_relaxed(ocr: &OcrResult, target: &str) -> Option<usize> {
+    let tiles = collect_tiles_for_focus(ocr);
+    let (x, _) = tiles.iter().find(|(_, t)| *t == target)?;
+    SLOTS.iter().position(|(x0, x1)| *x >= *x0 && *x < *x1)
+}
+
+/// 顶部外扩边框检测（2026-12-16 国际服实机标定）：
+///
+/// 焦点卡会向外放大并在纯黑外边距内绘制顶边：
+/// - 全高卡（锦标赛 / 初出茅庐）：顶边 `y ≈ 0.168`；
+/// - 上半格半高卡（我的联赛 / 友谊赛）：顶边 `y ≈ 0.175~0.177`；
+/// - 未聚焦卡起点 `y ≥ 0.188`，在 `y ∈ [0.162, 0.182]` 条带内全黑（0.000）。
+/// 下半格半高卡（如「自定义锦标赛」）顶边在 `y ≈ 0.53`，不会误触本检测。
+fn detect_zoomed_top_border_slot(bgra: &[u8], w: u32, h: u32) -> Option<usize> {
+    const INNER_SLOTS: [(f64, f64); 3] = [(0.08, 0.32), (0.38, 0.62), (0.68, 0.92)];
+    let ya = ((h as f64 * 0.162) as usize).min(h as usize - 1);
+    let yb = ((h as f64 * 0.182) as usize).min(h as usize - 1);
+    if yb < ya {
+        return None;
+    }
+    let mut ratios = [0.0f64; 3];
+    for (slot_idx, (x0, x1)) in INNER_SLOTS.into_iter().enumerate() {
+        let xa = (w as f64 * x0) as usize;
+        let xb = ((w as f64 * x1) as usize).min(w as usize);
+        if xb <= xa {
+            continue;
+        }
+        let span = (xb - xa) as f64;
+        let mut best_row = 0usize;
+        for y in ya..=yb {
+            let mut cnt = 0usize;
+            for x in xa..xb {
+                let i = (y * w as usize + x) * 4;
+                let b = bgra[i] as i32;
+                let g = bgra[i + 1] as i32;
+                let r = bgra[i + 2] as i32;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                if mx >= 100 && mx - mn <= 35 {
+                    cnt += 1;
+                }
+            }
+            if cnt > best_row {
+                best_row = cnt;
+            }
+        }
+        ratios[slot_idx] = best_row as f64 / span;
+    }
+
+    let (best_idx, best_ratio) = ratios
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let rest_max = ratios
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(idx, _)| *idx != best_idx)
+        .map(|(_, r)| r)
+        .fold(0.0f64, f64::max);
+    // 焦点卡顶边实机覆盖率 ≈ 1.0，非焦点卡 ≈ 0.0；要求 ≥ 0.65 且显著高于其余槽位。
+    if best_ratio >= 0.65 && best_ratio >= rest_max * 2.0 && rest_max < 0.30 {
+        Some(best_idx)
+    } else {
+        None
+    }
+}
+
+/// 检测当前白框聚焦的物理槽位（0..3），不依赖相邻磁贴的 OCR 标题。
+///
+/// 优先使用顶部外扩边框检测（适配全高卡与右列上半格半高卡「我的联赛」，不受闪烁/卡面反光干扰）；
+/// 未命中时回退原有四周边框环采样（兼容旧版布局与测试帧）。
+pub fn focused_slot(frame: Option<Frame<'_>>) -> Option<usize> {
+    let (bgra, w, h) = frame?;
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    if let Some(slot) = detect_zoomed_top_border_slot(bgra, w, h) {
+        return Some(slot);
+    }
+    let mut scores: [(usize, i32); 3] = [(0, 0), (1, 0), (2, 0)];
+    for (slot_idx, (x0, x1)) in SLOTS.into_iter().enumerate() {
+        let white = count_white_ring(bgra, w, h, x0, x1, CARD_TOP, CARD_BOTTOM, RING_SHARE);
+        scores[slot_idx] = (slot_idx, white);
+    }
+    let best = scores
+        .iter()
+        .max_by_key(|(_, white)| *white)
+        .copied()
+        .expect("SLOTS 非空");
+    let rest_max = scores
+        .iter()
+        .filter(|(idx, _)| *idx != best.0)
+        .map(|(_, w)| *w)
+        .max()
+        .unwrap_or(0);
+    if best.1 < FOCUS_RING_MIN || best.1 < rest_max * 2 {
+        return None;
+    }
+    Some(best.0)
+}
+
+/// 检测当前白框聚焦的磁贴，返回 `(物理槽位 0..3, 标题)`。
+///
+/// 先对全部 3 个物理槽位计算边框白像素，再检查获胜槽位是否显著领先并映射标题；
+/// 若真正高亮的槽位缺少 OCR 标题，返回 `None`，绝不把次高槽位误判为焦点。
+///
+/// - `Some((slot, title))`：白框明确落在 `slot` 槽位的 `title` 卡上
+/// - `None`：本帧读不出（白框全灭 / 卡面反光 / 帧太小 / 标题不足 2 枚 / 获胜槽位无标题）
+pub fn focused_tile(ocr: &OcrResult, frame: Option<Frame<'_>>) -> Option<(usize, &'static str)> {
+    let tiles = collect_tiles_for_focus(ocr);
+    if tiles.len() < 2 {
+        return None;
+    }
+    let best_slot = focused_slot(frame)?;
+    let mut sorted = tiles;
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (x0, x1) = SLOTS[best_slot];
+    let (_, title) = sorted.iter().find(|(x, _)| *x >= x0 && *x < x1)?;
+    Some((best_slot, *title))
+}
+
 /// 焦点是否确实落在目标磁贴上。
 ///
 /// - `Some(true)`：焦点确认在 `target` 卡上（可以安全按 A）
 /// - `Some(false)`：焦点明确在别的卡上（应继续右移换焦点，绝不按 A）
 /// - `None`：本帧读不出（白框全灭 / 卡面反光 / 帧太小），调用方保持导航、不误判
 pub fn is_focused_on_target(ocr: &OcrResult, frame: Option<Frame<'_>>, target: &str) -> Option<bool> {
-    let tiles = collect_tiles_for_focus(ocr);
-    let (bgra, w, h) = frame?;
-    if tiles.len() < 2 || w < 100 || h < 100 {
-        return None;
-    }
-    if bgra.len() < (w as usize) * (h as usize) * 4 {
-        return None;
-    }
-
-    let mut sorted = tiles;
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    // 一格可能同时有大字和底部标签两个标题词，只取一个避免同格重复计分。
-    let mut scores: Vec<(&'static str, i32)> = Vec::new();
-    for (x0, x1) in SLOTS {
-        let first = sorted.iter().find(|(x, _)| *x >= x0 && *x < x1);
-        let Some((_, title)) = first else { continue };
-        let white = count_white_ring(bgra, w, h, x0, x1, CARD_TOP, CARD_BOTTOM, RING_SHARE);
-        scores.push((title, white));
-    }
-    if scores.is_empty() {
-        return None;
-    }
-
-    let best = scores
-        .iter()
-        .max_by_key(|(_, white)| *white)
-        .copied()
-        .expect("scores 非空");
-    let rest_max = scores
-        .iter()
-        .filter(|(t, _)| *t != best.0)
-        .map(|(_, w)| *w)
-        .max()
-        .unwrap_or(0);
-    // 聚焦卡边框须过绝对下限且显著领先（≥2 倍）。白框全灭帧全员低 → None。
-    if best.1 < FOCUS_RING_MIN || best.1 < rest_max * 2 {
-        return None;
-    }
-    Some(best.0 == target)
+    focused_tile(ocr, frame).map(|(_, title)| title == target)
 }
 
 /// 主菜单「比赛」磁贴在底部卡片行的格位（0 起，按屏幕从左到右）。
@@ -467,5 +567,66 @@ mod tests {
             MAIN_MENU_LEFT_SAT
         );
         assert_eq!(seq.last(), Some(&ActionKind::Confirm));
+    }
+
+    #[test]
+    fn focused_tile_reports_slot_and_title() {
+        let o = ocr(&[
+            word("锦标赛", 0.20, 0.45),
+            word("活动", 0.50, 0.45),
+            word("eFootball™联赛", 0.80, 0.45),
+        ]);
+        let lit0 = frame_with_rings(&[0]);
+        assert_eq!(
+            focused_tile(&o, Some((&lit0, 640, 360))),
+            Some((0, "锦标赛"))
+        );
+        let lit2 = frame_with_rings(&[2]);
+        assert_eq!(
+            focused_tile(&o, Some((&lit2, 640, 360))),
+            Some((2, "eFootball联赛"))
+        );
+        let dark = frame_with_rings(&[]);
+        assert_eq!(focused_tile(&o, Some((&dark, 640, 360))), None);
+
+        // 真正高亮的格 1 漏识别 OCR 标题时，必须返回 None，绝不误判为格 2
+        let missing_mid = ocr(&[word("活动", 0.20, 0.45), word("我的联赛", 0.80, 0.45)]);
+        let lit1 = frame_with_rings(&[1]);
+        assert_eq!(focused_tile(&missing_mid, Some((&lit1, 640, 360))), None);
+        assert_eq!(find_tile_slot(&missing_mid, "我的联赛"), Some(2));
+    }
+
+    #[test]
+    fn zoomed_top_border_detects_dim_focus_and_half_height_my_league() {
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // 在格 1（初出茅庐）的 y=0.168 绘制偏暗灰白顶边 (132,133,135)
+        let y = (h as f64 * 0.168) as usize;
+        for x in (w as f64 * 0.36) as usize..(w as f64 * 0.64) as usize {
+            let i = (y * w as usize + x) * 4;
+            buf[i] = 135;
+            buf[i + 1] = 133;
+            buf[i + 2] = 132;
+            buf[i + 3] = 255;
+        }
+        assert_eq!(focused_slot(Some((&buf, w, h))), Some(1));
+
+        // 切到格 1 上半格半高卡「我的联赛」顶边（实机 y≈0.176）
+        buf.fill(0);
+        let y_half = (h as f64 * 0.176) as usize;
+        for x in (w as f64 * 0.36) as usize..(w as f64 * 0.64) as usize {
+            let i = (y_half * w as usize + x) * 4;
+            buf[i] = 220;
+            buf[i + 1] = 220;
+            buf[i + 2] = 220;
+            buf[i + 3] = 255;
+        }
+        let o = ocr(&[
+            word("初出茅庐", 0.20, 0.72),
+            word("我的联赛", 0.45, 0.44),
+            word("好友对战", 0.72, 0.44),
+        ]);
+        assert_eq!(focused_slot(Some((&buf, w, h))), Some(1));
+        assert_eq!(focused_tile(&o, Some((&buf, w, h))), Some((1, "我的联赛")));
     }
 }

@@ -373,10 +373,16 @@ impl ItemPurchase {
             return None;
         }
         if self.phase == PurchasePhase::Buying && !items::is_insufficient_points_dialog(ocr) {
-            let dialog = matches!(
-                screen,
-                Screen::PurchaseDialog | Screen::PaymentConfirmDialog | Screen::HasConfirm
-            ) || ocr.joined_contains("取消");
+            let item_list_now = is_item_list(ocr);
+            let has_dialog_words = ocr.joined_contains("取消")
+                || ocr.joined_contains("确认")
+                || ocr.joined_contains("确定")
+                || ocr.joined_contains("確定");
+            let dialog = (!item_list_now || has_dialog_words)
+                && (matches!(
+                    screen,
+                    Screen::PurchaseDialog | Screen::PaymentConfirmDialog | Screen::HasConfirm
+                ) || ocr.joined_contains("取消"));
             let retry = self.queue.peek_for(screen) == Some(ActionKind::Confirm);
             if (dialog && self.cooldown == 0) || retry || (dialog && self.pending_exp.is_some()) {
                 let idx = self.pending_exp.or_else(|| self.next_target().map(|(i, _)| i));
@@ -423,10 +429,10 @@ impl ItemPurchase {
                 self.step_panel_checking(ocr, points_page, item_list, league_home)
             }
             PurchasePhase::GoingPoints => {
-                self.step_going_points(screen, ocr, points_page, item_list, league_home)
+                self.step_going_points(screen, ocr, frame, points_page, item_list, league_home)
             }
             PurchasePhase::GoingItems => self.step_going_items(screen, points_page, item_list),
-            PurchasePhase::Buying => self.step_buying(screen, ocr, frame, item_list),
+            PurchasePhase::Buying => self.step_buying(screen, ocr, frame, points_page, item_list),
             PurchasePhase::Returning => {
                 self.step_returning(screen, points_page, item_list, league_home)
             }
@@ -505,12 +511,15 @@ impl ItemPurchase {
 
     /// 面板核验（正式版 `EvaluatePanelAsync`）。
     fn evaluate_panel(&mut self, ocr: &OcrResult) -> StepOutcome {
-        let missing: Vec<String> = self
-            .targets
-            .iter()
-            .filter(|t| !is_owned(ocr, t))
-            .map(|t| self.describe(t))
-            .collect();
+        self.bought.clear();
+        let mut missing = Vec::new();
+        for (i, t) in self.targets.iter().enumerate() {
+            if is_owned(ocr, t) {
+                self.bought.push(i);
+            } else {
+                missing.push(self.describe(t));
+            }
+        }
         if missing.is_empty() {
             self.satisfied = true;
             self.phase = PurchasePhase::Idle;
@@ -542,6 +551,7 @@ impl ItemPurchase {
         &mut self,
         screen: Screen,
         ocr: &OcrResult,
+        frame: Option<(&[u8], u32, u32)>,
         points_page: bool,
         item_list: bool,
         league_home: bool,
@@ -575,6 +585,55 @@ impl ItemPurchase {
                     self.cooldown = frames(2500);
                     return Some(StepOutcome::Wait);
                 }
+            }
+            // 像素焦点直达：联赛主页焦点卡为整块纯白底（实测 0.87 vs 非焦点 0.02~0.06），
+            // 直接按当前焦点走最短路径进「兑换积分」，避免无谓的 16 键盲归位与误走。
+            if let Some(focused_card) = detect_league_home_focus(frame, ocr) {
+                let (desc, seq): (&str, Vec<ActionKind>) = match focused_card {
+                    "兑换积分" => ("已在「兑换积分」，直接按 A", vec![ActionKind::Confirm]),
+                    "赛季纪录" => (
+                        "当前在「赛季纪录」，上→A",
+                        vec![ActionKind::Up, ActionKind::Confirm],
+                    ),
+                    "建议" => (
+                        "当前在「建议」，上×2→A",
+                        vec![ActionKind::Up, ActionKind::Up, ActionKind::Confirm],
+                    ),
+                    "赛事信息" => (
+                        "当前在「赛事信息」，右→上×2→A",
+                        vec![
+                            ActionKind::Right,
+                            ActionKind::Up,
+                            ActionKind::Up,
+                            ActionKind::Confirm,
+                        ],
+                    ),
+                    "赛程表" => (
+                        "当前在「赛程表」，下→右→上×2→A",
+                        vec![
+                            ActionKind::Down,
+                            ActionKind::Right,
+                            ActionKind::Up,
+                            ActionKind::Up,
+                            ActionKind::Confirm,
+                        ],
+                    ),
+                    "前往比赛" => (
+                        "当前在「前往比赛」，下×2→右→上×2→A",
+                        vec![
+                            ActionKind::Down,
+                            ActionKind::Down,
+                            ActionKind::Right,
+                            ActionKind::Up,
+                            ActionKind::Up,
+                            ActionKind::Confirm,
+                        ],
+                    ),
+                    _ => unreachable!(),
+                };
+                let n = self.nav_attempts;
+                self.info(format!("焦点直达兑换积分（第 {n} 次，{desc}）"));
+                return Some(self.begin(&seq, 2500));
             }
             // 全程只走用户确认的确定边：
             // 归位前往比赛（左×4 + 上×6）→ 下(赛程表) → 下(赛事信息) → 右(建议)
@@ -620,9 +679,14 @@ impl ItemPurchase {
         if item_list {
             self.phase = PurchasePhase::Buying;
             self.nav_attempts = 0;
+            // 同步标定 `item_row = 1`，避免进入 `step_buying` 后再重复发一轮上移归位。
+            self.item_row = 1;
+            self.item_scan_steps = 0;
+            self.item_stall_rounds = 0;
+            self.item_last_rows = None;
             self.info("进入物品页：锚定列表顶部后逐行扫描");
-            // 锚定列表顶部（到头无害），此后按行序增量下移。
-            return Some(self.begin(&Self::rep(ActionKind::Up, 16), 1200));
+            // 刚进物品页光标就在顶部附近，上×6 足以锚定且不会像上×16 那样长时间连按。
+            return Some(self.begin(&Self::rep(ActionKind::Up, 6), 1200));
         }
         if points_page {
             self.nav_attempts = self.nav_attempts.saturating_add(1);
@@ -647,6 +711,7 @@ impl ItemPurchase {
         screen: Screen,
         ocr: &OcrResult,
         frame: Option<(&[u8], u32, u32)>,
+        points_page: bool,
         item_list: bool,
     ) -> Option<StepOutcome> {
         // 确认弹窗交给上层（Brain 决定 ↑→A 还是直接 A）。
@@ -674,6 +739,19 @@ impl ItemPurchase {
             }
         }
         if !item_list {
+            // 购买途中意外退回「我的联赛积分」页：不能返回 None 导致上层发呆，
+            // 还有待购项就重新进物品页，已买完/积分不足则切 Returning 按 B 回主页。
+            if points_page {
+                if self.next_target().is_some() && !self.insufficient_points {
+                    self.phase = PurchasePhase::GoingItems;
+                    self.nav_attempts = 0;
+                    self.info("购买途中回到积分页，重新进入「我的联赛物品」");
+                    return Some(self.begin(&[ActionKind::Right, ActionKind::Confirm], 2500));
+                }
+                self.phase = PurchasePhase::Returning;
+                self.nav_attempts = 0;
+                return Some(self.begin_one(ActionKind::Back, 2200));
+            }
             return None;
         }
         self.pending_exp = None;
@@ -704,7 +782,7 @@ impl ItemPurchase {
             self.item_scan_steps = 0;
             self.item_stall_rounds = 0;
             self.item_last_rows = None;
-            return Some(self.begin(&Self::rep(ActionKind::Up, 16), 1200));
+            return Some(self.begin(&Self::rep(ActionKind::Up, 6), 1200));
         }
 
         let focus = detect_focused_item_text(frame, ocr);
@@ -845,8 +923,11 @@ pub fn is_points_page(ocr: &OcrResult) -> bool {
 /// 判据用固定 UI 词 +「至少有 2 行道具」，不用 YOLO 的 `item_row >= 2`：
 /// 正式版在这里还要 `btn_back`，Rust 侧的探针没有目标检测，靠底栏「返回」词代替。
 pub fn is_item_list(ocr: &OcrResult) -> bool {
-    if !ocr.joined_contains("我的联赛物品") {
+    if !ocr.joined_contains("我的联赛物品") || !ocr.joined_contains("返回") {
         return false;
+    }
+    if ocr.joined_contains("商品详情") {
+        return true;
     }
     let rows = ocr
         .lines()
@@ -857,9 +938,111 @@ pub fn is_item_list(ocr: &OcrResult) -> bool {
                 || l.text.contains("状态")
                 || l.text.contains("教练")
                 || l.text.contains("使用中")
+                || l.text.contains("有效场数")
+                || l.text.contains("能力值")
         })
         .count();
-    rows >= 2 && ocr.joined_contains("返回")
+    rows >= 2
+}
+
+/// 联赛主页焦点卡片白底检测（2026-12-16 国际服实机标定：焦点卡白底 0.87 vs 非焦点 0.02~0.06）。
+///
+/// 定位 5 张固定卡片的 OCR 词并在卡片区域采样纯白像素占比；仅在最高卡 `>= 0.45`
+/// 且显著领先次高卡（`>= 2.5×`）时返回焦点卡名，否则返回 `None` 交由原盲归位兜底。
+pub fn detect_league_home_focus(
+    frame: Option<(&[u8], u32, u32)>,
+    ocr: &OcrResult,
+) -> Option<&'static str> {
+    let (bgra, w, h) = frame?;
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    const CARDS: [&str; 5] = ["兑换积分", "前往比赛", "赛季纪录", "建议", "赛事信息"];
+    let mut scores: Vec<(&'static str, f64)> = Vec::new();
+    for &card in &CARDS {
+        let Some(pos) = ocr
+            .words
+            .iter()
+            .find(|word| word.x < 0.65 && word.y > 0.16 && word.y < 0.88 && word.norm().contains(card))
+            .map(|word| (word.x, word.y))
+        else {
+            continue;
+        };
+        let xa = ((w as f64 * (pos.0 - 0.03)).max(0.0) as usize).min(w as usize - 1);
+        let xb = ((w as f64 * (pos.0 + 0.10)).max(0.0) as usize).min(w as usize - 1);
+        let ya = ((h as f64 * (pos.1 - 0.02)).max(0.0) as usize).min(h as usize - 1);
+        let yb = ((h as f64 * (pos.1 + 0.06)).max(0.0) as usize).min(h as usize - 1);
+        if xb <= xa || yb <= ya {
+            continue;
+        }
+        let mut total = 0u32;
+        let mut white = 0u32;
+        let mut y = ya;
+        while y <= yb {
+            let mut x = xa;
+            while x <= xb {
+                let i = (y * w as usize + x) * 4;
+                let b = bgra[i];
+                let g = bgra[i + 1];
+                let r = bgra[i + 2];
+                total += 1;
+                if r >= 210 && g >= 210 && b >= 210 {
+                    white += 1;
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+        if total > 0 {
+            scores.push((card, white as f64 / total as f64));
+        }
+    }
+    if scores.is_empty() {
+        return None;
+    }
+    let best = scores
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let second = scores
+        .iter()
+        .filter(|(name, _)| *name != best.0)
+        .map(|(_, r)| *r)
+        .fold(0.0f64, f64::max);
+    if best.1 >= 0.45 && best.1 >= second * 2.5 {
+        return Some(best.0);
+    }
+    // 「赛程表」为大图卡片，聚焦时不是整块白底，而是向外放大并在底部纯黑边距
+    // `y ∈ [0.672, 0.692], x ∈ [0.06, 0.31]` 绘制亮灰/白外框（实测 1.000 vs 非聚焦 0.000）。
+    let xa = (w as f64 * 0.06) as usize;
+    let xb = ((w as f64 * 0.31) as usize).min(w as usize);
+    let ya = ((h as f64 * 0.672) as usize).min(h as usize - 1);
+    let yb = ((h as f64 * 0.692) as usize).min(h as usize - 1);
+    if xb > xa && yb >= ya {
+        let span = (xb - xa) as f64;
+        let mut best_row = 0usize;
+        for y in ya..=yb {
+            let mut cnt = 0usize;
+            for x in xa..xb {
+                let i = (y * w as usize + x) * 4;
+                let b = bgra[i] as i32;
+                let g = bgra[i + 1] as i32;
+                let r = bgra[i + 2] as i32;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                if mx >= 90 && mx - mn <= 40 {
+                    cnt += 1;
+                }
+            }
+            if cnt > best_row {
+                best_row = cnt;
+            }
+        }
+        if best_row as f64 / span >= 0.50 {
+            return Some("赛程表");
+        }
+    }
+    None
 }
 
 /// 是不是联赛主页（有「前往比赛」= 上层没有弹窗盖着）。
@@ -1245,5 +1428,169 @@ mod tests {
             intl_buyer.step(Screen::LeaguePage, &home_with_exchange, None),
             Some(StepOutcome::Act(ActionKind::Left))
         );
+    }
+
+    #[test]
+    fn buying_falling_back_to_points_page_reenters_items_instead_of_stalling() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let pts = ocr(vec![
+            word("我的联赛积分", 0.14, 0.10),
+            word("租借球员", 0.20, 0.45),
+            word("我的联赛物品", 0.48, 0.45),
+        ]);
+        // 还有待购项时回到积分页，必须重新进入物品页，绝不返回 None 导致卡死
+        assert_eq!(
+            b.step(Screen::PointsPage, &pts, None),
+            Some(StepOutcome::Act(ActionKind::Right))
+        );
+        assert_eq!(b.phase(), PurchasePhase::GoingItems);
+    }
+
+    #[test]
+    fn item_list_classified_as_has_confirm_never_backs_out_on_wrong_exp_row() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let page = items_page(&[("经验值 2x", 0.32), ("状态 普通+", 0.44)]);
+        // 即使 YOLO 误把物品列表页判为 HasConfirm，只要页面本身是物品列表且无弹窗按钮词，
+        // 绝不能按 Back 退出物品页，应正常向下扫描。
+        assert_eq!(
+            b.step(Screen::HasConfirm, &page, None),
+            Some(StepOutcome::Act(ActionKind::Down))
+        );
+    }
+
+    #[test]
+    fn entering_item_page_sets_item_row_so_it_does_not_repeat_top_anchor() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingItems;
+        let page = items_page(&[("经验值 2x", 0.32), ("状态 普通+", 0.44)]);
+        assert_eq!(
+            b.step(Screen::ItemList, &page, None),
+            Some(StepOutcome::Act(ActionKind::Up))
+        );
+        assert_eq!(b.phase(), PurchasePhase::Buying);
+        assert_eq!(b.item_row, 1, "进物品页已发过上移锚定，不得在 Buying 里再重复发第二轮");
+    }
+
+    #[test]
+    fn middle_item_list_with_attribute_boosts_keeps_scrolling_down() {
+        // 2026-12-16 13:15 实机回归：滚到「控球 99 / 积极性 99 / 速度 99 / FW球员能力值+」时，
+        // 屏内无 经验值/状态/教练 字样，但有「有效场数」与底栏「商品详情」，必须继续下移扫描。
+        let mut b = ItemPurchase::new(vec![ItemTarget::new(
+            crate::items::ItemKind::CoachBoost,
+            "",
+        )]);
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let mid_page = ocr(vec![
+            word("我的联赛物品", 0.14, 0.10),
+            word("控球 99", 0.25, 0.25),
+            word("有效场数:1 场", 0.25, 0.29),
+            word("积极性 99", 0.25, 0.42),
+            word("有效场数:1 场", 0.25, 0.46),
+            word("速度 99", 0.25, 0.58),
+            word("FW球员能力值+", 0.25, 0.74),
+            word("返回", 0.10, 0.92),
+            word("商品详情", 0.56, 0.92),
+        ]);
+        assert!(is_item_list(&mid_page));
+        assert_eq!(
+            b.step(Screen::ItemList, &mid_page, None),
+            Some(StepOutcome::Act(ActionKind::Down))
+        );
+    }
+
+    fn league_home_frame_with_white_card(x: f64, y: f64) -> (Vec<u8>, u32, u32) {
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![30u8; (w * h * 4) as usize];
+        let xa = ((w as f64 * (x - 0.04)).max(0.0) as usize).min(w as usize - 1);
+        let xb = ((w as f64 * (x + 0.12)).max(0.0) as usize).min(w as usize - 1);
+        let ya = ((h as f64 * (y - 0.03)).max(0.0) as usize).min(h as usize - 1);
+        let yb = ((h as f64 * (y + 0.07)).max(0.0) as usize).min(h as usize - 1);
+        for yy in ya..=yb {
+            for xx in xa..=xb {
+                let i = (yy * w as usize + xx) * 4;
+                buf[i] = 248;
+                buf[i + 1] = 248;
+                buf[i + 2] = 248;
+                buf[i + 3] = 255;
+            }
+        }
+        (buf, w, h)
+    }
+
+    #[test]
+    fn going_points_confirms_directly_when_already_focused_on_exchange_points() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingPoints;
+        let home = ocr(vec![
+            word("前往比赛", 0.14, 0.24),
+            word("兑换积分", 0.42, 0.38),
+            word("赛季纪录", 0.42, 0.57),
+            word("建议", 0.42, 0.76),
+            word("赛事信息", 0.14, 0.76),
+        ]);
+        let (px, w, h) = league_home_frame_with_white_card(0.42, 0.38);
+        assert_eq!(
+            b.step(Screen::LeaguePage, &home, Some((&px, w, h))),
+            Some(StepOutcome::Act(ActionKind::Confirm))
+        );
+    }
+
+    #[test]
+    fn going_points_takes_shortest_path_from_season_record() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingPoints;
+        let home = ocr(vec![
+            word("前往比赛", 0.14, 0.24),
+            word("兑换积分", 0.42, 0.38),
+            word("赛季纪录", 0.42, 0.57),
+        ]);
+        let (px, w, h) = league_home_frame_with_white_card(0.42, 0.57);
+        assert_eq!(
+            b.step(Screen::LeaguePage, &home, Some((&px, w, h))),
+            Some(StepOutcome::Act(ActionKind::Up))
+        );
+        assert_eq!(
+            b.step(Screen::LeaguePage, &home, Some((&px, w, h))),
+            Some(StepOutcome::Act(ActionKind::Confirm))
+        );
+    }
+
+    #[test]
+    fn going_points_detects_schedule_card_bottom_border_and_takes_5_key_path() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingPoints;
+        let home = ocr(vec![
+            word("前往比赛", 0.14, 0.24),
+            word("赛程表", 0.10, 0.38),
+            word("兑换积分", 0.42, 0.38),
+        ]);
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![20u8; (w * h * 4) as usize];
+        let y = (h as f64 * 0.678) as usize;
+        for x in (w as f64 * 0.05) as usize..(w as f64 * 0.32) as usize {
+            let i = (y * w as usize + x) * 4;
+            buf[i] = 240;
+            buf[i + 1] = 240;
+            buf[i + 2] = 240;
+            buf[i + 3] = 255;
+        }
+        // 赛程表 → 下 → 右 → 上 → 上 → A（绕开不确定的「赛程表→右」边）
+        for expected in [
+            ActionKind::Down,
+            ActionKind::Right,
+            ActionKind::Up,
+            ActionKind::Up,
+            ActionKind::Confirm,
+        ] {
+            assert_eq!(
+                b.step(Screen::LeaguePage, &home, Some((&buf, w, h))),
+                Some(StepOutcome::Act(expected))
+            );
+        }
     }
 }

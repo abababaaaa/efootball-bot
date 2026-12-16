@@ -368,6 +368,60 @@ fn has_main_menu_nav_bar(joined: &str, lines: &[(f64, String)]) -> bool {
     line_at(lines, 0.20, "游戏主菜单") && contains(joined, "商店") && contains(joined, "学院")
 }
 
+/// 国际服比赛大厅强特征：用于拦截 YOLO `main_menu` 在比赛页的误报。
+///
+/// 相比 Step 28 的 `is_match_hub`，这里额外要求：
+/// 1) 不存在主菜单顶部导航条（`游戏主菜单 + 商店 + 学院`）；
+/// 2) 顶部 `y < 0.25` 存在「比赛」标题行（排除联赛主页的「前往/排名/记录」）；
+/// 3) 磁贴区 `y ∈ [0.30, 0.90]` 至少同时读出 2 种不同磁贴标题（锦标赛 / 活动 /
+///    eFootball联赛 / 我的联赛）。
+///
+/// 命中后仅跳过 Step 15 的 `YOLO main_menu` 抢判，继续走后续草地守卫/白底说明页等检查，
+/// 最终由 Step 28 归类为 `Screen::MatchHub`。
+fn is_strong_intl_match_hub(joined: &str, lines: &[(f64, String)], ws: &[W]) -> bool {
+    if has_main_menu_nav_bar(joined, lines) {
+        return false;
+    }
+    let has_match_title = lines.iter().any(|(y, t)| {
+        *y < 0.25 && t.contains("比赛") && !t.contains("前往") && !t.contains("排名") && !t.contains("记录")
+    });
+    if !has_match_title {
+        return false;
+    }
+    let mut has_tournament = false;
+    let mut has_event = false;
+    let mut has_my_league = false;
+    let mut has_efootball_league = false;
+    for w in ws {
+        if !(0.30..=0.90).contains(&w.y) {
+            continue;
+        }
+        let n = w.norm.as_str();
+        if n == "锦标赛" {
+            has_tournament = true;
+        } else if n == "活动" {
+            has_event = true;
+        } else if n == "我的联赛" {
+            has_my_league = true;
+        } else {
+            let lower = n.to_ascii_lowercase();
+            if lower.contains("efootball") && n.contains("联赛") {
+                has_efootball_league = true;
+            }
+        }
+    }
+    [
+        has_tournament,
+        has_event,
+        has_my_league,
+        has_efootball_league,
+    ]
+    .into_iter()
+    .filter(|&v| v)
+    .count()
+        >= 2
+}
+
 /// 比赛选择页判定（新旧 UI 双形态）。
 fn is_match_hub(joined: &str, lines: &[(f64, String)]) -> bool {
     let has_tile_words = contains_any(
@@ -1129,13 +1183,34 @@ pub fn classify(
         }
         hit!(Screen::MainMenu, "国服五栏主页");
     }
-    if dets.main_menu >= 1 {
+    if dets.main_menu >= 1 && (ctx.cn || !is_strong_intl_match_hub(&j, &lines, &ws)) {
         hit!(Screen::MainMenu, "YOLO main_menu");
     }
 
     // ---- 16. 物品列表页 ----
     if dets.item_row >= 2 && dets.btn_back >= 1 {
         hit!(Screen::ItemList, "item_row×2 + btn_back");
+    }
+    if contains(&j, "我的联赛物品")
+        && contains(&j, "返回")
+        && !contains_any(&j, &["取消", "付款确认", "确定", "确认"])
+        && (contains(&j, "商品详情")
+            || lines
+                .iter()
+                .filter(|(y, t)| {
+                    *y > 0.20
+                        && *y < 0.88
+                        && (t.contains("经验值")
+                            || t.contains("状态")
+                            || t.contains("教练")
+                            || t.contains("使用中")
+                            || t.contains("有效场数")
+                            || t.contains("能力值"))
+                })
+                .count()
+                >= 2)
+    {
+        hit!(Screen::ItemList, "我的联赛物品列表页");
     }
 
     // ---- 20. 难度选择页兜底 ----
@@ -2567,5 +2642,96 @@ mod tests {
             Thresholds::default(),
         );
         assert_eq!(intl.screen, Screen::HasConfirm, "evidence={}", intl.evidence);
+    }
+
+    #[test]
+    fn intl_match_hub_overrides_yolo_main_menu_even_without_my_league() {
+        // 2026-12-16 国际服实机回归：比赛页前 3 格为锦标赛/活动/eFootball™联赛，
+        // 「我的联赛」在第 4 格被裁切不可见，且 YOLO 误检 main_menu=1。
+        let res = classify(
+            &ocr(vec![
+                w("比赛", 0.08, 0.08),
+                w("锦标赛", 0.18, 0.72),
+                w("活动", 0.48, 0.72),
+                w("eFootball™联赛", 0.78, 0.72),
+            ]),
+            &ProbeInput::default(),
+            DetCounts {
+                main_menu: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::MatchHub, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn real_main_menu_with_nav_bar_is_not_overridden_by_match_hub() {
+        let res = classify(
+            &ocr(vec![
+                w("游戏主菜单", 0.12, 0.08),
+                w("商店", 0.30, 0.08),
+                w("学院", 0.45, 0.08),
+                w("比赛", 0.10, 0.12),
+                w("锦标赛", 0.18, 0.72),
+                w("活动", 0.48, 0.72),
+            ]),
+            &ProbeInput::default(),
+            DetCounts {
+                main_menu: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::MainMenu, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn single_tile_does_not_override_yolo_main_menu() {
+        let res = classify(
+            &ocr(vec![
+                w("比赛", 0.08, 0.08),
+                w("活动", 0.48, 0.72),
+            ]),
+            &ProbeInput::default(),
+            DetCounts {
+                main_menu: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::MainMenu, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn item_list_ocr_beats_false_yolo_btn_confirm() {
+        let res = classify(
+            &ocr(vec![
+                w("我的联赛物品", 0.14, 0.08),
+                w("经验值2x", 0.30, 0.32),
+                w("教练强化", 0.30, 0.48),
+                w("返回", 0.10, 0.92),
+            ]),
+            &ProbeInput::default(),
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::ItemList, "evidence={}", res.evidence);
     }
 }

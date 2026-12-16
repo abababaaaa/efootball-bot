@@ -1613,7 +1613,15 @@ impl<I: EngineIo> Engine<I> {
             self.quick_repeat_streak = 0;
         }
         // 只接管明确识别的普通弹窗，付款、购买和关键比赛保留独立策略。
-        let popup = if page == Screen::HasConfirm && can_prompt {
+        // 国服部分单键确认弹窗（如我的联赛「挑战失败 + 确定」）不响应手柄 A/B，
+        // 若 `popup_priority` 连续 3 轮未能关掉则交还控制权给国服模块走后台鼠标点击退阶。
+        let cn_popup_yield = self
+            .session
+            .module_id()
+            .is_some_and(|m| m.starts_with("cn"))
+            && self.brain.is_some()
+            && self.session.streak() >= 3;
+        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield {
             self.io.popup_probe()
         } else { None };
         let popup_priority = popup.as_ref().is_some_and(|p| p.action != PopupAction::None);
@@ -4342,5 +4350,36 @@ mod tests {
             "第 1、2 轮按 A，第 3 轮后台点击，第 4 轮试 RT"
         );
         assert_eq!(e.io_mut().clicks, vec![(0.92, 0.93)]);
+    }
+
+    #[test]
+    fn cn_popup_priority_yields_to_module_after_three_unsuccessful_rounds() {
+        // 2026-12-16 国服实机回归（挑战失败 + 确定）：手柄 A 连续 3 轮未关掉时，
+        // 必须交还给国服模块走后台鼠标点击退阶，绝不能被 popup_priority 锁死到 45 秒超时。
+        let mut io = FakeIo::new(vec![
+            obs(Screen::HasConfirm),
+            obs(Screen::HasConfirm),
+            obs(Screen::HasConfirm),
+            obs(Screen::HasConfirm),
+        ]);
+        for _ in 0..4 {
+            io.popups
+                .push_back(Some(popup_probe(PopupAction::PressConfirm, "单按钮弹窗")));
+        }
+        let mut e = Engine::new(io, cfg());
+        e.config.retap_after_ms = 0;
+        e.start("cnmyleague", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+
+        for _ in 0..2 {
+            e.step();
+        }
+        assert_eq!(
+            e.io_mut().actions,
+            vec![ActionKind::Confirm, ActionKind::Confirm]
+        );
+        // 第 3 轮（streak >= 3）交还控制权给国服模块（UpBrain 返回 Up）
+        e.step();
+        assert_eq!(e.io_mut().actions.last(), Some(&ActionKind::Up));
     }
 }
