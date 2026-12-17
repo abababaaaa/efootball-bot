@@ -342,8 +342,8 @@ pub const FEEDBACK_TABS: [&str; 2] = ["诊断报告", "反馈交流"];
 /// 国际服挂机页的 5 个子页签。
 pub const GAME_INTL_TABS: [&str; 5] = ["赛前快捷设置", "我的联赛", "周活动", "AI 天梯联赛", "种马培训"];
 
-/// 国服挂机页的 4 个子页签。
-pub const GAME_CN_TABS: [&str; 4] = ["赛前快捷设置", "天梯巅峰赛", "周活动", "我的联赛"];
+/// 国服挂机页的 5 个子页签。
+pub const GAME_CN_TABS: [&str; 5] = ["赛前快捷设置", "天梯巅峰赛", "周活动", "我的联赛", "礼包码"];
 
 /// 挂机页三级页签 → 模块 id（国际服），下标与 [`GAME_INTL_TABS`] 一一对应。
 ///
@@ -359,11 +359,12 @@ pub const GAME_INTL_MODULE_IDS: [&str; 5] = [
 ];
 
 /// 挂机页三级页签 → 模块 id（国服），下标与 [`GAME_CN_TABS`] 一一对应。
-pub const GAME_CN_MODULE_IDS: [&str; 4] = [
+pub const GAME_CN_MODULE_IDS: [&str; 5] = [
     bot_core::catalog::ids::CN_PRE_MATCH,
     bot_core::catalog::ids::CN_DAILY,
     bot_core::catalog::ids::CN_WEEKLY,
     bot_core::catalog::ids::CN_MY_LEAGUE,
+    bot_core::catalog::ids::CN_GIFT_CODE,
 ];
 
 /// 某个服务器下，挂机页页签对应的模块 id 表。
@@ -525,7 +526,7 @@ mod tests {
         assert_eq!(NETWORK_TABS.len(), 3);
         assert_eq!(FEEDBACK_TABS.len(), 2);
         assert_eq!(GAME_INTL_TABS.len(), 5);
-        assert_eq!(GAME_CN_TABS.len(), 4);
+        assert_eq!(GAME_CN_TABS.len(), 5);
         // 页签表与模块 id 表必须等长，否则点页签切不到对应模块
         assert_eq!(GAME_INTL_MODULE_IDS.len(), GAME_INTL_TABS.len());
         assert_eq!(GAME_CN_MODULE_IDS.len(), GAME_CN_TABS.len());

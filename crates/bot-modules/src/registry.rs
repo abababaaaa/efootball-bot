@@ -52,6 +52,8 @@ pub fn create(module_id: &str) -> Option<Box<dyn Scenario>> {
         // 与周活动/我的联赛那套「按 A 推进」完全不同，硬塞进 CnModule 会让
         // 两套语义互相污染（CnModule 的每个分支都返回 Act，无法表达点击）。
         ids::CN_DAILY => Some(Box::new(crate::cn_ladder::CnLadder::new())),
+        // 国服礼包码：推荐页 → 设置 → 礼包码 → 写剪贴板 + 手柄 Y 粘贴 + 确认
+        ids::CN_GIFT_CODE => Some(Box::new(crate::cn_giftcode::CnGiftCode::new())),
         // 训练帧采集：开发者选项，自己走一遍菜单抓样本，不参与挂机
         ids::INTL_TRAIN_FRAMES => Some(Box::new(crate::trainframes::TrainFrames::new())),
         _ => {
@@ -301,7 +303,7 @@ mod tests {
             .filter(|m| m.kind == bot_core::ModuleKind::Scenario)
             .count();
         assert_eq!(names().len(), scenarios);
-        assert_eq!(names().len(), 10, "注册表里有 10 个场景");
+        assert_eq!(names().len(), 11, "注册表里有 11 个场景");
     }
 
     #[test]

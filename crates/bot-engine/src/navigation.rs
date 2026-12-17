@@ -12,7 +12,7 @@ pub enum Route {
 
 pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route {
     use Screen::*;
-    if module == ids::INTL_TRAIN_FRAMES {
+    if matches!(module, ids::INTL_TRAIN_FRAMES | ids::CN_GIFT_CODE) {
         return Route::Scenario;
     }
     let league = matches!(module, ids::CN_MY_LEAGUE | ids::INTL_LEAGUE);

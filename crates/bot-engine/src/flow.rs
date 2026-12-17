@@ -66,6 +66,7 @@ pub const EDGES: &[FlowEdge] = &[
     e(Screen::LeaguePage, Screen::DifficultyPage, ActionKind::StartMatch, 600),
     e(Screen::LeaguePage, Screen::MatchStartPage, ActionKind::StartMatch, 800),
     e(Screen::LeaguePage, Screen::PointsPage, ActionKind::Right, 500),
+    e(Screen::PointsPage, Screen::ItemList, ActionKind::Confirm, 500),
     e(Screen::LeaguePage, Screen::MatchHistory, ActionKind::Right, 700),
     e(Screen::LeaguePage, Screen::LeagueSquadPage, ActionKind::Right, 700),
     // —— 开赛 / 比赛 / 结算 ——
@@ -217,12 +218,17 @@ pub struct FlowUpdate {
     pub suppressed: bool,
 }
 
+/// 非拓扑跳转候选的有效期（毫秒）：覆盖慢机 15s OCR 宽限与调度余量，
+/// 超时未拿到连续确认则过期重计，防止跨长时间孤立误判拼接。
+const CANDIDATE_EXPIRE_MS: u64 = 20_000;
+
 /// 时序平滑定位器。
 #[derive(Debug, Clone)]
 pub struct FlowLocator {
     position: Screen,
     since_ms: u64,
-    candidate: Option<(Screen, u32)>,
+    /// `(候选页面, 连续命中次数, 最近一次命中时间戳)`
+    candidate: Option<(Screen, u32, u64)>,
     /// 累计被压住的单帧误判次数（诊断）。
     suppressed_total: u64,
 }
@@ -313,16 +319,20 @@ impl FlowLocator {
             return self.commit(raw, now_ms);
         }
 
-        // 其余跳转：需要连续确认。
+        // 其余跳转：需要连续确认（超时未续上的旧候选过期重计）。
         let need = self.confirm_needed(now_ms);
         let count = match self.candidate {
-            Some((c, n)) if c == raw => n + 1,
+            Some((c, n, last_ms))
+                if c == raw && now_ms.saturating_sub(last_ms) <= CANDIDATE_EXPIRE_MS =>
+            {
+                n + 1
+            }
             _ => 1,
         };
         if count >= need {
             return self.commit(raw, now_ms);
         }
-        self.candidate = Some((raw, count));
+        self.candidate = Some((raw, count, now_ms));
         self.suppressed_total = self.suppressed_total.saturating_add(1);
         FlowUpdate {
             position: self.position,
@@ -449,5 +459,27 @@ mod tests {
             assert_ne!(ed.from, ed.to);
             assert!(ed.cost > 0);
         }
+    }
+
+    #[test]
+    fn points_page_to_item_list_is_legal_edge() {
+        let mut f = FlowLocator::new();
+        f.observe(Screen::PointsPage, 0);
+        let u = f.observe(Screen::ItemList, 500);
+        assert!(u.changed && !u.suppressed, "联赛积分页→物品列表应为合法拓扑跳转");
+        assert_eq!(f.position(), Screen::ItemList);
+    }
+
+    #[test]
+    fn candidate_expires_after_window() {
+        let mut f = FlowLocator::new();
+        f.observe(Screen::HasConfirm, 0);
+        assert!(f.observe(Screen::ItemList, 1_000).suppressed);
+        // 间隔超过 20 秒，旧候选过期，重新记为第 1 次
+        assert!(f.observe(Screen::ItemList, 22_000).suppressed);
+        // 窗口内再命中第 2 次 → 正常提交
+        let u = f.observe(Screen::ItemList, 23_000);
+        assert!(u.changed && !u.suppressed);
+        assert_eq!(f.position(), Screen::ItemList);
     }
 }

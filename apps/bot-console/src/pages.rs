@@ -267,6 +267,13 @@ const CN_CARDS: &[ModuleCard] = &[
         goto: NavMode::Game,
         module_id: Some(bot_core::catalog::ids::CN_MY_LEAGUE),
     },
+    ModuleCard {
+        label: "国服礼包码",
+        desc: "按日期可视化勾选礼包码，自动粘贴兑换",
+        icon: IconName::Medal,
+        goto: NavMode::Game,
+        module_id: Some(bot_core::catalog::ids::CN_GIFT_CODE),
+    },
 ];
 
 const TOOL_CARDS: &[ModuleCard] = &[
@@ -661,6 +668,9 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         }
         bot_core::catalog::ids::CN_MY_LEAGUE => {
             "自动核对难度、购加成道具、开赛与跳过比赛结算弹窗，整赛季全自动跑完。"
+        }
+        bot_core::catalog::ids::CN_GIFT_CODE => {
+            "从礼包码库按日期可视化勾选需要兑换的礼包码，自动进入设置页打开礼包码弹窗并用手柄 Y 粘贴提交。"
         }
         _ => "自动识别当前画面并按所选模块流程推进比赛与结算。",
     };

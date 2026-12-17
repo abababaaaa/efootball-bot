@@ -1,0 +1,45 @@
+name: Sync Gift Codes to R2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'gift-codes.json'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate gift-codes.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $json = Get-Content -Path 'gift-codes.json' -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($null -eq $json.codes) {
+            throw 'gift-codes.json 缺少 codes 字段'
+          }
+          Write-Host "Validated gift-codes.json: updatedAt=$($json.updatedAt), count=$($json.codes.Count)"
+
+      - name: Upload gift-codes.json to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:AWS_ACCESS_KEY_ID) {
+            Write-Host 'R2 secrets not configured, skipping upload.'
+            exit 0
+          }
+          & aws s3 cp 'gift-codes.json' "s3://$env:R2_BUCKET/gift-codes.json" `
+            --endpoint-url $env:R2_ENDPOINT `
+            --region auto `
+            --content-type 'application/json; charset=utf-8' `
+            --cache-control 'no-cache'
+          if ($LASTEXITCODE -ne 0) { throw 'R2 upload failed: gift-codes.json' }
+          Write-Host 'Uploaded gift-codes.json to R2 successfully.'

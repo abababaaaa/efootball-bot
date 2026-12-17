@@ -33,6 +33,7 @@ pub mod post_match;
 pub mod purchase;
 pub mod pages;
 pub mod cn_ladder;
+pub mod cn_giftcode;
 pub mod cn_weekly_brain;
 pub mod cn_myleague;
 pub mod cn_advance;
@@ -191,6 +192,8 @@ pub struct ModuleConfig {
     pub stud_skill_all: bool,
     /// 种马培训：培训名单是否包含门将（`StudTraining.TrainGoalkeepers`）。
     pub stud_train_gk: bool,
+    /// 国服礼包码：用户勾选待兑换的礼包码队列。
+    pub gift_codes: Vec<String>,
 }
 
 /// 一个挂机模块。

@@ -392,6 +392,10 @@ fn is_strong_intl_match_hub(joined: &str, lines: &[(f64, String)], ws: &[W]) -> 
     let mut has_event = false;
     let mut has_my_league = false;
     let mut has_efootball_league = false;
+    let mut has_newcomer = false;
+    let mut has_friend = false;
+    let mut has_quick = false;
+    let mut has_friendly = false;
     for w in ws {
         if !(0.30..=0.90).contains(&w.y) {
             continue;
@@ -403,6 +407,14 @@ fn is_strong_intl_match_hub(joined: &str, lines: &[(f64, String)], ws: &[W]) -> 
             has_event = true;
         } else if n == "我的联赛" {
             has_my_league = true;
+        } else if n == "初出茅庐" {
+            has_newcomer = true;
+        } else if n == "好友对战" {
+            has_friend = true;
+        } else if n == "快速配对" {
+            has_quick = true;
+        } else if n == "友谊赛" {
+            has_friendly = true;
         } else {
             let lower = n.to_ascii_lowercase();
             if lower.contains("efootball") && n.contains("联赛") {
@@ -415,6 +427,10 @@ fn is_strong_intl_match_hub(joined: &str, lines: &[(f64, String)], ws: &[W]) -> 
         has_event,
         has_my_league,
         has_efootball_league,
+        has_newcomer,
+        has_friend,
+        has_quick,
+        has_friendly,
     ]
     .into_iter()
     .filter(|&v| v)
@@ -1271,56 +1287,64 @@ pub fn classify(
             if popup_words {
                 hit!(Screen::HasConfirm, "btn_confirm + 弹窗按钮词");
             }
-            let not_settings =
-                !is_difficulty_choice(&j, &ws, &lines) && !is_game_settings_dialog(&j);
-            if has_scoreboard(&ws) && not_settings {
-                hit!(Screen::InMatch, "btn_confirm 误检 + 时钟");
+            // ★2026-12-16 20:56 实机回归（abnormal_20261216_205624.png）：
+            // 国际服比赛大厅底栏「B 返回」蓝框或卡面偶发被 YOLO 误检为 btn_confirm；
+            // 无弹窗按钮词且无弹窗黑遮罩时不得抢判 HasConfirm（或被 allow_corner_in_match 误判 InMatch），
+            // 直接交由 Step 28 归为 MatchHub。
+            if !ctx.cn && !has_popup_mask(probe, &t) && is_strong_intl_match_hub(&j, &lines, &ws) {
+                // skip Step 22 entirely so Step 28 classifies as MatchHub
+            } else {
+                let not_settings =
+                    !is_difficulty_choice(&j, &ws, &lines) && !is_game_settings_dialog(&j);
+                if has_scoreboard(&ws) && not_settings {
+                    hit!(Screen::InMatch, "btn_confirm 误检 + 时钟");
+                }
+                // ★2026-12-06 实机（bot-20261206-024649）：进球庆祝 / 回放 / 镜头切换时
+                // 左上比分框会整段漏读（has_scoreboard 失守），只剩 YOLO 那枚 btn_confirm
+                // 和球场草地 —— 于是每一拍都判 HasConfirm，周活动模块接管后每 1.2 秒刷一次
+                // 「弹窗：暂不按键等一拍重判」，比赛内既不按 RT 跳过也不按挂机节奏。
+                //
+                // 用户的原话就是判据：**弹窗只可能出现在屏幕正中心**，背后一定压着铺到
+                // 四边的黑遮罩。实机 56 帧标定（tools/probe_border_dark.py）：比赛画面
+                // 0.00~0.13、菜单/磁贴页 0.19~0.62、户内系统弹窗 0.87~1.00。
+                // 所以「球场 + 没有任何遮罩」一律回 InMatch，绝不进弹窗链。
+                if pitch_like && !has_popup_mask(probe, &t) {
+                    hit!(
+                        Screen::InMatch,
+                        format!(
+                            "btn_confirm 误检 + 球场 + 无弹窗遮罩（{:.2}）",
+                            probe.mask_dark_ratio
+                        )
+                    );
+                }
+                // ★2026-12-06 实机补充：中场/半场数据统计（控球率/射门/射正/犯规/角球）、
+                // 解说入场条（解说/分析）、球员特写与场边 LED 广告牌会挡住草地（pitch_like=false）
+                // 且隐藏比分牌（has_scoreboard=false），但画面依然在比赛上下文内、四边无弹窗黑遮罩、
+                // 也没有任何弹窗按钮词 —— 不能任由 YOLO 的 btn_confirm 误检抢判 HasConfirm。
+                let match_stats = contains(&j, "控球率")
+                    && contains_any(&j, &["射门", "传球", "犯规", "角球", "越位"]);
+                if match_stats && !has_popup_mask(probe, &t) {
+                    hit!(Screen::InMatch, "btn_confirm 误检 + 比赛数据统计页");
+                }
+                // ★2026-12-06 03:43 实机截图回归：比赛内弹出左上角球员特写卡（98 卡）或暗光看台角度时，
+                // 顶部大面积暗看台会同时压低中央草地占比（pitch_ratio < 0.30）、盖住左上时钟、且右上角
+                // 暗看台令 badge_ratio <= 0.06（top_right_has_content = false）。此时画面仍处于比赛上下文
+                // （allow_corner_in_match = true）、没有任何弹窗按钮词、四边也无弹窗黑遮罩（底边是绿草地），
+                // 绝不能因一枚孤立的 YOLO btn_confirm 误检落入 HasConfirm 导致 45 秒页面超时停机。
+                if ctx.allow_corner_in_match
+                    && !has_popup_mask(probe, &t)
+                    && not_settings
+                {
+                    hit!(
+                        Screen::InMatch,
+                        format!(
+                            "btn_confirm 误检 + 比赛上下文无遮罩（{:.2}）",
+                            probe.mask_dark_ratio
+                        )
+                    );
+                }
+                hit!(Screen::HasConfirm, "btn_confirm");
             }
-            // ★2026-12-06 实机（bot-20261206-024649）：进球庆祝 / 回放 / 镜头切换时
-            // 左上比分框会整段漏读（has_scoreboard 失守），只剩 YOLO 那枚 btn_confirm
-            // 和球场草地 —— 于是每一拍都判 HasConfirm，周活动模块接管后每 1.2 秒刷一次
-            // 「弹窗：暂不按键等一拍重判」，比赛内既不按 RT 跳过也不按挂机节奏。
-            //
-            // 用户的原话就是判据：**弹窗只可能出现在屏幕正中心**，背后一定压着铺到
-            // 四边的黑遮罩。实机 56 帧标定（tools/probe_border_dark.py）：比赛画面
-            // 0.00~0.13、菜单/磁贴页 0.19~0.62、户内系统弹窗 0.87~1.00。
-            // 所以「球场 + 没有任何遮罩」一律回 InMatch，绝不进弹窗链。
-            if pitch_like && !has_popup_mask(probe, &t) {
-                hit!(
-                    Screen::InMatch,
-                    format!(
-                        "btn_confirm 误检 + 球场 + 无弹窗遮罩（{:.2}）",
-                        probe.mask_dark_ratio
-                    )
-                );
-            }
-            // ★2026-12-06 实机补充：中场/半场数据统计（控球率/射门/射正/犯规/角球）、
-            // 解说入场条（解说/分析）、球员特写与场边 LED 广告牌会挡住草地（pitch_like=false）
-            // 且隐藏比分牌（has_scoreboard=false），但画面依然在比赛上下文内、四边无弹窗黑遮罩、
-            // 也没有任何弹窗按钮词 —— 不能任由 YOLO 的 btn_confirm 误检抢判 HasConfirm。
-            let match_stats = contains(&j, "控球率")
-                && contains_any(&j, &["射门", "传球", "犯规", "角球", "越位"]);
-            if match_stats && !has_popup_mask(probe, &t) {
-                hit!(Screen::InMatch, "btn_confirm 误检 + 比赛数据统计页");
-            }
-            // ★2026-12-06 03:43 实机截图回归：比赛内弹出左上角球员特写卡（98 卡）或暗光看台角度时，
-            // 顶部大面积暗看台会同时压低中央草地占比（pitch_ratio < 0.30）、盖住左上时钟、且右上角
-            // 暗看台令 badge_ratio <= 0.06（top_right_has_content = false）。此时画面仍处于比赛上下文
-            // （allow_corner_in_match = true）、没有任何弹窗按钮词、四边也无弹窗黑遮罩（底边是绿草地），
-            // 绝不能因一枚孤立的 YOLO btn_confirm 误检落入 HasConfirm 导致 45 秒页面超时停机。
-            if ctx.allow_corner_in_match
-                && !has_popup_mask(probe, &t)
-                && not_settings
-            {
-                hit!(
-                    Screen::InMatch,
-                    format!(
-                        "btn_confirm 误检 + 比赛上下文无遮罩（{:.2}）",
-                        probe.mask_dark_ratio
-                    )
-                );
-            }
-            hit!(Screen::HasConfirm, "btn_confirm");
         }
     }
 
@@ -2733,5 +2757,34 @@ mod tests {
             Thresholds::default(),
         );
         assert_eq!(res.screen, Screen::ItemList, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn intl_match_hub_beats_false_bare_yolo_btn_confirm() {
+        // 2026-12-16 20:56 实机回归（abnormal_20261216_205624.png）：
+        // 国际服比赛大厅（活动 / eFootball™联赛 / 初出茅庐）被 YOLO 误检 btn_confirm=1，
+        // 无弹窗按钮词且无弹窗黑遮罩（遮罩=0.511），必须归为 MatchHub 而非 HasConfirm。
+        let mut p = ProbeInput::default();
+        p.mask_dark_ratio = 0.511;
+        let res = classify(
+            &ocr(vec![
+                w("比赛", 0.08, 0.08),
+                w("活动", 0.18, 0.72),
+                w("eFootball™联赛", 0.48, 0.72),
+                w("初出茅庐", 0.78, 0.72),
+                w("返回", 0.10, 0.92),
+            ]),
+            &p,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext {
+                cn: false,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::MatchHub, "evidence={}", res.evidence);
     }
 }

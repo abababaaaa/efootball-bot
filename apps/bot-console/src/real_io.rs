@@ -69,6 +69,8 @@ pub struct RealIo {
     capture_watch: CaptureWatch,
     force_warp: bool,
     pending_ocr_check: bool,
+    /// 本次 `pending_ocr_check` 至少要消费的 OCR 请求序号（防止发键/黑屏前的旧回包误解锁）。
+    ocr_check_min_seq: u64,
     pad: Box<dyn PadBackend>,
     pacing: HumanPacing,
     /// 按键抬起后再停多久（拟人随机化，基准见 `set_tap_gap_ms`）。
@@ -399,6 +401,7 @@ impl RealIo {
             force_warp,
             capture_watch: Default::default(),
             pending_ocr_check: false,
+            ocr_check_min_seq: 0,
             pad: Box::new(DryRunPad::default()),
             pacing,
             tap_gap_ms: 220,
@@ -904,6 +907,9 @@ impl RealIo {
             && self.last_probe.mask_dark_ratio < 0.45;
         if !in_live_intl_match {
             self.pending_ocr_check = self.vision.is_some();
+            if let Some(v) = self.vision.as_ref() {
+                self.ocr_check_min_seq = v.last_ocr_seq().saturating_add(1);
+            }
         }
         let now = self.now_ms();
         self.action_watch = Some((self.last_dhash, now, None));
@@ -1226,6 +1232,9 @@ impl EngineIo for RealIo {
     fn refresh_navigation(&mut self) {
         self.force_ocr = true;
         self.roi_force_full = true;
+        if let Some(v) = self.vision.as_ref() {
+            self.ocr_check_min_seq = v.last_ocr_seq().saturating_add(1);
+        }
     }
 
     fn observe(&mut self) -> anyhow::Result<Observation> {
@@ -1238,6 +1247,12 @@ impl EngineIo for RealIo {
 
         if self.last_was_black {
             self.match_motion = Default::default();
+            self.last_ocr = Default::default();
+            self.force_ocr = true;
+            self.roi_force_full = true;
+            if let Some(v) = self.vision.as_ref() {
+                self.ocr_check_min_seq = v.last_ocr_seq().saturating_add(1);
+            }
             let screen = if self.black_streak >= 3 {
                 Screen::Loading
             } else {
@@ -1304,16 +1319,20 @@ impl EngineIo for RealIo {
                     sink(if vision.is_ready() { "Info" } else { "Warn" }, &note);
                 }
             }
-            if let Some((words, w, h)) = vision.drain_ocr_full() {
-                if words.is_empty() && self.last_roi != crate::ort_ocr::OcrRoi::Full {
-                    // ROI 里什么都没读到：不下结论，下一发自动回退全图（同一模型，用户无感）。
-                    self.roi_force_full = true;
-                    self.force_ocr = true;
-                } else {
-                    // 0 词也是有效感知结论（如切进过场/纯草地球场），必须更新快照清空旧菜单残留词。
-                    self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
-                    self.ocr_received += 1;
-                    if !self.force_ocr { self.pending_ocr_check = false; }
+            let mut fresh_ocr_ready = false;
+            if let Some((req_seq, words, w, h)) = vision.drain_ocr_full_seq() {
+                if req_seq >= self.ocr_check_min_seq {
+                    if words.is_empty() && self.last_roi != crate::ort_ocr::OcrRoi::Full {
+                        // ROI 里什么都没读到：不下结论，下一发自动回退全图（同一模型，用户无感）。
+                        self.roi_force_full = true;
+                        self.force_ocr = true;
+                    } else {
+                        // 0 词也是有效感知结论（如切进过场/纯草地球场），必须更新快照清空旧菜单残留词。
+                        self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
+                        self.ocr_received += 1;
+                        self.pending_ocr_check = false;
+                        fresh_ocr_ready = true;
+                    }
                 }
             }
             let now_det = self.started.elapsed().as_millis() as u64;
@@ -1375,59 +1394,69 @@ impl EngineIo for RealIo {
                 && self.last_screen == Screen::InMatch
                 && !self.last_center_dialog_panel
                 && self.last_probe.mask_dark_ratio < 0.45;
-            if self.force_ocr || (sample_due && (match_ui_event || (vision_due && gate_open))) {
+            // 本拍若已收割到新鲜 OCR 结果（fresh_ocr_ready），优先用该结果完成本拍 classify_frame
+            // （让 `last_screen` 及时更新，避免动态画面下每拍重新置 pending_ocr_check 形成 45 秒活锁）。
+            if !fresh_ocr_ready && (self.force_ocr || (sample_due && (match_ui_event || (vision_due && gate_open)))) {
                 let was_forced = self.force_ocr;
                 if (was_forced || ui_changed) && !suppress_match_hold {
                     self.pending_ocr_check = true;
                 }
-                // 语义 ROI：只在「同一个弹窗/推进键反复确认」时裁剪；换页（UI 变）一律全图。
-                // 国际服比赛内不做 BottomRightAdvance 裁剪，避免漏看屏幕中央弹窗与顶部终场字样，
-                // 也避免 ROI 读空后再二次回退全图的双倍延迟。
-                let p = self.last_probe;
-                let roi = if self.roi_force_full || ui_changed {
-                    crate::ort_ocr::OcrRoi::Full
-                } else if self.last_screen.is_popup_like() && p.mask_dark_ratio >= 0.55 {
-                    crate::ort_ocr::OcrRoi::PopupCenter
-                } else if self.is_cn && self.last_screen == Screen::InMatch && p.blue_advance_ratio > 0.015 {
-                    crate::ort_ocr::OcrRoi::BottomRightAdvance
-                } else {
-                    crate::ort_ocr::OcrRoi::Full
-                };
-                let up_seq = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| vision.upload_frame(&f.bgra, f.w, f.h));
-                let accepted = up_seq.and_then(|seq| vision.submit_ocr_roi(seq, roi));
-                if !in_steady_match && up_seq.is_some() {
-                    vision.submit_detect_seq(up_seq);
-                }
-                if let Some(request) = accepted {
-                    self.last_vision_submit_ms = Some(now_det);
-                    self.last_submit_dhash = Some(self.last_dhash);
-                    self.force_ocr = false;
-                    self.roi_force_full = false;
-                    self.last_roi = roi;
-                    let result = if (was_forced || ui_changed || match_ui_event || self.last_screen == Screen::InMatch)
-                        && (!in_steady_match || !suppress_match_hold)
-                    {
-                        vision.wait_ocr_full(request, 300)
+                // 仅在无在途请求或已达 15s 替换宽限时才提交；
+                // 在途 Busy 期间不因动态画面 ui_changed 覆写 `force_ocr = true`。
+                if vision.can_submit_ocr() {
+                    // 语义 ROI：只在「同一个弹窗/推进键反复确认」时裁剪；换页（UI 变）一律全图。
+                    // 国际服比赛内不做 BottomRightAdvance 裁剪，避免漏看屏幕中央弹窗与顶部终场字样，
+                    // 也避免 ROI 读空后再二次回退全图的双倍延迟。
+                    let p = self.last_probe;
+                    let roi = if self.roi_force_full || ui_changed {
+                        crate::ort_ocr::OcrRoi::Full
+                    } else if self.last_screen.is_popup_like() && p.mask_dark_ratio >= 0.55 {
+                        crate::ort_ocr::OcrRoi::PopupCenter
+                    } else if self.is_cn && self.last_screen == Screen::InMatch && p.blue_advance_ratio > 0.015 {
+                        crate::ort_ocr::OcrRoi::BottomRightAdvance
                     } else {
-                        None
+                        crate::ort_ocr::OcrRoi::Full
                     };
-                    if let Some((words, w, h)) = result {
-                        if words.is_empty() && roi != crate::ort_ocr::OcrRoi::Full {
-                            self.roi_force_full = true;
-                            self.force_ocr = true;
-                        } else {
-                            self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
-                            self.ocr_received += 1;
-                            self.pending_ocr_check = false;
-                        }
+                    let up_seq = self
+                        .last_frame
+                        .as_ref()
+                        .and_then(|f| vision.upload_frame(&f.bgra, f.w, f.h));
+                    let accepted = up_seq.and_then(|seq| vision.submit_ocr_roi(seq, roi));
+                    if !in_steady_match && up_seq.is_some() {
+                        vision.submit_detect_seq(up_seq);
                     }
-                } else {
-                    // 上传失败或上一发仍在推理。即使下一拍是静帧也要重试，
-                    // 并保留上次提交的 ROI，以便正确解析尚未返回的结果。
-                    self.force_ocr = true;
+                    if let Some(request) = accepted {
+                        self.last_vision_submit_ms = Some(now_det);
+                        self.last_submit_dhash = Some(self.last_dhash);
+                        self.force_ocr = false;
+                        self.roi_force_full = false;
+                        self.last_roi = roi;
+                        if self.pending_ocr_check {
+                            self.ocr_check_min_seq = self.ocr_check_min_seq.max(request);
+                        }
+                        let result = if (was_forced || ui_changed || match_ui_event || self.last_screen == Screen::InMatch)
+                            && (!in_steady_match || !suppress_match_hold)
+                        {
+                            vision.wait_ocr_full_seq(request, 300)
+                        } else {
+                            None
+                        };
+                        if let Some((res_seq, words, w, h)) = result {
+                            if res_seq >= self.ocr_check_min_seq {
+                                if words.is_empty() && roi != crate::ort_ocr::OcrRoi::Full {
+                                    self.roi_force_full = true;
+                                    self.force_ocr = true;
+                                } else {
+                                    self.last_ocr = crate::vision_client::to_snapshot_sized(&words, w, h);
+                                    self.ocr_received += 1;
+                                    self.pending_ocr_check = false;
+                                }
+                            }
+                        }
+                    } else if up_seq.is_none() || was_forced {
+                        // 上传失败或显式强制重读未提交：保留重试意图。
+                        self.force_ocr = true;
+                    }
                 }
             }
             // 同帧 OCR 等待期间已经完成的检测必须在本拍使用，避免多等一个菜单节拍。
@@ -1727,6 +1756,23 @@ impl EngineIo for RealIo {
             .map_err(|e| anyhow::anyhow!("发后台键盘失败：{e}"))?;
 
         // 同上：不逐次打点，模块层已经记了「按了什么键、为什么」。
+        Ok(())
+    }
+
+    fn scroll_norm(&mut self, x: f64, y: f64, delta: i32) -> anyhow::Result<()> {
+        self.arm_action_watch();
+        let Some(mouse) = self.mouse.as_mut() else {
+            anyhow::bail!("没有游戏窗口句柄，无法发滚轮（演练模式只支持手柄动作）");
+        };
+        mouse
+            .scroll_norm(x, y, delta)
+            .map_err(|e| anyhow::anyhow!("发鼠标滚轮失败：{e}"))?;
+        Ok(())
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> anyhow::Result<()> {
+        bot_sys::giftcodes::set_clipboard_text(text)
+            .map_err(|e| anyhow::anyhow!("写剪贴板失败：{e}"))?;
         Ok(())
     }
 
@@ -2548,7 +2594,7 @@ mod tests {
                 let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
                 let (words, _, _) = client.wait_ocr_full(id, 5000).expect("OCR 超时");
                 let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
-                let (screen, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+                let (screen, _, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
                     Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
                     &super::ProbeThresholds::default());
                 if screen == bot_engine::Screen::Unknown {
@@ -2641,10 +2687,10 @@ mod tests {
             };
             let mut dets = crate::vision_client::to_det_counts(&boxes);
             dets.center_dialog_panel |= p.has_center_dialog_panel;
-            let (cold, cold_evidence) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            let (cold, cold_evidence, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
                 dets, bot_engine::ClassifyContext { cn: true, allow_corner_in_match: false, ..Default::default() },
                 &super::ProbeThresholds::default());
-            let (screen, evidence) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            let (screen, evidence, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
                 dets, bot_engine::ClassifyContext { cn: true, ..Default::default() },
                 &super::ProbeThresholds::default());
             let frame = Some((pixels.as_slice(), w, h));
@@ -2709,7 +2755,7 @@ mod tests {
         let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
         let ocr = crate::brain_adapter::snapshot_to_ocr(&snap);
         let (p, light, _) = bot_vision::probe_all_with_dhash(&pixels, w, h);
-        let (screen, evidence) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+        let (screen, evidence, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
             Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
             &super::ProbeThresholds::default());
         let tab = bot_modules::cn_weekly_brain::classify_with_frame(&ocr, Some((&pixels, w, h)));
@@ -2759,7 +2805,7 @@ mod tests {
             let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
             let ocr = crate::brain_adapter::snapshot_to_ocr(&snap);
             let (p, light, _) = bot_vision::probe_all_with_dhash(&pixels, w, h);
-            let (screen, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            let (screen, _, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
                 Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
                 &super::ProbeThresholds::default());
             let frame = Some((&pixels[..], w, h));
@@ -2871,7 +2917,7 @@ mod tests {
             mean_luma: 0.1,
             ..Default::default()
         };
-        let (sc, _) = classify_frame(
+        let (sc, _, _) = classify_frame(
             &OcrSnapshot::default(),
             &p,
             DetCounts::default(),
@@ -2893,7 +2939,7 @@ mod tests {
             ..Default::default()
         };
         let ocr = snap(&[("获得经验值加成", 0.5, 0.4), ("前往比赛", 0.8, 0.85)]);
-        let (sc, _) = classify_frame(
+        let (sc, _, _) = classify_frame(
             &ocr,
             &p,
             DetCounts::default(),
@@ -2912,7 +2958,7 @@ mod tests {
             dark_pitch_ratio: 0.9904,
             ..Default::default()
         };
-        let (sc, _) = classify_frame(
+        let (sc, _, _) = classify_frame(
             &snap(&[("我的联赛", 0.5, 0.2)]),
             &p,
             DetCounts::default(),
@@ -2931,7 +2977,7 @@ mod tests {
             dark_pitch_ratio: 0.98,
             ..Default::default()
         };
-        let (sc, _) = classify_frame(
+        let (sc, _, _) = classify_frame(
             &snap(&[("跳过", 0.85, 0.90)]),
             &p,
             DetCounts::default(),
@@ -2948,7 +2994,7 @@ mod tests {
             mean_luma: 0.2,
             ..Default::default()
         };
-        let (sc_diff, _) = classify_frame(
+        let (sc_diff, _, _) = classify_frame(
             &snap(&[("选择赛事等级", 0.5, 0.10), ("前往比赛", 0.8, 0.85)]),
             &p,
             DetCounts::default(),
@@ -2957,7 +3003,7 @@ mod tests {
         );
         assert_eq!(sc_diff, Screen::DifficultyPage);
 
-        let (sc_key, _) = classify_frame(
+        let (sc_key, _, _) = classify_frame(
             &snap(&[("关键比赛", 0.5, 0.35), ("OK", 0.5, 0.62)]),
             &p,
             DetCounts::default(),
@@ -2974,7 +3020,7 @@ mod tests {
             mean_luma: 0.2,
             ..Default::default()
         };
-        let (sc_items, _) = classify_frame(
+        let (sc_items, _, _) = classify_frame(
             &snap(&[("经验值", 0.3, 0.4)]),
             &p,
             DetCounts {
@@ -2996,7 +3042,7 @@ mod tests {
             pitch_ratio: 0.50,
             ..Default::default()
         };
-        let (sc, _) = classify_frame(
+        let (sc, _, _) = classify_frame(
             &snap(&[("比赛结束", 0.5, 0.30)]),
             &p,
             DetCounts::default(),
@@ -3014,7 +3060,7 @@ mod tests {
             mostly_light: true,
             ..Default::default()
         };
-        let (_, ev) = classify_frame(
+        let (_, ev, _) = classify_frame(
             &snap(&[("说明", 0.5, 0.1), ("积分", 0.5, 0.2), ("前往比赛", 0.5, 0.3), ("规则", 0.5, 0.4), ("赛季", 0.5, 0.5)]),
             &p,
             DetCounts::default(),

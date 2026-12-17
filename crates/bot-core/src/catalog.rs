@@ -13,6 +13,7 @@ pub mod ids {
     pub const CN_DAILY: &str = "cndaily";
     pub const CN_WEEKLY: &str = "cnweekly";
     pub const CN_MY_LEAGUE: &str = "cnmyleague";
+    pub const CN_GIFT_CODE: &str = "cngiftcode";
     pub const CN_PRE_MATCH: &str = "cnprematch";
 }
 
@@ -108,6 +109,15 @@ const REGISTRY: &[BotModule] = &[
         "难度页、开赛、跳过比赛与满级换人",
         true,
     ),
+    BotModule::new(
+        ids::CN_GIFT_CODE,
+        ServerRegion::Cn,
+        ModuleKind::Scenario,
+        "礼包码",
+        "从礼包码库按日期可视化勾选并自动兑换",
+        false,
+    )
+    .with_mouse(),
     BotModule::new(
         ids::CN_PRE_MATCH,
         ServerRegion::Cn,

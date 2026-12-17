@@ -506,6 +506,19 @@ impl Default for CnWeeklyConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CnGiftCodeConfig {
+    /// 用户当前在礼包码库中勾选待兑换的礼包码列表。
+    pub SelectedCodes: Vec<String>,
+    /// 用户在本机手动补充的自定义礼包码列表。
+    pub CustomCodes: Vec<String>,
+    /// 已在本机兑换过（成功或提示已使用）的礼包码记录，仅用于界面标记和「全选未领」。
+    pub RedeemedCodes: Vec<String>,
+    /// 可选自定义礼包码库 URL（留空则走内置 R2 主源 + GitHub 兜底）。
+    pub RemoteUrl: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GamePathsConfig {
@@ -634,6 +647,7 @@ pub struct AppConfig {
     pub StudTraining: StudTrainingConfig,
     pub CnWeekly: CnWeeklyConfig,
     pub CnMyLeague: MyLeagueConfig,
+    pub CnGiftCode: CnGiftCodeConfig,
     pub GamePaths: GamePathsConfig,
     pub BackgroundParking: BackgroundParkingConfig,
     pub DryRun: bool,
@@ -673,6 +687,7 @@ impl Default for AppConfig {
             StudTraining: StudTrainingConfig::default(),
             CnWeekly: CnWeeklyConfig::default(),
             CnMyLeague: MyLeagueConfig::default(),
+            CnGiftCode: CnGiftCodeConfig::default(),
             GamePaths: GamePathsConfig::default(),
             BackgroundParking: BackgroundParkingConfig::default(),
             DryRun: false,

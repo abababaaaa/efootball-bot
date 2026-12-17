@@ -429,6 +429,14 @@ struct ConsoleApp {
     kernel_tx: std::sync::mpsc::Sender<String>,
     kernel_rx: std::sync::mpsc::Receiver<String>,
 
+    /// 国服礼包码库快照、拉取状态与后台通道。
+    gift_codes_lib: bot_sys::giftcodes::GiftCodeLibrary,
+    gift_codes_busy: bool,
+    gift_codes_loaded: bool,
+    gift_codes_status: String,
+    gift_codes_tx: std::sync::mpsc::Sender<Result<bot_sys::giftcodes::FetchResult, String>>,
+    gift_codes_rx: std::sync::mpsc::Receiver<Result<bot_sys::giftcodes::FetchResult, String>>,
+
     /// 运行日志写盘器（`logs\bot-YYYYMMDD-HHmmss-PID.yml`，格式与正式版逐字一致）。
     ///
     /// 为什么要有：界面那 200 行滚动日志一关程序就没了。用户报「跑了一夜出问题」
@@ -646,6 +654,15 @@ impl ConsoleApp {
         let (net_tx, net_rx) = std::sync::mpsc::channel();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let (kernel_tx, kernel_rx) = std::sync::mpsc::channel();
+        let (gift_codes_tx, gift_codes_rx) = std::sync::mpsc::channel();
+        let gift_cache_path = exe_dir.join("data-beta").join("gift-codes-cache.json");
+        let initial_gift_lib = bot_sys::giftcodes::load_local_library(&gift_cache_path)
+            .or_else(|_| {
+                bot_sys::giftcodes::load_local_library(std::path::Path::new(
+                    bot_sys::giftcodes::GIFT_CODES_FILENAME,
+                ))
+            })
+            .unwrap_or_default();
         let (ingame_tx, ingame_rx) = std::sync::mpsc::channel();
         let (route_tx, route_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
@@ -773,6 +790,12 @@ impl ConsoleApp {
             kernel_status: String::new(),
             kernel_tx,
             kernel_rx,
+            gift_codes_lib: initial_gift_lib,
+            gift_codes_busy: false,
+            gift_codes_loaded: false,
+            gift_codes_status: "点击「刷新礼包码库」同步云端最新礼包码".to_string(),
+            gift_codes_tx,
+            gift_codes_rx,
             filelog,
             log_files: Vec::new(),
             log_sel: 0,
@@ -1181,6 +1204,9 @@ impl ConsoleApp {
         let mut changed = false;
 
         for line in self.engine.drain_log() {
+            if let Some(code) = extract_redeemed_gift_code(&line) {
+                self.mark_gift_code_redeemed(&code, cx);
+            }
             self.log(line);
             changed = true;
         }
@@ -1213,6 +1239,38 @@ impl ConsoleApp {
                 self.log(self.kernel_status.clone());
             }
             changed = true;
+        }
+
+        // 国服礼包码库后台拉取结果
+        while let Ok(res) = self.gift_codes_rx.try_recv() {
+            self.gift_codes_busy = false;
+            self.gift_codes_loaded = true;
+            match res {
+                Ok(fetched) => {
+                    let count = fetched.library.codes.len();
+                    let updated = if fetched.library.updated_at.is_empty() {
+                        "未知日期".to_string()
+                    } else {
+                        fetched.library.updated_at.clone()
+                    };
+                    self.gift_codes_lib = fetched.library;
+                    self.gift_codes_status = if fetched.from_cache {
+                        format!("{}（共 {} 个，更新于 {}）", fetched.source, count, updated)
+                    } else {
+                        format!("已同步 {}（共 {} 个，更新于 {}）", fetched.source, count, updated)
+                    };
+                }
+                Err(err) => {
+                    self.gift_codes_status = format!("同步失败：{err}");
+                }
+            }
+            changed = true;
+        }
+        if self.selected_module.as_ref() == bot_core::catalog::ids::CN_GIFT_CODE
+            && !self.gift_codes_loaded
+            && !self.gift_codes_busy
+        {
+            self.refresh_gift_codes(cx);
         }
 
         if std::mem::take(&mut self.startup_check) && self.cfg(cx).Update.CheckOnStartup {
@@ -1670,6 +1728,20 @@ fn format_region_list(regions: &[ServerRegion]) -> String {
         }
     }
     names.join(" / ")
+}
+
+fn extract_redeemed_gift_code(line: &str) -> Option<String> {
+    let tag = "[GIFT_CODE_DONE:";
+    let start = line.find(tag)? + tag.len();
+    let rest = &line[start..];
+    let end = rest.find(']')?;
+    let payload = &rest[..end];
+    let (code, status) = payload.rsplit_once(':')?;
+    if status == "MARK_REDEEMED" && !code.trim().is_empty() {
+        Some(code.trim().to_string())
+    } else {
+        None
+    }
 }
 
 /// 根据目标目录里实际存在的游戏 exe 决定 `TargetProcess`（杜绝切错服签导致写错 TargetId）。
@@ -2992,6 +3064,180 @@ impl ConsoleApp {
         self.net_selected = None;
         self.log(format!("[Info] 已移除监测目标：{name}"));
         cx.notify();
+    }
+
+    // --------------------------------------------------------------- 国服礼包码库
+
+    /// 合并云端礼包码库与用户手动添加的礼包码（按礼包码大小写不敏感去重）。
+    pub(crate) fn gift_code_all_entries(&self, cx: &App) -> Vec<bot_sys::giftcodes::GiftCodeEntry> {
+        let cfg = self.cfg(cx);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in &self.gift_codes_lib.codes {
+            let key = item.code.trim().to_ascii_uppercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(item.clone());
+        }
+        for raw in &cfg.CnGiftCode.CustomCodes {
+            let c = raw.trim();
+            let key = c.to_ascii_uppercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(bot_sys::giftcodes::GiftCodeEntry {
+                date: "手动添加".to_string(),
+                code: c.to_string(),
+                note: "本机手动补充".to_string(),
+            });
+        }
+        out
+    }
+
+    /// 后台刷新云端礼包码库（主源 R2 → GitHub Raw/镜像 → 本地缓存）。
+    pub(crate) fn refresh_gift_codes(&mut self, cx: &mut Context<Self>) {
+        if self.gift_codes_busy {
+            return;
+        }
+        self.gift_codes_busy = true;
+        self.gift_codes_status = "正在同步礼包码库…".to_string();
+        let remote_url = self.cfg(cx).CnGiftCode.RemoteUrl.clone();
+        let cache_path = self.exe_dir.join("data-beta").join("gift-codes-cache.json");
+        let tx = self.gift_codes_tx.clone();
+        std::thread::spawn(move || {
+            let res = bot_sys::giftcodes::fetch_library(&remote_url, Some(&cache_path));
+            let _ = tx.send(res);
+        });
+        cx.notify();
+    }
+
+    /// 勾选或取消勾选某条礼包码。
+    pub(crate) fn toggle_gift_code(&mut self, code: String, cx: &mut Context<Self>) {
+        let clean = code.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.settings.update(cx, |s, cx| {
+            let list = &mut s.cfg.CnGiftCode.SelectedCodes;
+            if let Some(pos) = list.iter().position(|x| x.eq_ignore_ascii_case(&clean)) {
+                list.remove(pos);
+            } else {
+                list.push(clean.clone());
+            }
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    /// 快捷按钮：「全选未领」。
+    pub(crate) fn select_gift_codes_unredeemed(&mut self, cx: &mut Context<Self>) {
+        let entries = self.gift_code_all_entries(cx);
+        self.settings.update(cx, |s, cx| {
+            let redeemed: std::collections::HashSet<String> = s
+                .cfg
+                .CnGiftCode
+                .RedeemedCodes
+                .iter()
+                .map(|x| x.trim().to_ascii_uppercase())
+                .collect();
+            s.cfg.CnGiftCode.SelectedCodes = entries
+                .iter()
+                .filter(|e| !redeemed.contains(&e.code.to_ascii_uppercase()))
+                .map(|e| e.code.clone())
+                .collect();
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    /// 快捷按钮：「全选」。
+    pub(crate) fn select_gift_codes_all(&mut self, cx: &mut Context<Self>) {
+        let entries = self.gift_code_all_entries(cx);
+        self.settings.update(cx, |s, cx| {
+            s.cfg.CnGiftCode.SelectedCodes = entries.iter().map(|e| e.code.clone()).collect();
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    /// 快捷按钮：「清空」。
+    pub(crate) fn clear_gift_codes_selection(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, cx| {
+            s.cfg.CnGiftCode.SelectedCodes.clear();
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
+        cx.notify();
+    }
+
+    /// 手动添加一个临时礼包码并自动勾选。
+    pub(crate) fn add_manual_gift_code(&mut self, cx: &mut Context<Self>) {
+        let raw = self.ui_text_of("CnGiftCode.ManualCode", "").trim().to_string();
+        if raw.is_empty() {
+            self.log("[Warn] 添加礼包码：请先输入礼包码内容");
+            cx.notify();
+            return;
+        }
+        self.settings.update(cx, |s, cx| {
+            if !s
+                .cfg
+                .CnGiftCode
+                .CustomCodes
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&raw))
+            {
+                s.cfg.CnGiftCode.CustomCodes.insert(0, raw.clone());
+            }
+            if !s
+                .cfg
+                .CnGiftCode
+                .SelectedCodes
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&raw))
+            {
+                s.cfg.CnGiftCode.SelectedCodes.push(raw.clone());
+            }
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
+        self.set_ui_text("CnGiftCode.ManualCode", String::new(), cx);
+        self.log(format!("[Info] 已添加并勾选礼包码：{raw}"));
+        cx.notify();
+    }
+
+    /// 运行日志上报兑换成功/已使用时，自动写入「已领」并从待兑换勾选队列移除。
+    fn mark_gift_code_redeemed(&mut self, code: &str, cx: &mut Context<Self>) {
+        let clean = code.trim();
+        if clean.is_empty() {
+            return;
+        }
+        self.settings.update(cx, |s, cx| {
+            if !s
+                .cfg
+                .CnGiftCode
+                .RedeemedCodes
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(clean))
+            {
+                s.cfg.CnGiftCode.RedeemedCodes.push(clean.to_string());
+            }
+            s.cfg
+                .CnGiftCode
+                .SelectedCodes
+                .retain(|x| !x.eq_ignore_ascii_case(clean));
+            s.dirty = true;
+            cx.notify();
+        });
+        self.persist_config(cx);
     }
 
     /// 点表格某行：选中（正式版同一行为）。
@@ -4701,6 +4947,220 @@ pub fn default_on(key: &str) -> bool {
                             ),
                     );
             }
+            bot_core::catalog::ids::CN_GIFT_CODE => {
+                let entries = self.gift_code_all_entries(cx);
+                let selected_set: std::collections::HashSet<String> = cfg
+                    .CnGiftCode
+                    .SelectedCodes
+                    .iter()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .collect();
+                let redeemed_set: std::collections::HashSet<String> = cfg
+                    .CnGiftCode
+                    .RedeemedCodes
+                    .iter()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .collect();
+
+                let mut list_box = v_flex()
+                    .id("cn-giftcode-list")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(ui::c(ui::FIELD_BG))
+                    .border_1()
+                    .border_color(ui::c(ui::BORDER_CARD));
+
+                if entries.is_empty() {
+                    list_box = list_box.child(
+                        div()
+                            .py(px(14.0))
+                            .text_xs()
+                            .text_color(ui::c(ui::TEXT_MUTED))
+                            .child("礼包码库暂无条目，可点「刷新礼包码库」或在下方手动添加。"),
+                    );
+                } else {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let key_upper = entry.code.to_ascii_uppercase();
+                        let is_selected = selected_set.contains(&key_upper);
+                        let is_redeemed = redeemed_set.contains(&key_upper);
+                        let code_for_click = entry.code.clone();
+                        let date_label = if entry.date.is_empty() {
+                            "未标日期".to_string()
+                        } else {
+                            entry.date.clone()
+                        };
+
+                        let row = h_flex()
+                            .id(SharedString::from(format!("giftcode-row-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .gap(px(10.0))
+                            .items_center()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if is_selected {
+                                ui::c(ui::ACCENT)
+                            } else {
+                                ui::c(ui::BORDER_CARD)
+                            })
+                            .bg(if is_selected {
+                                ui::c(ui::BG_APP)
+                            } else {
+                                ui::c(ui::BG_CARD)
+                            })
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                me.toggle_gift_code(code_for_click.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        ui::c(ui::ACCENT)
+                                    } else {
+                                        ui::c(ui::BORDER_CARD)
+                                    })
+                                    .bg(if is_selected {
+                                        ui::c(ui::ACCENT)
+                                    } else {
+                                        ui::c(ui::FIELD_BG)
+                                    })
+                                    .text_xs()
+                                    .text_color(ui::c(ui::TEXT))
+                                    .child(if is_selected { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(ui::c(ui::FIELD_BG))
+                                    .text_xs()
+                                    .text_color(ui::c(ui::TEXT_MUTED))
+                                    .flex_shrink_0()
+                                    .child(date_label),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::c(ui::TEXT))
+                                    .flex_shrink_0()
+                                    .child(entry.code.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(ui::c(ui::TEXT_MUTED))
+                                    .truncate()
+                                    .child(entry.note.clone()),
+                            )
+                            .when(is_redeemed, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(ui::c(ui::FIELD_BG))
+                                        .text_xs()
+                                        .text_color(ui::c(ui::GREEN))
+                                        .flex_shrink_0()
+                                        .child("已领"),
+                                )
+                            });
+                        list_box = list_box.child(row);
+                    }
+                }
+
+                let refresh_label = if self.gift_codes_busy {
+                    "同步中…"
+                } else {
+                    "刷新礼包码库"
+                };
+
+                body = body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .items_center()
+                            .child(ui::clickable(
+                                ui::btn_sm_outline(refresh_label),
+                                "giftcode-refresh",
+                                cx,
+                                |me, cx| me.refresh_gift_codes(cx),
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("全选未领"),
+                                "giftcode-sel-unredeemed",
+                                cx,
+                                |me, cx| me.select_gift_codes_unredeemed(cx),
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("全选"),
+                                "giftcode-sel-all",
+                                cx,
+                                |me, cx| me.select_gift_codes_all(cx),
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("清空"),
+                                "giftcode-sel-clear",
+                                cx,
+                                |me, cx| me.clear_gift_codes_selection(cx),
+                            ))
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_xs()
+                                    .text_color(ui::c(ui::TEXT_MUTED))
+                                    .child(format!(
+                                        "已选 {} / 共 {} · {}",
+                                        cfg.CnGiftCode.SelectedCodes.len(),
+                                        entries.len(),
+                                        self.gift_codes_status
+                                    )),
+                            ),
+                    )
+                    .child(div().h(px(8.0)).flex_shrink_0())
+                    .child(list_box)
+                    .child(div().h(px(8.0)).flex_shrink_0())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(self.text_input("CnGiftCode.ManualCode", None))
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("添加并勾选"),
+                                "giftcode-add-manual",
+                                cx,
+                                |me, cx| me.add_manual_gift_code(cx),
+                            )),
+                    )
+                    .child(div().h(px(6.0)).flex_shrink_0())
+                    .child(tip_plain(
+                        "流程：推荐页下排「设置」→ 翻找「礼包码」进入 → 写剪贴板后按手柄 Y 粘贴并点「确认」，逐个兑换完自动停。",
+                    ));
+            }
             bot_core::catalog::ids::INTL_PRE_MATCH | bot_core::catalog::ids::CN_PRE_MATCH => {
                 body = body
                     .child(tip_plain("调用游戏自带的赛前设置工具，把难度、镜头、手柄布局一次配好。"))
@@ -4775,6 +5235,11 @@ pub fn default_on(key: &str) -> bool {
                 } else {
                     format!("{}场", cfg.CnMyLeague.StopAfterMatches)
                 }
+            ),
+            bot_core::catalog::ids::CN_GIFT_CODE => format!(
+                "已勾选 {} 个 · 库共 {} 个",
+                cfg.CnGiftCode.SelectedCodes.len(),
+                self.gift_code_all_entries(cx).len()
             ),
             _ => "本模块专属参数".to_string(),
         }
@@ -7540,6 +8005,25 @@ fn main() {
     // panic / 强杀之后共享内存里 `PAD_FLAG_ACTIVE` 可能还挂着，这里复位一次，
     // 让「接管中」灯不会在软件已经起来的时候还亮着。
     let _ = bot_input::proxy::clear_takeover_default();
+    // 后台静默清理旧版 C# 残留的登录计划任务与 `.vbs` 垫片（不阻塞首屏启动）。
+    let _ = std::thread::Builder::new()
+        .name("legacy-cleanup".into())
+        .spawn(|| {
+            let report = bot_sys::legacy::cleanup_legacy_artifacts();
+            if !report.deleted_tasks.is_empty() {
+                eprintln!(
+                    "[cleanup] 已清理旧版 C# 残留计划任务：{}",
+                    report.deleted_tasks.join(", ")
+                );
+            }
+            if !report.deleted_files.is_empty() || report.removed_dir {
+                eprintln!(
+                    "[cleanup] 已清理旧版 C# 残留脚本：{}（空目录已删除={}）",
+                    report.deleted_files.join(", "),
+                    report.removed_dir
+                );
+            }
+        });
 
     let app = gpui::application().with_assets(gpui::assets::AllAssets);
 

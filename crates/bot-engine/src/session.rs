@@ -187,6 +187,8 @@ pub struct Session {
     /// 启动时由 `start()` 记下；模块返回 `Done` 时引擎读它决定是「切换模块继续跑」
     /// 还是「停会话」。为空 = 直接停。
     handoff_to: Option<String>,
+    /// 上一次「进入当前页面」的时刻（绝对总上限基准，防止页内死循环永久不超时）。
+    page_entered_ms: u64,
     /// 本模块自己的场次基线（正式版 `_matchBaseline`）。
     ///
     /// 接力之后「本模块的停止条件」必须从 0 数起，否则周活动设「3 场后停」
@@ -213,6 +215,7 @@ impl Session {
             key_matches: 0,
             last_action: ActionKind::None,
             last_change_ms: 0,
+            page_entered_ms: 0,
             match_entered_ms: None,
             match_voided: false,
             void_escape_ms: None,
@@ -285,6 +288,7 @@ impl Session {
         self.key_matches = 0;
         self.last_action = ActionKind::None;
         self.last_change_ms = 0;
+        self.page_entered_ms = 0;
         self.match_entered_ms = None;
         self.match_voided = false;
         self.void_escape_ms = None;
@@ -476,6 +480,16 @@ impl Session {
         }
     }
 
+    /// 页内发生真实进展（如物品列表滚到新行、面板文字签名变化）时刷新无进度计时。
+    ///
+    /// 注意：只刷新 `last_change_ms`（无进度超时基准），不刷新 `page_entered_ms`
+    /// （单页硬上限基准 = `page_timeout_s * 3`），防止页内来回抖动导致永久不超时。
+    pub fn note_in_page_progress(&mut self, now_ms: u64) {
+        if self.phase == SessionPhase::Running && self.last_change_ms > 0 {
+            self.last_change_ms = now_ms;
+        }
+    }
+
     /// 页面超时 / 比赛超时。`now_ms` 由 IO 提供。
     ///
     /// 超时基准的语义是「**界面最后一次变化**的时刻」，不是「本轮观察」的时刻：
@@ -489,6 +503,7 @@ impl Session {
         // 界面刚变化：重置页面超时基准；进出比赛时记录比赛起点
         if self.streak <= 1 {
             self.last_change_ms = now_ms;
+            self.page_entered_ms = now_ms;
         }
         if self.in_match && self.match_entered_ms.is_none() && !self.match_voided {
             self.match_entered_ms = Some(now_ms);
@@ -525,9 +540,18 @@ impl Session {
                 Screen::InMatch | Screen::HasConfirm | Screen::Unknown | Screen::Loading
             );
         let page_limit = limit_s.saturating_mul(1000);
+        // 普通菜单页即使有页内滚动/焦点推进，也受 3 倍硬上限保护，防止页内死循环永久空转。
+        let hard_limit = if self.last_screen == Screen::Loading {
+            page_limit
+        } else {
+            page_limit.saturating_mul(3)
+        };
+        let idle_exceeded = self.last_change_ms > 0
+            && now_ms.saturating_sub(self.last_change_ms) > page_limit;
+        let hard_exceeded = self.page_entered_ms > 0
+            && now_ms.saturating_sub(self.page_entered_ms) > hard_limit;
         if page_limit > 0
-            && self.last_change_ms > 0
-            && now_ms.saturating_sub(self.last_change_ms) > page_limit
+            && (idle_exceeded || hard_exceeded)
             && !self.in_match
             && !in_active_match_transient
         {
@@ -666,6 +690,7 @@ impl Session {
         self.in_match = false;
         self.last_action = ActionKind::None;
         self.last_change_ms = 0;
+        self.page_entered_ms = 0;
         self.match_entered_ms = None;
         // 接力 ≈ 换一套菜单流程：上一个模块的「本场已作废」不能带到新模块，
         // 否则新模块会永久丢掉比赛计时保护。
@@ -1019,6 +1044,41 @@ mod tests {
         assert!(
             s.check_timeout(&cfg, 60_000).is_none(),
             "活跃比赛期间的 HasConfirm 误判不能触发 45s 致命页面超时"
+        );
+    }
+
+    #[test]
+    fn in_page_progress_extends_idle_timeout_until_hard_cap() {
+        let mut s = Session::new();
+        let cfg = EngineConfig {
+            page_timeout_s: 45,
+            ..EngineConfig::default()
+        };
+        s.start("intl", None).unwrap();
+        s.observe_at(&obs(Screen::ItemList), 1_000);
+        assert!(s.check_timeout(&cfg, 1_000).is_none());
+
+        // 慢机逐行扫描：每 25 秒有真实页内进展，80 秒内不触发 45 秒无进度超时
+        s.observe_at(&obs(Screen::ItemList), 26_000);
+        s.note_in_page_progress(26_000);
+        assert!(s.check_timeout(&cfg, 26_000).is_none());
+
+        s.observe_at(&obs(Screen::ItemList), 55_000);
+        s.note_in_page_progress(55_000);
+        assert!(s.check_timeout(&cfg, 55_000).is_none());
+
+        s.observe_at(&obs(Screen::ItemList), 80_000);
+        assert!(
+            s.check_timeout(&cfg, 80_000).is_none(),
+            "距离上次页内进展仅 25 秒，不应触发 45 秒页面超时"
+        );
+
+        // 超过 3 倍硬上限（135 秒）即使不断有页内变动也必须停机防死循环
+        s.note_in_page_progress(120_000);
+        s.observe_at(&obs(Screen::ItemList), 137_000);
+        assert!(
+            matches!(s.check_timeout(&cfg, 137_000), Some(TimeoutKind::Page { .. })),
+            "超过 3 倍页内硬上限必须超时"
         );
     }
 }

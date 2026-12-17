@@ -237,6 +237,46 @@ impl BackgroundMouse {
         }
     }
 
+    /// 后台滚轮滚动（`delta < 0` 向下滚，`delta > 0` 向上滚，单位为滚轮格数）。
+    pub fn scroll_norm(&mut self, nx: f64, ny: f64, delta: i32) -> Result<(), String> {
+        if self.hwnd == 0 {
+            return Err("没有游戏窗口句柄".to_string());
+        }
+        if unsafe { win::IsWindow(self.hwnd) } == 0 {
+            return Err("游戏窗口句柄已失效".to_string());
+        }
+        let size = self
+            .client_size()
+            .ok_or_else(|| "拿不到游戏客户区尺寸（窗口可能已关闭）".to_string())?;
+        let cx = clamp_px(nx, size.w);
+        let cy = clamp_px(ny, size.h);
+        // 先把后台指针移到列表区域，让 UE Slate 识别滚动目标控件。
+        let _ = unsafe { win::PostMessageW(self.hwnd, win::WM_MOUSEMOVE, 0, win::lparam(cx, cy)) };
+        self.remember_pointer(cx, cy);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // WM_MOUSEWHEEL 的 lParam 要求是屏幕坐标（与 WM_LBUTTONDOWN 的客户区坐标不同）。
+        let mut pt = win::Point { x: cx, y: cy };
+        unsafe { win::ClientToScreen(self.hwnd, &mut pt) };
+        let steps = delta.abs().clamp(1, 10);
+        let sign: i16 = if delta < 0 { -120 } else { 120 };
+        let wparam = ((sign as u16 as usize) << 16) as usize;
+        let lparam = win::lparam(pt.x, pt.y);
+        for i in 0..steps {
+            let ok = unsafe { win::PostMessageW(self.hwnd, win::WM_MOUSEWHEEL, wparam, lparam) };
+            if ok == 0 {
+                return Err(format!(
+                    "PostMessage(WM_MOUSEWHEEL) 失败（{}）",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if i + 1 < steps {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        Ok(())
+    }
+
     /// 后台点一下：只投窗口消息，不动光标、不抢前台。
     ///
     /// 这是**默认路径**。窗口被「后台停靠」移到所有显示器之外时，这条路径
@@ -575,10 +615,11 @@ mod win {
     pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
     pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 
-    /// 后台消息：鼠标移动 / 左键按下 / 左键抬起。
+    /// 后台消息：鼠标移动 / 左键按下 / 左键抬起 / 滚轮。
     pub const WM_MOUSEMOVE: u32 = 0x0200;
     pub const WM_LBUTTONDOWN: u32 = 0x0201;
     pub const WM_LBUTTONUP: u32 = 0x0202;
+    pub const WM_MOUSEWHEEL: u32 = 0x020A;
     /// 左键按下时的 `wParam`（`MK_LBUTTON`）。
     pub const MK_LBUTTON: usize = 0x0001;
 

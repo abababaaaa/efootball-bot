@@ -8,6 +8,7 @@
 //! 而 PowerShell 用 `-EncodedCommand` 时可以强制 UTF-8。这里对每条命令都先试 UTF-8，
 //! 失败再按 GBK 解 —— 两套都能读出来，就不会出现整段乱码。
 
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -45,13 +46,35 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Output {
         }
     };
 
+    // 并发排空 stdout/stderr 管道：Windows 匿名管道缓冲区较小（约 4KB），
+    // `schtasks /query` 等输出较大的命令若在 `try_wait()` 循环期间不读管道，
+    // 会写满管道并一直阻塞到超时被杀。
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     // 没有 wait_timeout（std 不提供），用轮询 + try_wait。
     // 间隔 20ms：这些命令都是亚秒级的，等太粗会白等。
     let start = Instant::now();
     let mut timed_out = false;
+    let mut exit_status = None;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => {
+                exit_status = Some(st);
+                break;
+            }
             Ok(None) => {}
             Err(_) => break,
         }
@@ -63,15 +86,16 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Output {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let out = child.wait_with_output();
-    let (status, raw_out, raw_err) = match out {
-        Ok(o) => (
-            o.status.code().unwrap_or(-1),
-            o.stdout,
-            o.stderr,
-        ),
-        Err(e) => (-1, format!("({e})").into_bytes(), Vec::new()),
+    let status = match exit_status {
+        Some(st) => st.code().unwrap_or(-1),
+        None => child.wait().ok().and_then(|st| st.code()).unwrap_or(-1),
     };
+    let raw_out = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let raw_err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     let mut text = decode(&raw_out);
     if !raw_err.is_empty() {

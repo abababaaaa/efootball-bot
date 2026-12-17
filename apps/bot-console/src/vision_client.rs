@@ -16,6 +16,16 @@ use pure_onnx_ocr::{OcrEngine, OcrEngineBuilder};
 use serde::Deserialize;
 use tract_onnx::prelude::*;
 
+/// 判断当前主机是否适合对关键 OCR 线程启用 EcoQoS 节能调度：
+/// 仅在逻辑核心数 ≥ 8（现代多核 / 混合大小核 CPU）时启用；
+/// 4~6 核老 CPU（如 7 代 Intel 四核）在运行游戏时启用 BELOW_NORMAL + EXECUTION_SPEED
+/// 容易让 OCR 线程被调度器饿死，引发 300ms~数秒长尾延迟。
+fn should_enable_ocr_eco_qos() -> bool {
+    std::thread::available_parallelism()
+        .map(|n| n.get() >= 8)
+        .unwrap_or(false)
+}
+
 /// Windows 后台推理线程节能调度：降低线程优先级 + 启用 EcoQoS（自动调度至 E-Core，
 /// 绝对不抢占游戏主线程与用户前台操作）。
 #[cfg(windows)]
@@ -62,6 +72,9 @@ fn apply_background_eco_qos() {
 
 #[cfg(not(windows))]
 fn apply_background_eco_qos() {}
+
+/// 单次 OCR 在飞超过该秒数仍无回包，才允许提交替换请求（避免老 CPU 高负载 4~10s 长尾被误覆盖丢包）。
+const OCR_PENDING_REPLACE_SECS: u64 = 15;
 
 /// YOLO 最低置信度门槛（对齐正式版 `YoloConfig.ClassifyScore = 0.45`）。
 pub const YOLO_MIN_SCORE: f32 = 0.45;
@@ -660,9 +673,10 @@ pub struct VisionClient {
     latest_frame: Option<Arc<RawFrame>>,
     frame_seq: u64,
     ocr_seq: u64,
+    ocr_min_accept_seq: u64,
     pending_ocr: Option<(u64, Instant)>,
     pending_det: Option<u64>,
-    ready_ocr: Option<(Vec<VisionWord>, u32, u32)>,
+    ready_ocr: Option<(u64, Vec<VisionWord>, u32, u32)>,
     ready_det: Option<(Vec<VisionDet>, f64)>,
     yolo_enabled: bool,
     log: Vec<String>,
@@ -680,6 +694,7 @@ impl VisionClient {
             latest_frame: None,
             frame_seq: 0,
             ocr_seq: 0,
+            ocr_min_accept_seq: 0,
             pending_ocr: None,
             pending_det: None,
             ready_ocr: None,
@@ -700,6 +715,18 @@ impl VisionClient {
     /// 当前是否有尚未收割的在途异步 OCR 请求。
     pub fn has_pending_ocr(&self) -> bool {
         self.pending_ocr.is_some()
+    }
+
+    /// 当前是否允许提交新的 OCR 请求（无在途请求，或在途请求已超过替换宽限）。
+    pub fn can_submit_ocr(&mut self) -> bool {
+        self.pump_replies();
+        self.pending_ocr
+            .is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(OCR_PENDING_REPLACE_SECS))
+    }
+
+    /// 最近一次已提交的 OCR 请求序号（用于调用方区分发键/黑屏前后的回包代次）。
+    pub fn last_ocr_seq(&self) -> u64 {
+        self.ocr_seq
     }
 
     pub fn drain_log(&mut self) -> Vec<String> {
@@ -750,10 +777,13 @@ impl VisionClient {
         let ocr_box = FrameMailbox::new();
         let ocr_box_w = ocr_box.clone();
         let ocr_tx = reply_tx.clone();
+        let ocr_eco_qos = should_enable_ocr_eco_qos();
         let ocr_handle = match thread::Builder::new()
             .name("vision-ocr".into())
             .spawn(move || {
-                apply_background_eco_qos();
+                if ocr_eco_qos {
+                    apply_background_eco_qos();
+                }
                 while let Some((frame, roi, request)) = ocr_box_w.take_blocking() {
                     let words = match ocr.run_roi(&frame, roi) {
                         Ok(w) => w,
@@ -809,8 +839,9 @@ impl VisionClient {
         self.yolo_enabled = self.yolo_box.is_some();
         self.state = VisionState::Ready;
         self.push_log(format!(
-            "视觉引擎就绪（进程内双线程 {} · EcoQoS · tier={tier} · OCR {:.0}ms · 总加载 {:.0}ms · YOLO {}）",
+            "视觉引擎就绪（进程内双线程 {} · {} · tier={tier} · OCR {:.0}ms · 总加载 {:.0}ms · YOLO {}）",
             ocr_label,
+            if ocr_eco_qos { "EcoQoS" } else { "标准调度" },
             ocr_ms,
             total_ms,
             if yolo_ok && self.yolo_enabled { "按需" } else { "关" }
@@ -851,7 +882,10 @@ impl VisionClient {
             return None;
         }
         self.pump_replies();
-        if self.pending_ocr.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)) {
+        if self
+            .pending_ocr
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(OCR_PENDING_REPLACE_SECS))
+        {
             return None;
         }
         let request = self.ocr_seq.wrapping_add(1).max(1);
@@ -887,14 +921,19 @@ impl VisionClient {
         self.drain_ocr_full().map(|(words, _, _)| words)
     }
 
-    /// 非阻塞收割 OCR 结果 `(词表, 宽, 高)`。
-    pub fn drain_ocr_full(&mut self) -> Option<(Vec<VisionWord>, u32, u32)> {
+    /// 非阻塞收割 OCR 结果 `(请求序号, 词表, 宽, 高)`。
+    pub fn drain_ocr_full_seq(&mut self) -> Option<(u64, Vec<VisionWord>, u32, u32)> {
         self.pump_replies();
         self.ready_ocr.take()
     }
 
-    /// 最多等 `timeout_ms` 毫秒收割在飞的 OCR 结果（无在飞请求则立刻返回 None）。
-    pub fn wait_ocr_full(&mut self, request: u64, timeout_ms: u64) -> Option<(Vec<VisionWord>, u32, u32)> {
+    /// 非阻塞收割 OCR 结果 `(词表, 宽, 高)`。
+    pub fn drain_ocr_full(&mut self) -> Option<(Vec<VisionWord>, u32, u32)> {
+        self.drain_ocr_full_seq().map(|(_, words, w, h)| (words, w, h))
+    }
+
+    /// 最多等 `timeout_ms` 毫秒收割在飞的 OCR 结果 `(请求序号, 词表, 宽, 高)`。
+    pub fn wait_ocr_full_seq(&mut self, request: u64, timeout_ms: u64) -> Option<(u64, Vec<VisionWord>, u32, u32)> {
         if request != self.ocr_seq { return None; }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
@@ -907,6 +946,12 @@ impl VisionClient {
             }
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// 最多等 `timeout_ms` 毫秒收割在飞的 OCR 结果（无在飞请求则立刻返回 None）。
+    pub fn wait_ocr_full(&mut self, request: u64, timeout_ms: u64) -> Option<(Vec<VisionWord>, u32, u32)> {
+        self.wait_ocr_full_seq(request, timeout_ms)
+            .map(|(_, words, w, h)| (words, w, h))
     }
 
     /// 非阻塞收割 YOLO 结果 `(框表, 推理耗时ms)`。
@@ -922,6 +967,8 @@ impl VisionClient {
         }
         // 活性探测必须重读当前帧。旧任务即使迟到也不会结束本次等待。
         self.pending_ocr = None;
+        self.ready_ocr = None;
+        self.ocr_min_accept_seq = self.ocr_seq.wrapping_add(1).max(1);
         self.submit_ocr_roi(self.frame_seq, OcrRoi::Full)
             .and_then(|id| self.wait_ocr_full(id, 5_000))
             .map(|(words, _, _)| words)
@@ -957,11 +1004,13 @@ impl VisionClient {
             while let Ok(reply) = rx.try_recv() {
                 match reply {
                     VisionReply::Ocr(request, words, w, h) => {
-                        if self.pending_ocr.map(|(id, _)| id) != Some(request) {
+                        if request < self.ocr_min_accept_seq
+                            || self.pending_ocr.map(|(id, _)| id) != Some(request)
+                        {
                             continue;
                         }
                         self.pending_ocr = None;
-                        self.ready_ocr = Some((words, w, h));
+                        self.ready_ocr = Some((request, words, w, h));
                     }
                     VisionReply::Detect(upload, boxes, ms) => {
                         if self.pending_det != Some(upload) || upload != self.frame_seq { continue; }
@@ -1269,7 +1318,10 @@ mod tests {
     fn late_reply_cannot_finish_replacement_on_same_upload() {
         let (mut c, tx) = controlled_client();
         let old = c.submit_ocr_roi(1, OcrRoi::PopupCenter).unwrap();
-        c.pending_ocr = Some((old, Instant::now() - Duration::from_secs(5)));
+        c.pending_ocr = Some((
+            old,
+            Instant::now() - Duration::from_secs(OCR_PENDING_REPLACE_SECS + 1),
+        ));
         let new = c.submit_ocr_roi(1, OcrRoi::Full).unwrap();
         assert_ne!(old, new);
         tx.send(VisionReply::Ocr(old, vec![], 1, 1)).unwrap();

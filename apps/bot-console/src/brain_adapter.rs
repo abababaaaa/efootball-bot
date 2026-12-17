@@ -76,6 +76,7 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
         stud_skill_cards: cfg.StudTraining.SkillCardCount.clamp(1, 5) as u32,
         stud_skill_all: cfg.StudTraining.SkillCardAll,
         stud_train_gk: cfg.StudTraining.TrainGoalkeepers,
+        gift_codes: Vec::new(),
     };
 
     match module_id {
@@ -122,6 +123,13 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
             mc.buy_condition_boost = cfg.CnMyLeague.BuyConditionBoost;
             mc.condition_level = cfg.CnMyLeague.ConditionLevel.clone();
             mc.only_key_matches = false;
+        }
+        ids::CN_GIFT_CODE => {
+            mc.stop_after_matches = 0;
+            mc.stop_after_key_matches = 0;
+            mc.auto_swap_every_matches = 0;
+            mc.only_key_matches = false;
+            mc.gift_codes = cfg.CnGiftCode.SelectedCodes.clone();
         }
         ids::INTL_STUD_BUY | ids::INTL_STUD_TRAIN => {
             mc.stop_after_matches = 0;

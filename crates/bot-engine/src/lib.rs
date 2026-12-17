@@ -274,6 +274,16 @@ pub trait EngineIo {
         Ok(())
     }
 
+    /// 向游戏窗口客户区归一化坐标 `(x, y)` 投递鼠标滚轮（`delta < 0` 向下翻页）。
+    fn scroll_norm(&mut self, _x: f64, _y: f64, _delta: i32) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// 将纯文本写入系统剪贴板（用于国服礼包码弹窗按手柄 Y 粘贴）。
+    fn set_clipboard(&mut self, _text: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// 本帧最新的 YOLO 检测框列表（归一化坐标）；未启用 YOLO 或测试 IO 默认返回空切片。
     fn det_boxes(&self) -> &[DetBox] {
         &[]
@@ -467,6 +477,10 @@ pub enum SideEffect {
     },
     /// 向游戏窗口投递一次**后台键盘**按键（`WM_KEYDOWN` / `WM_KEYUP`）。
     KeyPress { vk: i32, hold_ms: u32 },
+    /// 向游戏窗口客户区归一化坐标 `(x, y)` 投递鼠标滚轮（`delta < 0` 向下翻页）。
+    Scroll { x: f64, y: f64, delta: i32 },
+    /// 将纯文本写入系统剪贴板（不视为互斥输入，可与同拍动作配合）。
+    SetClipboard(String),
     /// 请求引擎杀进程并重启游戏（「只打关键比赛」跳过普通场次）。
     RestartGame,
 }
@@ -629,6 +643,8 @@ struct FlowDiag {
     current_page: Option<(Screen, String)>,
     page_since_ms: u64,
     ops_on_page: u32,
+    last_op_key: Option<(InputChannel, String)>,
+    same_op_streak: u32,
     last_stall_warn_ms: Option<u64>,
     recent_visits: VecDeque<(u64, Screen, String)>,
     last_loop_warn_ms: Option<u64>,
@@ -661,39 +677,49 @@ impl FlowDiag {
         sig: Option<&str>,
         evidence: &str,
         now_ms: u64,
-    ) -> (Option<String>, LoopRecovery) {
+    ) -> (Option<String>, LoopRecovery, bool) {
         if matches!(screen, Screen::InMatch | Screen::FullTime) {
             self.current_page = None;
             self.ops_on_page = 0;
+            self.last_op_key = None;
+            self.same_op_streak = 0;
             self.last_stall_warn_ms = None;
             self.recent_visits.clear();
             self.last_recovery_page = None;
-            return (None, LoopRecovery::None);
+            return (None, LoopRecovery::None, false);
         }
         if screen == Screen::Loading {
             self.current_page = None;
             self.ops_on_page = 0;
+            self.last_op_key = None;
+            self.same_op_streak = 0;
             self.last_stall_warn_ms = None;
-            return (None, LoopRecovery::None);
+            return (None, LoopRecovery::None, false);
         }
 
         let raw = sig.filter(|s| !s.trim().is_empty()).unwrap_or(evidence);
         let key = Self::short_key(raw, 36);
+        let same_screen_new_content = self
+            .current_page
+            .as_ref()
+            .is_some_and(|(s, k)| *s == screen && *k != key && !key.is_empty());
         if self
             .current_page
             .as_ref()
             .is_some_and(|(s, k)| *s == screen && *k == key)
         {
-            return (None, LoopRecovery::None);
+            return (None, LoopRecovery::None, false);
         }
 
         self.current_page = Some((screen, key.clone()));
         self.page_since_ms = now_ms;
         self.ops_on_page = 0;
+        self.last_op_key = None;
+        self.same_op_streak = 0;
         self.last_stall_warn_ms = None;
 
         if key.is_empty() {
-            return (None, LoopRecovery::None);
+            return (None, LoopRecovery::None, false);
         }
         while let Some((ts, _, _)) = self.recent_visits.front() {
             if now_ms.saturating_sub(*ts) > 60_000 {
@@ -729,6 +755,7 @@ impl FlowDiag {
                         key
                     )),
                     LoopRecovery::Halt,
+                    same_screen_new_content,
                 );
             }
             self.last_recovery_page = Some((now_ms, screen, key.clone()));
@@ -740,9 +767,10 @@ impl FlowDiag {
                     key
                 )),
                 LoopRecovery::Refresh,
+                same_screen_new_content,
             );
         }
-        (None, LoopRecovery::None)
+        (None, LoopRecovery::None, same_screen_new_content)
     }
 
     fn note_input(
@@ -761,8 +789,17 @@ impl FlowDiag {
             self.page_since_ms = now_ms;
         }
         self.ops_on_page = self.ops_on_page.saturating_add(1);
+        let op_key = (channel, detail.to_string());
+        if self.last_op_key.as_ref() == Some(&op_key) {
+            self.same_op_streak = self.same_op_streak.saturating_add(1);
+        } else {
+            self.last_op_key = Some(op_key);
+            self.same_op_streak = 1;
+        }
         let elapsed_ms = now_ms.saturating_sub(self.page_since_ms);
-        if self.ops_on_page < 3 || elapsed_ms < 9_000 {
+        // 只有连续执行同一动作达到 3 次且画面停滞 >= 9 秒才报「输入无响应」，
+        // 避免联赛主页多步导航（RS→/↓/→/↑/A）在第 1 次按 A 时被误报为「已连续执行 3 次手柄 A」。
+        if self.same_op_streak < 3 || elapsed_ms < 9_000 {
             return None;
         }
         if self
@@ -786,7 +823,7 @@ impl FlowDiag {
         Some(format!(
             "[输入无响应告警] 在「{}」已连续执行 {} 次「{}」，{} 秒画面仍未推进 → {}（画面依据：{}）",
             screen.label(),
-            self.ops_on_page,
+            self.same_op_streak,
             detail,
             elapsed_ms / 1000,
             hint,
@@ -844,6 +881,7 @@ pub struct Engine<I: EngineIo> {
     ///
     /// 黑帧会连续几十拍，不节流会把日志刷满、把真正的原因挤出可见范围。
     hold_since: Option<u64>,
+    hold_reason: Option<&'static str>,
     last_black_log_ms: Option<u64>,
     /// 掉线重连弹窗的三档判定器（对应正式版 `PopupBrain.ReconnectWatch`）。
     reconnect: ReconnectWatch,
@@ -930,6 +968,7 @@ impl<I: EngineIo> Engine<I> {
             brain_factory: None,
             halted: false,
             hold_since: None,
+            hold_reason: None,
             last_black_log_ms: None,
             reconnect: ReconnectWatch::new(),
             last_reconnect_ms: None,
@@ -965,6 +1004,7 @@ impl<I: EngineIo> Engine<I> {
 
     fn reset_navigation(&mut self) {
         self.hold_since = None;
+        self.hold_reason = None;
         self.flow.reset();
         self.navigation = Default::default();
         self.flow_diag.reset();
@@ -1215,10 +1255,17 @@ impl<I: EngineIo> Engine<I> {
         // 黑帧本身也是有用信息（「全黑帧，已暂停」），不该在界面上什么都不显示。
         self.last_observation = Some(observation.clone());
         if let Some(reason) = observation.hold {
-            self.flow.interrupt();
-            if self.hold_since.is_none() {
+            // 等待异步 OCR 复核完成不是画面跳变，绝不清空 FlowLocator 已累积的候选页面；
+            // 否则 OCR > 300ms 时「非拓扑跳转 → refresh_navigation → hold → 清候选」会陷入 15 秒永久死锁。
+            // 只有断流/等待后台新帧等非 OCR 阻塞才打断候选。
+            if reason != "等待当前画面识别" {
+                self.flow.interrupt();
+            }
+            if self.hold_reason != Some(reason) {
+                self.hold_reason = Some(reason);
                 self.io.log("Debug", &format!("[复核] {reason}，暂停输入"));
             }
+            // 连续阻塞绝对计时：不同 hold 原因交替时不重置起点，防止无限绕过 45 秒保护。
             let since = *self.hold_since.get_or_insert(now);
             if now.saturating_sub(since) >= 45_000 {
                 self.io.capture_frame("perception-timeout", reason);
@@ -1230,6 +1277,7 @@ impl<I: EngineIo> Engine<I> {
             return LoopOutcome::Continue;
         }
         self.hold_since = None;
+        self.hold_reason = None;
 
         // 盲操作防护：捕获产出全黑帧 → 感知全盲，这一拍**什么都不做**。
         //
@@ -1265,12 +1313,15 @@ impl<I: EngineIo> Engine<I> {
         // 页面超时只会给一句「页面超时：xx」，而这里的提示能告诉用户
         // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
         let signature = self.io.liveness_signature();
-        let (loop_msg, loop_recovery) = self.flow_diag.observe_page_recovery(
+        let (loop_msg, loop_recovery, in_page_progress) = self.flow_diag.observe_page_recovery(
             observation.screen,
             signature.as_deref(),
             &observation.evidence,
             now,
         );
+        if in_page_progress {
+            self.session.note_in_page_progress(now);
+        }
         if let Some(msg) = loop_msg {
             match loop_recovery {
                 LoopRecovery::None => self.io.log("Warn", &msg),
@@ -1772,6 +1823,22 @@ impl<I: EngineIo> Engine<I> {
                             ) {
                                 self.io.log("Warn", &warn);
                             }
+                        }
+                    }
+                    SideEffect::Scroll { x, y, delta } => {
+                        if let Err(e) = self.io.scroll_norm(x, y, delta) {
+                            self.io
+                                .log("Warn", &format!("滚轮 ({x:.3},{y:.3}) delta={delta} 失败：{e}"));
+                        } else {
+                            self.liveness.note_action();
+                            side_effect_acted = true;
+                            self.navigation.record(page, "滚轮", now);
+                        }
+                    }
+                    SideEffect::SetClipboard(text) => {
+                        if let Err(e) = self.io.set_clipboard(&text) {
+                            self.io
+                                .log("Warn", &format!("写入系统剪贴板失败：{e}"));
                         }
                     }
                     SideEffect::RestartGame => {
@@ -4228,7 +4295,7 @@ mod tests {
         let mut first_action = LoopRecovery::None;
         for i in 0..3u64 {
             let t = i * 10_000;
-            let (_, act) =
+            let (_, act, _) =
                 diag.observe_page_recovery(Screen::MainMenu, Some("主页"), "", t);
             if act != LoopRecovery::None {
                 first_action = act;
@@ -4239,7 +4306,7 @@ mod tests {
 
         // 25 秒后（< 90 秒窗口）同一对页面再次陷入循环 → 升级为安全停机
         let _ = diag.observe_page_recovery(Screen::HasConfirm, Some("弹窗"), "", 42_000);
-        let (msg, second_action) =
+        let (msg, second_action, _) =
             diag.observe_page_recovery(Screen::MainMenu, Some("主页"), "", 46_000);
         assert_eq!(second_action, LoopRecovery::Halt, "90秒内复发应升级停机");
         assert!(msg.as_deref().is_some_and(|m| m.contains("[流程循环停机]")));
@@ -4381,5 +4448,104 @@ mod tests {
         // 第 3 轮（streak >= 3）交还控制权给国服模块（UpBrain 返回 Up）
         e.step();
         assert_eq!(e.io_mut().actions.last(), Some(&ActionKind::Up));
+    }
+
+    #[test]
+    fn ocr_hold_does_not_clear_flow_candidate() {
+        // 2026-12-16 反馈包现场 1 回归：非拓扑跳转（HasConfirm → ItemList）第 1 帧被 suppress 后
+        // 触发 refresh_navigation，慢机 OCR > 300ms 返回 hold("等待当前画面识别")，
+        // 绝不能清空 FlowLocator 候选导致 15 秒「页面持续跳变」死锁停机。
+        let hold_obs = Observation {
+            screen: Screen::Unknown,
+            hold: Some("等待当前画面识别"),
+            ..Default::default()
+        };
+        let mut io = FakeIo::new(vec![
+            obs(Screen::HasConfirm),
+            obs(Screen::ItemList),
+            hold_obs.clone(),
+            obs(Screen::ItemList),
+        ]);
+        io.clock_step = 1_000;
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        assert!(e.flow.awaiting_confirmation(), "第 1 帧 ItemList 应进入候选态");
+
+        // 慢机等待 OCR 复核：必须保留候选，不能清空
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        assert!(e.flow.awaiting_confirmation(), "等待 OCR 期间必须保留 Flow 候选");
+
+        // 复核结果回来后第 2 帧 ItemList 立刻提交
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        assert_eq!(e.flow.position(), Screen::ItemList);
+        assert!(!e.flow.awaiting_confirmation());
+    }
+
+    #[test]
+    fn different_actions_do_not_trigger_repeated_same_action_stall_warn() {
+        // 2026-12-16 反馈包现场 3 回归：联赛主页多步导航（RS→/↓/→/↑/A）超过 9 秒时，
+        // 第 1 次按 A 不得被误报为「已连续执行 3 次手柄 A」；只有连续 3 次同一动作才报。
+        let mut diag = FlowDiag::default();
+        assert_eq!(
+            diag.observe_page(Screen::LeaguePage, Some("联赛主页"), "前往比赛", 0),
+            None
+        );
+        assert_eq!(
+            diag.note_input(InputChannel::Gamepad, "手柄 🎮↓", Screen::LeaguePage, "前往比赛", 3_000),
+            None
+        );
+        assert_eq!(
+            diag.note_input(InputChannel::Gamepad, "手柄 🎮→", Screen::LeaguePage, "前往比赛", 6_000),
+            None
+        );
+        assert_eq!(
+            diag.note_input(InputChannel::Gamepad, "手柄 🎮↑", Screen::LeaguePage, "前往比赛", 9_500),
+            None
+        );
+        assert_eq!(
+            diag.note_input(InputChannel::Gamepad, "手柄 🎮A", Screen::LeaguePage, "前往比赛", 12_000),
+            None,
+            "第 1 次按 A 不应误报为连续 3 次 A"
+        );
+        assert_eq!(
+            diag.note_input(InputChannel::Gamepad, "手柄 🎮A", Screen::LeaguePage, "前往比赛", 14_000),
+            None
+        );
+        let warn = diag.note_input(InputChannel::Gamepad, "手柄 🎮A", Screen::LeaguePage, "前往比赛", 16_000);
+        assert!(
+            warn.as_deref().is_some_and(|w| w.contains("已连续执行 3 次「手柄 🎮A」")),
+            "连续 3 次同一动作且超过 9 秒时才应告警，实际：{warn:?}"
+        );
+    }
+
+    #[test]
+    fn alternating_hold_reasons_do_not_reset_45s_timeout() {
+        let ocr_hold = Observation {
+            screen: Screen::Unknown,
+            hold: Some("等待当前画面识别"),
+            ..Default::default()
+        };
+        let frame_hold = Observation {
+            screen: Screen::Unknown,
+            hold: Some("等待后台新帧"),
+            ..Default::default()
+        };
+        let mut io = FakeIo::new(vec![ocr_hold.clone(), frame_hold.clone(), ocr_hold]);
+        io.clock_step = 25_000;
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+
+        // t=25s: OCR hold (since=25s)
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        // t=50s: 切换为等待后台新帧，不重置 since，累计 25s
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        // t=75s: 再切回 OCR hold，累计 50s >= 45s → 必须安全停机
+        assert!(
+            matches!(e.step(), LoopOutcome::Completed(ref m) if m.contains("45 秒未能复核")),
+            "交替切换 hold 原因不能绕过 45 秒连续阻塞保护"
+        );
     }
 }
