@@ -80,13 +80,9 @@ pub fn run_with(rounds: usize, det_limit: i32) -> PerfReport {
     run_full(rounds, det_limit, "tiny")
 }
 
-/// 同 [`run_with`]，额外指定 OCR 模型档位（`"tiny"` / `"small"`）。
-pub fn run_full(rounds: usize, det_limit: i32, tier: &str) -> PerfReport {
-    let tier = if tier.trim().is_empty() {
-        "tiny".to_string()
-    } else {
-        tier.trim().to_string()
-    };
+/// 同 [`run_with`]（已统一使用 `tiny`，`_tier` 参数保留仅作命令行位置兼容）。
+pub fn run_full(rounds: usize, det_limit: i32, _tier: &str) -> PerfReport {
+    let tier = "tiny".to_string();
     let mut errors = Vec::new();
 
     // ---- 1) 抓帧 ----

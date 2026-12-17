@@ -546,17 +546,7 @@ fn render_env_panel(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoElem
     let ocr_sub = Some(SharedString::from(if !env.ocr_ready {
         "未就绪"
     } else {
-        match app
-            .cfg(cx)
-            .VisionSidecar
-            .Tier
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "small" => "PP-OCRv6 Small",
-            _ => "PP-OCRv6 Tiny",
-        }
+        "PP-OCRv6 Tiny"
     }));
 
     let weak_pad = cx.weak_entity();

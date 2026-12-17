@@ -245,8 +245,8 @@ mod tests {
     #[test]
     fn embedded_size_is_reasonable() {
         let sz = embedded_size();
-        assert!(sz > 20 * 1024 * 1024, "内嵌资源应 >20MB，实际 {sz}");
-        assert!(sz < 60 * 1024 * 1024, "内嵌资源应 <60MB，实际 {sz}");
+        assert!(sz > 15 * 1024 * 1024, "内嵌资源应 >15MB，实际 {sz}");
+        assert!(sz < 25 * 1024 * 1024, "内嵌资源应 <25MB，实际 {sz}");
     }
 
     #[test]

@@ -961,7 +961,7 @@ pub struct StartOptions {
     pub models_dir: Option<std::path::PathBuf>,
     /// OCR 检测阶段长边上限（0 = sidecar 默认 960）。
     pub det_limit: i32,
-    /// OCR 模型档位（`"tiny"` / `"small"`）。
+    /// OCR 模型档位（已统一收敛为 `"tiny"`，保留字段仅作调用兼容）。
     pub tier: String,
     /// 是否挂真实手柄（ViGEm 或进程内代理）。
     pub attach_pad: bool,
@@ -1027,11 +1027,7 @@ impl StartOptions {
             } else {
                 0
             },
-            tier: if cfg.VisionSidecar.Tier.trim().is_empty() {
-                "tiny".into()
-            } else {
-                cfg.VisionSidecar.Tier.clone()
-            },
+            tier: "tiny".into(),
             attach_pad: real_capture && !cfg.DryRun,
             pad_kind: cfg.Pad.Backend,
             mute_game: cfg.Audio.MuteGame,

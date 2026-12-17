@@ -1122,9 +1122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let models_dir = root.join("assets").join("models");
     let ocr_engine = OrtOcrEngine::load(
         &dll_path,
-        &models_dir.join("v6").join("PP-OCRv6_det_small.onnx"),
-        &models_dir.join("v6").join("PP-OCRv6_rec_small.onnx"),
-        &models_dir.join("v6").join("ppocrv6_small_dict.txt"),
+        &models_dir.join("v6-tiny").join("PP-OCRv6_det_small.onnx"),
+        &models_dir.join("v6-tiny").join("PP-OCRv6_rec_small.onnx"),
+        &models_dir.join("v6-tiny").join("ppocrv6_small_dict.txt"),
         960,
         4,
     )

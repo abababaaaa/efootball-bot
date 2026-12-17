@@ -161,6 +161,25 @@ enum ProxyGuideModal {
     Outdated(Vec<ServerRegion>),
 }
 
+/// 代理投放成功后的重启提示弹窗态。
+#[derive(Debug, Clone)]
+struct ProxyDeployedModalState {
+    /// 已投放成功的目标条目（如 `国际服（eFootball.exe） · I:\...\Win64`）。
+    targets: Vec<String>,
+    /// 投放时对应服游戏是否正在运行。
+    game_running: bool,
+    /// 部分成功、部分失败时的失败摘要（`None` 表示全部成功）。
+    partial_fail: Option<String>,
+}
+
+/// 代理投放/撤回后台任务回传给主线程的结构化结果。
+#[derive(Debug, Clone)]
+struct PadProxyFeedback {
+    bad: bool,
+    text: String,
+    deployed: Option<ProxyDeployedModalState>,
+}
+
 /// 非正常结束弹窗的展示态（含缓存好的 GPUI 纹理，关闭时统一归入 `preview_image_stale` 释放）。
 struct AbnormalStopModalState {
     report: abnormal_stop::AbnormalStopReport,
@@ -402,8 +421,8 @@ struct ConsoleApp {
     /// 上面那条结论是不是「失败」（决定显示成黄色警示还是绿色成功）。
     pad_status_bad: bool,
     /// 代理操作的后台结果通道（自举副本 / 提权复制都在后台线程跑，结果从这里回主线程）。
-    pad_tx: std::sync::mpsc::Sender<(bool, String)>,
-    pad_rx: std::sync::mpsc::Receiver<(bool, String)>,
+    pad_tx: std::sync::mpsc::Sender<PadProxyFeedback>,
+    pad_rx: std::sync::mpsc::Receiver<PadProxyFeedback>,
 
     /// UI 线程保留最近可用版本，关闭弹窗或下载失败后仍可重试。
     pending_update: Option<bot_sys::update::UpdateInfo>,
@@ -472,6 +491,8 @@ struct ConsoleApp {
     hotkey_capture: Option<bool>,
     /// 手柄进程内代理引导/旧版更新弹窗。
     proxy_guide_modal: Option<ProxyGuideModal>,
+    /// 代理投放完成后的「请重启游戏生效」模态提示弹窗。
+    proxy_deployed_modal: Option<ProxyDeployedModalState>,
     /// 未检测到对应游戏进程等启动拦截提示弹窗（标题, 说明）。
     start_blocked_modal: Option<(String, String)>,
     /// 置顶栏 QQ 群号复制成功后的短暂提示截止时刻。
@@ -837,6 +858,7 @@ impl ConsoleApp {
             hotkey,
             hotkey_capture: None,
             proxy_guide_modal: startup_outdated,
+            proxy_deployed_modal: None,
             start_blocked_modal: None,
             qq_copied_until: None,
             log_detail_modal: None,
@@ -1224,8 +1246,11 @@ impl ConsoleApp {
         }
 
         // 代理投放/撤回经 %TEMP% 副本或 UAC 的最终结论（输入页按钮下面那行）。
-        while let Ok((bad, text)) = self.pad_rx.try_recv() {
-            self.set_pad_status(bad, text, cx);
+        while let Ok(fb) = self.pad_rx.try_recv() {
+            self.set_pad_status(fb.bad, fb.text, cx);
+            if let Some(modal) = fb.deployed {
+                self.proxy_deployed_modal = Some(modal);
+            }
             changed = true;
         }
 
@@ -2016,6 +2041,8 @@ impl ConsoleApp {
         }
 
         let mut ok_summaries = Vec::new();
+        let mut deployed_targets = Vec::new();
+        let mut any_game_running = false;
         let mut first_err: Option<(std::path::PathBuf, String)> = None;
         for (target, exe_name, label) in jobs {
             match bot_sys::proxy::deploy(&target, exe_name) {
@@ -2023,13 +2050,20 @@ impl ConsoleApp {
                     for line in &report.lines {
                         self.log(format!("[Info] {line}"));
                     }
-                    let running_note = if bot_sys::gamepath::is_running(
+                    let is_running = bot_sys::gamepath::is_running(
                         bot_sys::gamepath::profile(exe_name != "eFootballOnline"),
-                    ) {
+                    );
+                    any_game_running |= is_running;
+                    let running_note = if is_running {
                         "（游戏运行中，请重启一次游戏生效）"
                     } else {
                         ""
                     };
+                    deployed_targets.push(format!(
+                        "{label}（{}） · {}",
+                        report.exe_name,
+                        target.display()
+                    ));
                     ok_summaries.push(format!(
                         "{label}: TargetProcess={} TargetId={}{running_note}",
                         report.exe_name, report.target_id
@@ -2051,9 +2085,23 @@ impl ConsoleApp {
                     format!("直接写入被拒（{e}）—— 正在用临时目录副本重试…"),
                     cx,
                 );
-                self.pad_proxy_via_temp_copy(target, "--deploy-proxy", cx);
+                self.pad_proxy_via_temp_copy(
+                    target,
+                    "--deploy-proxy",
+                    deployed_targets,
+                    any_game_running,
+                    cx,
+                );
             } else {
                 self.set_pad_status(true, format!("投放失败：{e}（目录 {}）", target.display()), cx);
+                if !deployed_targets.is_empty() {
+                    self.proxy_deployed_modal = Some(ProxyDeployedModalState {
+                        targets: deployed_targets,
+                        game_running: any_game_running,
+                        partial_fail: Some(format!("{}：{e}", target.display())),
+                    });
+                    cx.notify();
+                }
             }
         } else {
             self.set_pad_status(
@@ -2061,6 +2109,14 @@ impl ConsoleApp {
                 format!("代理已投放 → {}", ok_summaries.join(" · ")),
                 cx,
             );
+            if !deployed_targets.is_empty() {
+                self.proxy_deployed_modal = Some(ProxyDeployedModalState {
+                    targets: deployed_targets,
+                    game_running: any_game_running,
+                    partial_fail: None,
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -2078,31 +2134,69 @@ impl ConsoleApp {
         &mut self,
         dir: std::path::PathBuf,
         mode: &'static str,
+        mut prior_targets: Vec<String>,
+        prior_game_running: bool,
         _cx: &mut Context<Self>,
     ) {
         let tx = self.pad_tx.clone();
         let log_tx = self.bg_tx.clone();
         let exe = std::env::current_exe().unwrap_or_else(|_| self.exe_dir.join("Ebot-r.exe"));
-        let action = if mode == "--deploy-proxy" { "投放" } else { "撤回" };
+        let is_deploy = mode == "--deploy-proxy";
+        let action = if is_deploy { "投放" } else { "撤回" };
+        let region_hint = self.region;
         std::thread::spawn(move || {
             match Self::proxy_via_copy(&exe, &dir, mode) {
                 Ok(text) => {
                     let tail = last_line(&text);
                     let _ = log_tx.send(format!("[Info] 临时副本{action}成功：{text}"));
-                    let _ = tx.send((
-                        false,
-                        format!("{action}完成（经临时副本）：{tail}"),
-                    ));
+                    let deployed = if is_deploy {
+                        let exe_name = infer_exe_name_for_dir(&dir, region_hint);
+                        let label = if exe_name == "eFootballOnline" {
+                            "国服"
+                        } else {
+                            "国际服"
+                        };
+                        let game_running = prior_game_running
+                            || bot_sys::gamepath::is_running(bot_sys::gamepath::profile(
+                                exe_name != "eFootballOnline",
+                            ));
+                        prior_targets.push(format!(
+                            "{label}（{exe_name}.exe） · {}",
+                            dir.display()
+                        ));
+                        Some(ProxyDeployedModalState {
+                            targets: prior_targets,
+                            game_running,
+                            partial_fail: None,
+                        })
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(PadProxyFeedback {
+                        bad: false,
+                        text: format!("{action}完成（经临时副本）：{tail}"),
+                        deployed,
+                    });
                 }
                 Err(e) => {
                     let _ = log_tx.send(format!("[Error] 临时副本{action}失败：{e}"));
-                    let _ = tx.send((
-                        true,
-                        format!(
+                    let deployed = if is_deploy && !prior_targets.is_empty() {
+                        Some(ProxyDeployedModalState {
+                            targets: prior_targets,
+                            game_running: prior_game_running,
+                            partial_fail: Some(format!("{}：{e}", dir.display())),
+                        })
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(PadProxyFeedback {
+                        bad: true,
+                        text: format!(
                             "{action}失败（目录 {}）：{e}\n本进程已是管理员，这条拒绝不是权限问题 —— 多半是安全软件按文件名拦截 xinput*.dll，或游戏正占用文件",
                             dir.display()
                         ),
-                    ));
+                        deployed,
+                    });
                 }
             }
         });
@@ -2250,7 +2344,7 @@ impl ConsoleApp {
                 "有文件删不掉 —— 正在用临时目录副本重试…",
                 cx,
             );
-            self.pad_proxy_via_temp_copy(target, "--remove-proxy", cx);
+            self.pad_proxy_via_temp_copy(target, "--remove-proxy", Vec::new(), false, cx);
             return;
         }
         if failed {
@@ -5249,17 +5343,11 @@ pub fn default_on(key: &str) -> bool {
     pub fn common_summary_line(&self, cx: &App, is_cn: bool) -> String {
         let cfg = self.cfg(cx);
         let pad = self.pad_backend_label(cx);
-        let tier = if cfg.VisionSidecar.Tier.trim().eq_ignore_ascii_case("small") {
-            "small"
-        } else {
-            "tiny"
-        };
         let min_s = cfg.Timing.IdleTapMinMs as f64 / 1000.0;
         let max_s = cfg.Timing.IdleTapMaxMs as f64 / 1000.0;
         let mut parts = vec![
             format!("节奏 {min_s:.0}~{max_s:.0}s"),
             pad,
-            format!("OCR {tier}"),
         ];
         if !is_cn && cfg.PostMatchActivity.AutoAdvanceWeeklyTasks {
             parts.push("赛后周任务".into());
@@ -5276,11 +5364,8 @@ pub fn default_on(key: &str) -> bool {
     /// 全挂机模块通用的运行设置（通用设置卡片）：
     /// - 比赛中挂机节奏
     /// - 国际服通用：赛后活动地图自动推进周任务
-    /// - 全模块通用：手柄后端（默认进程内代理）、OCR 识别档（tiny/small）、拟人节奏、后台停靠、全局热键
+    /// - 全模块通用：手柄后端（默认进程内代理）、拟人节奏、后台停靠、全局热键
     pub fn common_bot_settings(&self, cx: &Context<Self>, is_cn: bool) -> AnyElement {
-        const OCR_TIER_OPTIONS: &[&str] = &["tiny（默认，快 2.5 倍）", "small（精度保险档）"];
-        const OCR_TIER_NAMES: &[&str] = &["tiny", "small"];
-
         let field_label = |text: &'static str| -> Div {
             div()
                 .text_size(px(11.5))
@@ -5304,11 +5389,6 @@ pub fn default_on(key: &str) -> bool {
         };
 
         let cfg = self.cfg(cx);
-        let tier_ix = if cfg.VisionSidecar.Tier.trim().eq_ignore_ascii_case("small") {
-            1
-        } else {
-            0
-        };
         let recording = self.hotkey_capturing();
         let hotkey_text = if recording == Some(false) {
             "请按下目标键…".to_string()
@@ -5395,29 +5475,6 @@ pub fn default_on(key: &str) -> bool {
                                         bot_core::config::PadBackendKind::Vigem
                                     };
                                     me.set_cfg(cx, |c| c.Pad.Backend = b)
-                                },
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(self.setting_label_link("OCR 识别档", "common-link-ocr", 1, cx))
-                            .child(self.picker(
-                                "pick-ocr-tier-common",
-                                OCR_TIER_OPTIONS[tier_ix],
-                                OCR_TIER_OPTIONS,
-                                tier_ix,
-                                192.,
-                                cx,
-                                |me, ix, cx| {
-                                    let tier = OCR_TIER_NAMES[ix].to_string();
-                                    me.set_cfg(cx, |c| c.VisionSidecar.Tier = tier);
-                                    me.log(match ix {
-                                        1 => "[Info] OCR 识别档已切到 small（精度档，单帧约 241ms），下次开始挂机生效".to_string(),
-                                        _ => "[Info] OCR 识别档已切到 tiny（默认，单帧约 96ms），下次开始挂机生效".to_string(),
-                                    });
                                 },
                             )),
                     ),
@@ -6543,6 +6600,154 @@ impl Render for ConsoleApp {
                 )
         });
 
+        let proxy_deployed_overlay = self.proxy_deployed_modal.as_ref().map(|state| {
+            let weak_close = cx.weak_entity();
+            let tone = if state.game_running || state.partial_fail.is_some() {
+                ui::Tone::Warn
+            } else {
+                ui::Tone::Success
+            };
+            let border_color = if state.game_running || state.partial_fail.is_some() {
+                ui::c(ui::WARN)
+            } else {
+                ui::c(ui::ACCENT)
+            };
+            let tag_text = if state.game_running {
+                "请重启游戏"
+            } else if state.partial_fail.is_some() {
+                "部分成功"
+            } else {
+                "投放成功"
+            };
+            let title_text = if state.partial_fail.is_some() {
+                "代理部分投放成功 · 请重启游戏生效"
+            } else {
+                "代理已投放 · 请重启游戏生效"
+            };
+            let main_tip = if state.game_running {
+                "检测到游戏正在运行中：请先彻底关闭游戏，再重新启动游戏，否则新投放的代理不会生效！"
+            } else {
+                "代理文件已写入游戏目录：如果游戏之前已打开，请彻底关闭并重新启动一次游戏；若尚未打开，直接启动游戏即可开始挂机。"
+            };
+            let targets = state.targets.clone();
+            let partial_fail = state.partial_fail.clone();
+
+            div()
+                .id("proxy-deployed-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x000000c2))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    v_flex()
+                        .id("proxy-deployed-card")
+                        .w(px(520.))
+                        .max_w(px(580.))
+                        .p(px(20.))
+                        .gap(px(12.))
+                        .rounded(px(ui::R_LG))
+                        .bg(ui::c(ui::BG_CARD))
+                        .border_1()
+                        .border_color(border_color)
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(ui::tag_pill(tag_text, tone))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::c(ui::TEXT_STRONG))
+                                        .child(title_text),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p(px(12.))
+                                .gap(px(6.))
+                                .rounded(px(ui::R_MD))
+                                .bg(ui::ca(ui::WASH))
+                                .border_1()
+                                .border_color(border_color)
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if state.game_running {
+                                            ui::c(ui::WARN)
+                                        } else {
+                                            ui::c(ui::TEXT_STRONG)
+                                        })
+                                        .child(main_tip),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(ui::c(ui::TEXT_MUTED))
+                                        .child("提示：进程内代理生效后，挂机时无需拔掉实体手柄。"),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p(px(10.))
+                                .gap(px(4.))
+                                .rounded(px(ui::R_MD))
+                                .bg(ui::ca(ui::WASH))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::c(ui::TEXT_MUTED))
+                                        .child("已投放目录"),
+                                )
+                                .children(targets.into_iter().map(|line| {
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(ui::c(ui::TEXT))
+                                        .child(format!("• {line}"))
+                                })),
+                        )
+                        .when_some(partial_fail, |this, err| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .p(px(10.))
+                                    .rounded(px(ui::R_MD))
+                                    .bg(ui::ca(ui::WASH))
+                                    .text_size(px(12.))
+                                    .text_color(ui::c(ui::DANGER))
+                                    .child(format!("未投放目录失败原因：{err}")),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .pt(px(4.))
+                                .child(
+                                    div()
+                                        .id("proxy-deployed-ok")
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_close.update(cx, |me, cx| {
+                                                me.proxy_deployed_modal = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(ui::btn_primary("我知道了")),
+                                ),
+                        ),
+                )
+        });
+
         let abnormal_stop_overlay = self.abnormal_stop_modal.as_ref().map(|state| {
             let weak_bg = cx.weak_entity();
             let weak_close = cx.weak_entity();
@@ -6951,6 +7156,7 @@ impl Render for ConsoleApp {
                     ),
             )
             .when_some(modal, |this, m| this.child(m))
+            .when_some(proxy_deployed_overlay, |this, m| this.child(m))
             .when_some(start_blocked_overlay, |this, m| this.child(m))
             .when_some(log_detail_overlay, |this, m| this.child(m))
             .when_some(abnormal_stop_overlay, |this, m| this.child(m))

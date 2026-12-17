@@ -588,15 +588,10 @@ pub const YOLO_THREADS: usize = 2;
 fn build_ocr_backend(
     models_dir: &Path,
     det_limit: i32,
-    tier: &str,
+    _tier: &str,
     threads: usize,
 ) -> Result<OcrBackend, String> {
-    let sub = if tier.eq_ignore_ascii_case("small") {
-        "v6"
-    } else {
-        "v6-tiny"
-    };
-    let dir = models_dir.join(sub);
+    let dir = models_dir.join("v6-tiny");
     let det = dir.join("PP-OCRv6_det_small.onnx");
     let rec = dir.join("PP-OCRv6_rec_small.onnx");
     let dict = dir.join("ppocrv6_small_dict.txt");
@@ -621,21 +616,16 @@ fn build_ocr_backend(
         }
     }
 
-    build_ocr_engine(models_dir, det_limit, tier, threads).map(OcrBackend::Tract)
+    build_ocr_engine(models_dir, det_limit, "tiny", threads).map(OcrBackend::Tract)
 }
 
 fn build_ocr_engine(
     models_dir: &Path,
     det_limit: i32,
-    tier: &str,
+    _tier: &str,
     threads: usize,
 ) -> Result<OcrEngine, String> {
-    let sub = if tier.eq_ignore_ascii_case("small") {
-        "v6"
-    } else {
-        "v6-tiny"
-    };
-    let dir = models_dir.join(sub);
+    let dir = models_dir.join("v6-tiny");
     let det = dir.join("PP-OCRv6_det_small.onnx");
     let rec = dir.join("PP-OCRv6_rec_small.onnx");
     let dict = dir.join("ppocrv6_small_dict.txt");
@@ -839,7 +829,7 @@ impl VisionClient {
         self.yolo_enabled = self.yolo_box.is_some();
         self.state = VisionState::Ready;
         self.push_log(format!(
-            "视觉引擎就绪（进程内双线程 {} · {} · tier={tier} · OCR {:.0}ms · 总加载 {:.0}ms · YOLO {}）",
+            "视觉引擎就绪（进程内双线程 {} · {} · tier=tiny · OCR {:.0}ms · 总加载 {:.0}ms · YOLO {}）",
             ocr_label,
             if ocr_eco_qos { "EcoQoS" } else { "标准调度" },
             ocr_ms,

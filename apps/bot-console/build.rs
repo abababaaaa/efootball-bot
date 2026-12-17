@@ -42,9 +42,6 @@ fn compress_embedded_assets() {
         ("v6-tiny/PP-OCRv6_det_small.onnx", "models/v6-tiny/PP-OCRv6_det_small.onnx"),
         ("v6-tiny/PP-OCRv6_rec_small.onnx", "models/v6-tiny/PP-OCRv6_rec_small.onnx"),
         ("v6-tiny/ppocrv6_small_dict.txt", "models/v6-tiny/ppocrv6_small_dict.txt"),
-        ("v6/PP-OCRv6_det_small.onnx", "models/v6/PP-OCRv6_det_small.onnx"),
-        ("v6/PP-OCRv6_rec_small.onnx", "models/v6/PP-OCRv6_rec_small.onnx"),
-        ("v6/ppocrv6_small_dict.txt", "models/v6/ppocrv6_small_dict.txt"),
         (
             "v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
             "models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",

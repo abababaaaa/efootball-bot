@@ -1002,25 +1002,8 @@ fn hotkey_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .into_any_element()
 }
 
-/// 画面与性能（已收敛：捕获固定走 WGC、OCR 固定走离线 PP-OCRv6 侧车）。
-fn display_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
-    const OCR_TIER_OPTIONS: &[&str] = &["tiny（默认，快 2.5 倍）", "small（精度保险档）"];
-    const OCR_TIER_NAMES: &[&str] = &["tiny", "small"];
-
-    let label_of = |text: &'static str| -> Div {
-        div()
-            .w(px(96.))
-            .flex_shrink_0()
-            .text_size(px(11.5))
-            .text_color(ui::c(ui::TEXT_MUTED))
-            .child(text)
-    };
-    let tier_ix = if app.cfg(cx).VisionSidecar.Tier.trim().eq_ignore_ascii_case("small") {
-        1
-    } else {
-        0
-    };
-
+/// 画面与性能（已收敛：捕获固定走 WGC、OCR 固定走离线 PP-OCRv6 Tiny）。
+fn display_page(_app: &ConsoleApp, _cx: &Context<ConsoleApp>) -> AnyElement {
     ui::card()
         .gap(px(10.0))
         .child(ui::card_title("捕获与识别"))
@@ -1037,40 +1020,10 @@ fn display_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 ui::Tone::Danger
             },
             if crate::vision_client::find_vision_svc().is_some() {
-                "离线纯 Rust PP-OCRv6 + YOLO26n（进程内原生推理，零子进程、无需 ONNX Runtime 或第三方依赖）。"
+                "离线 PP-OCRv6 Tiny + YOLO26n（进程内原生推理，单帧约 80~96ms，零子进程、低占用）。"
             } else {
                 "未找到离线模型文件，视觉识别将不可用，请重新下载或构建完整版。"
             },
-        ))
-        .child(
-            h_flex()
-                .mt(px(4.0))
-                .w_full()
-                .gap(px(16.))
-                .items_center()
-                .flex_wrap()
-                .child(label_of("OCR 识别档"))
-                .child(app.picker(
-                    "pick-ocr-tier",
-                    OCR_TIER_OPTIONS[tier_ix],
-                    OCR_TIER_OPTIONS,
-                    tier_ix,
-                    228.,
-                    cx,
-                    |me, ix, cx| {
-                        let tier = OCR_TIER_NAMES[ix].to_string();
-                        me.set_cfg(cx, |c| c.VisionSidecar.Tier = tier);
-                        me.log(match ix {
-                            1 => "[Info] OCR 识别档已切到 small（精度档，单帧约 241ms），下次开始挂机生效".to_string(),
-                            _ => "[Info] OCR 识别档已切到 tiny（默认，单帧约 96ms），下次开始挂机生效".to_string(),
-                        });
-                    },
-                )),
-        )
-        .child(ui::tip_row(
-            "档位说明",
-            ui::Tone::Accent,
-            "tiny 单帧约 96ms（默认推荐，CPU 占用低）；small 单帧约 241ms（低分辨率或频繁漏字时可切换），也可在各挂机页「通用设置」快捷切换。",
         ))
         .into_any_element()
 }

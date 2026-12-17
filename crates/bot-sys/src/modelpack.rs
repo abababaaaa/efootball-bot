@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 /// 一个必需模型文件。
 pub struct RequiredModel {
-    /// 相对 `models/` 的子路径，例如 `v6/PP-OCRv6_det_small.onnx`。
+    /// 相对 `models/` 的子路径，例如 `v6-tiny/PP-OCRv6_det_small.onnx`。
     pub rel: &'static str,
     /// 人话描述（错误信息里用）。
     pub label: &'static str,
@@ -29,11 +29,11 @@ pub struct RequiredModel {
 /// OCR 必需文件（任一缺失即视为模型不完整）。
 pub const REQUIRED_MODELS: &[RequiredModel] = &[
     RequiredModel {
-        rel: "v6/PP-OCRv6_det_small.onnx",
+        rel: "v6-tiny/PP-OCRv6_det_small.onnx",
         label: "检测模型",
     },
     RequiredModel {
-        rel: "v6/PP-OCRv6_rec_small.onnx",
+        rel: "v6-tiny/PP-OCRv6_rec_small.onnx",
         label: "识别模型",
     },
     RequiredModel {
@@ -41,7 +41,7 @@ pub const REQUIRED_MODELS: &[RequiredModel] = &[
         label: "方向分类模型",
     },
     RequiredModel {
-        rel: "v6/ppocrv6_small_dict.txt",
+        rel: "v6-tiny/ppocrv6_small_dict.txt",
         label: "字典",
     },
     RequiredModel {
@@ -134,7 +134,7 @@ mod tests {
         let d = tmpdir("one");
         populate(&d);
         // 删掉检测模型
-        fs::remove_file(d.join("v6").join("PP-OCRv6_det_small.onnx")).unwrap();
+        fs::remove_file(d.join("v6-tiny").join("PP-OCRv6_det_small.onnx")).unwrap();
 
         let m = missing_models(&d);
         assert_eq!(m.len(), 1);
