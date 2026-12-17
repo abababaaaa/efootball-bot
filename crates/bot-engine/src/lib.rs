@@ -1672,7 +1672,31 @@ impl<I: EngineIo> Engine<I> {
             .is_some_and(|m| m.starts_with("cn"))
             && self.brain.is_some()
             && self.session.streak() >= 3;
-        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield {
+        let cn_giftcode_dialog =
+            self.session.module_id() == Some(bot_core::catalog::ids::CN_GIFT_CODE)
+                && self.io.ocr_result().is_some_and(|ocr| {
+                    let joined: String = ocr.words.iter().map(|w| w.text.as_str()).collect();
+                    [
+                        "礼包码",
+                        "禮包碼",
+                        "请使用键盘",
+                        "键盘输入",
+                        "粘贴",
+                        "粘貼",
+                        "兑换",
+                        "兌換",
+                        "使用成功",
+                        "请前往收件箱",
+                        "請前往收件箱",
+                        "请重新输入",
+                        "請重新輸入",
+                        "礼包码不存在",
+                        "礼包码已失效",
+                    ]
+                    .iter()
+                    .any(|kw| joined.contains(kw))
+                });
+        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield && !cn_giftcode_dialog {
             self.io.popup_probe()
         } else { None };
         let popup_priority = popup.as_ref().is_some_and(|p| p.action != PopupAction::None);

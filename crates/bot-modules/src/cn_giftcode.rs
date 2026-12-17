@@ -23,23 +23,29 @@ const CLICK_HOLD_MS: u32 = 70;
 
 /// 推荐页顶栏「推荐」兜底坐标。
 const FALLBACK_TAB_RECOMMEND: (f64, f64) = (0.275, 0.075);
-/// 推荐页下排「设置」卡片图标中心兜底坐标。
-const FALLBACK_HOME_SETTINGS: (f64, f64) = (0.800, 0.715);
 /// 设置页左侧列表滚轮锚点。
 const SETTINGS_LIST_SCROLL_XY: (f64, f64) = (0.280, 0.550);
-/// 礼包码弹窗输入框中心坐标。
-const FALLBACK_INPUT_BOX: (f64, f64) = (0.500, 0.445);
+/// 礼包码弹窗底部「粘贴」按钮中心坐标（`[Y] 粘贴`）。
+const FALLBACK_DIALOG_PASTE: (f64, f64) = (0.500, 0.734);
 /// 礼包码弹窗「确认」按钮中心坐标。
 const FALLBACK_DIALOG_CONFIRM: (f64, f64) = (0.500, 0.545);
-/// 结果弹窗「确定/确认」按钮兜底坐标。
-const FALLBACK_RESULT_OK: (f64, f64) = (0.500, 0.720);
+/// 礼包码弹窗「取消」按钮中心坐标。
+const FALLBACK_DIALOG_CANCEL: (f64, f64) = (0.500, 0.646);
+/// 结果弹窗（如「礼包码使用成功」）居中蓝色「确认」按钮兜底坐标。
+const FALLBACK_RESULT_OK: (f64, f64) = (0.500, 0.595);
 /// 启动页「开始游戏」兜底坐标。
 const FALLBACK_BOOT_START: (f64, f64) = (0.517, 0.808);
 
 /// 单个码粘贴失败时的最大重试次数。
 const MAX_PASTE_RETRIES: u32 = 3;
-/// 点击确认后在弹窗停留最多等待拍数（超过则认为提示已内联处理，推进下一码）。
+/// 点击确认后在弹窗停留最多等待拍数（超过则认为浮动错误提示已消失且未弹出成功窗口，按无效跳过并点取消）。
 const MAX_WAIT_RESULT_TICKS: u32 = 5;
+/// 关闭礼包码弹窗或结果弹窗的最大重试次数。
+const MAX_CLOSE_DIALOG_RETRIES: u32 = 4;
+/// 推荐页下排查找「设置」卡片的最大手柄步数（前 2 步 Down 落底排 + 最多 8 步 Right）。
+const MAX_HOME_NAV_STEPS: u32 = 10;
+/// 已滚到底排最右端（看到「退出游戏」）却未读出「设置」时，最多原地纯 OCR 复查拍数。
+const MAX_QUIT_EDGE_WAITS: u32 = 2;
 
 /// 礼包码流程涉及的画面分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +91,19 @@ impl RedeemStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DialogPhase {
     PrepareClipboard,
     PressY,
     VerifyAndConfirm,
     WaitResult { ticks: u32 },
+    /// 已判定当前码结果，正在关闭弹窗（成功弹窗点「确认」/ 错误或超时留在输入弹窗点「取消」），
+    /// 待确认退回 `SettingsPage` 后再统一调用 `record_current` 推进下一码。
+    CloseDialog {
+        status: RedeemStatus,
+        from_timeout: bool,
+        retries: u32,
+    },
 }
 
 /// 判定当前 OCR 画面类别。
@@ -120,6 +133,12 @@ fn is_gift_dialog(ocr: &OcrResult) -> bool {
     if ocr.joined_contains("请输入正确的礼包码") || ocr.joined_contains("請輸入正確的禮包碼") {
         return true;
     }
+    let has_cancel = find_word_in_band(ocr, &["取消"], 0.30..=0.70, 0.58..=0.72).is_some();
+    let has_paste = find_word_in_band(ocr, &["粘贴", "粘貼", "贴上", "貼上"], 0.30..=0.70, 0.68..=0.80).is_some();
+    // 即使中部出现灰色浮动错误提示条遮住输入框和「确认」，下方「取消 + 粘贴」结构仍稳定存在。
+    if has_cancel && has_paste {
+        return true;
+    }
     let has_title = ocr.words.iter().any(|w| {
         let cy = w.center_y();
         let t = w.norm();
@@ -132,21 +151,26 @@ fn is_gift_dialog(ocr: &OcrResult) -> bool {
         return true;
     }
     let has_confirm = find_word_in_band(ocr, &["确认", "確認"], 0.30..=0.70, 0.46..=0.62).is_some();
-    let has_cancel = find_word_in_band(ocr, &["取消"], 0.30..=0.70, 0.58..=0.72).is_some();
     has_confirm && has_cancel
 }
 
-fn classify_result_keywords(ocr: &OcrResult) -> Option<RedeemStatus> {
-    const SUCCESS_KW: [&str; 6] = [
+fn classify_result_with_reason(ocr: &OcrResult) -> Option<(RedeemStatus, String)> {
+    const SUCCESS_KW: [&str; 12] = [
+        "礼包码使用成功",
+        "禮包碼使用成功",
+        "使用成功",
         "兑换成功",
         "兌換成功",
         "领取成功",
         "領取成功",
+        "请前往收件箱",
+        "請前往收件箱",
+        "收件箱收取",
         "奖励已发放",
         "已发放至收件箱",
     ];
-    if SUCCESS_KW.iter().any(|k| ocr.joined_contains(k)) {
-        return Some(RedeemStatus::Success);
+    if let Some(reason) = find_matching_snippet(ocr, &SUCCESS_KW) {
+        return Some((RedeemStatus::Success, reason));
     }
     const USED_KW: [&str; 8] = [
         "已使用",
@@ -158,30 +182,75 @@ fn classify_result_keywords(ocr: &OcrResult) -> Option<RedeemStatus> {
         "已兑换",
         "已经兑换",
     ];
-    if USED_KW.iter().any(|k| ocr.joined_contains(k)) {
-        return Some(RedeemStatus::AlreadyUsed);
+    if let Some(reason) = find_matching_snippet(ocr, &USED_KW) {
+        return Some((RedeemStatus::AlreadyUsed, reason));
     }
-    const INVALID_KW: [&str; 11] = [
+    const INVALID_KW: [&str; 18] = [
+        "礼包码不存在",
+        "禮包碼不存在",
         "礼包码无效",
         "無效的禮包碼",
         "无效的礼包码",
         "礼包码错误",
-        "礼包码不存在",
+        "礼包码已过期",
+        "礼包码已失效",
+        "请重新输入",
+        "請重新輸入",
         "不存在",
         "已过期",
         "已過期",
+        "已失效",
         "超过有效期",
+        "未生效",
         "达到上限",
         "兑换失败",
     ];
-    if INVALID_KW.iter().any(|k| ocr.joined_contains(k)) {
-        return Some(RedeemStatus::Invalid);
+    if let Some(reason) = find_matching_snippet(ocr, &INVALID_KW) {
+        return Some((RedeemStatus::Invalid, reason));
     }
     None
 }
 
+fn find_matching_snippet(ocr: &OcrResult, keywords: &[&str]) -> Option<String> {
+    for kw in keywords {
+        if ocr.joined_contains(kw) {
+            if let Some(w) = ocr.words.iter().find(|w| w.norm().contains(kw)) {
+                return Some(w.text.trim().to_string());
+            }
+            return Some((*kw).to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn classify_result_keywords(ocr: &OcrResult) -> Option<RedeemStatus> {
+    classify_result_with_reason(ocr).map(|(st, _)| st)
+}
+
 fn is_result_popup(ocr: &OcrResult) -> bool {
-    classify_result_keywords(ocr).is_some()
+    if is_home_top_bar(ocr) {
+        return false;
+    }
+    let Some((status, _)) = classify_result_with_reason(ocr) else {
+        return false;
+    };
+    let has_confirm_btn = find_word_in_band(
+        ocr,
+        &["确认", "確認", "确定", "確定", "OK", "关闭", "關閉"],
+        0.25..=0.75,
+        0.50..=0.92,
+    )
+    .is_some();
+    if has_confirm_btn {
+        return true;
+    }
+    // 兜底：实机成功弹窗若「确认」按钮偶发漏字，仍凭强特征标题/副标题识别。
+    status == RedeemStatus::Success
+        && (ocr.joined_contains("礼包码使用成功")
+            || ocr.joined_contains("禮包碼使用成功")
+            || ocr.joined_contains("请前往收件箱")
+            || ocr.joined_contains("請前往收件箱"))
 }
 
 fn is_settings_page(ocr: &OcrResult) -> bool {
@@ -254,6 +323,50 @@ fn find_word_in_band(
     None
 }
 
+fn find_home_quit_card_x(ocr: &OcrResult) -> Option<f64> {
+    for w in &ocr.words {
+        let cy = w.center_y();
+        if !(0.74..=0.92).contains(&cy) || !(0.40..=0.98).contains(&w.x) {
+            continue;
+        }
+        let t = w.norm();
+        if t.contains("退出游戏") || t.contains("退出遊戲") {
+            return Some(w.x);
+        }
+    }
+    None
+}
+
+/// 在推荐页底排卡片标签带中精准定位「设置」图标中心坐标。
+///
+/// 安全约束：
+/// - 仅匹配底排标签带 `y ∈ [0.74, 0.92]`、`x ∈ [0.12, 0.88]`（避开右侧半截露边）；
+/// - 必须完整包含「设置 / 設置」，拒收含「退出」或过宽（`w > 0.16`）的合并识别框；
+/// - 若同屏出现「退出游戏」，要求「设置」中心严格位于其左侧至少 `0.08`，杜绝误点退出游戏。
+fn find_home_settings_card(ocr: &OcrResult) -> Option<(f64, f64)> {
+    let quit_x = find_home_quit_card_x(ocr);
+    for w in &ocr.words {
+        let cy = w.center_y();
+        if !(0.74..=0.92).contains(&cy) || !(0.12..=0.88).contains(&w.x) || w.w > 0.16 {
+            continue;
+        }
+        let t = w.norm();
+        if t.contains("退出") {
+            continue;
+        }
+        if t.contains("设置") || t.contains("設置") {
+            if let Some(qx) = quit_x {
+                if w.x + 0.08 >= qx {
+                    continue;
+                }
+            }
+            // 「设置」文字在卡片正下方（y≈0.835），往上偏移落在大图标按钮中心（y≈0.715）。
+            return Some((w.x, (cy - 0.12).clamp(0.66, 0.78)));
+        }
+    }
+    None
+}
+
 fn input_box_is_placeholder(ocr: &OcrResult) -> bool {
     ocr.words.iter().any(|w| {
         let cy = w.center_y();
@@ -270,6 +383,8 @@ pub struct CnGiftCode {
     dialog_phase: DialogPhase,
     paste_retries: u32,
     scroll_attempts: u32,
+    home_nav_steps: u32,
+    home_quit_edge_waits: u32,
     results: Vec<(String, RedeemStatus)>,
     pending: Vec<SideEffect>,
     done: bool,
@@ -290,6 +405,8 @@ impl CnGiftCode {
             dialog_phase: DialogPhase::PrepareClipboard,
             paste_retries: 0,
             scroll_attempts: 0,
+            home_nav_steps: 0,
+            home_quit_edge_waits: 0,
             results: Vec::new(),
             pending: Vec::new(),
             done: false,
@@ -391,6 +508,8 @@ impl Scenario for CnGiftCode {
         self.dialog_phase = DialogPhase::PrepareClipboard;
         self.paste_retries = 0;
         self.scroll_attempts = 0;
+        self.home_nav_steps = 0;
+        self.home_quit_edge_waits = 0;
         self.results.clear();
         self.done = false;
         self.empty_warned = false;
@@ -416,18 +535,71 @@ impl Scenario for CnGiftCode {
 
         match screen {
             GcScreen::ResultPopup => {
-                let status = classify_result_keywords(ctx.ocr).unwrap_or(RedeemStatus::Submitted);
-                if self.current_idx < self.codes.len()
-                    && matches!(
-                        self.dialog_phase,
-                        DialogPhase::WaitResult { .. } | DialogPhase::VerifyAndConfirm
-                    )
-                {
-                    self.record_current(status);
+                let (detected_status, reason) = classify_result_with_reason(ctx.ocr)
+                    .map(|(st, r)| (st, Some(r)))
+                    .unwrap_or((RedeemStatus::Submitted, None));
+
+                match self.dialog_phase.clone() {
+                    DialogPhase::WaitResult { .. } | DialogPhase::VerifyAndConfirm => {
+                        if let Some(ref r) = reason {
+                            if self.current_idx < self.codes.len() {
+                                let code = &self.codes[self.current_idx];
+                                let idx_display = self.current_idx + 1;
+                                let total = self.codes.len();
+                                self.log(
+                                    if detected_status == RedeemStatus::Invalid {
+                                        "Warn"
+                                    } else {
+                                        "Success"
+                                    },
+                                    format!(
+                                        "国服礼包码：[{idx_display}/{total}] {code} 弹窗提示「{r}」，点击确认关闭"
+                                    ),
+                                );
+                            }
+                        }
+                        self.dialog_phase = DialogPhase::CloseDialog {
+                            status: detected_status,
+                            from_timeout: false,
+                            retries: 1,
+                        };
+                    }
+                    DialogPhase::CloseDialog {
+                        status: prev_status,
+                        from_timeout,
+                        retries,
+                    } => {
+                        // 若此前超时推断为 Invalid 但延迟弹出了真实成功/已使用弹窗，允许纠正，
+                        // 避免已使用码被错误保留为 KEEP_UNREDEEMED。
+                        let final_status = if from_timeout
+                            && matches!(
+                                detected_status,
+                                RedeemStatus::Success | RedeemStatus::AlreadyUsed
+                            ) {
+                            detected_status
+                        } else {
+                            prev_status
+                        };
+                        if retries >= MAX_CLOSE_DIALOG_RETRIES {
+                            if self.current_idx < self.codes.len() {
+                                self.record_current(final_status);
+                            }
+                            let msg = "关闭礼包码结果弹窗失败（多次点击确认未生效），已停止".to_string();
+                            self.log("Error", msg.clone());
+                            return StepOutcome::Error(msg);
+                        }
+                        self.dialog_phase = DialogPhase::CloseDialog {
+                            status: final_status,
+                            from_timeout: false,
+                            retries: retries + 1,
+                        };
+                    }
+                    _ => {}
                 }
+
                 let (x, y) = find_word_in_band(
                     ctx.ocr,
-                    &["确定", "確定", "确认", "確認", "OK", "关闭", "關閉"],
+                    &["确认", "確認", "确定", "確定", "OK", "关闭", "關閉"],
                     0.25..=0.75,
                     0.50..=0.92,
                 )
@@ -438,6 +610,8 @@ impl Scenario for CnGiftCode {
 
             GcScreen::GiftDialog => {
                 self.scroll_attempts = 0;
+                self.home_nav_steps = 0;
+                self.home_quit_edge_waits = 0;
                 if self.current_idx >= self.codes.len() {
                     self.done = true;
                     let summary = self.summary();
@@ -448,40 +622,67 @@ impl Scenario for CnGiftCode {
                 let idx_display = self.current_idx + 1;
                 let total = self.codes.len();
 
-                match self.dialog_phase {
+                match self.dialog_phase.clone() {
                     DialogPhase::PrepareClipboard => {
+                        // 只写入系统剪贴板，绝不后台点击文本输入框：
+                        // 在非前台/透明穿透停靠状态下点击 UE Slate 文本输入框会激活 Windows TSF/IME
+                        // (`textinputframework.dll`)，实机触发 0xc000041d 导致游戏闪退。
                         self.pending.push(SideEffect::SetClipboard(code.clone()));
-                        self.click(FALLBACK_INPUT_BOX.0, FALLBACK_INPUT_BOX.1);
                         self.log(
                             "Info",
-                            format!("国服礼包码：[{idx_display}/{total}] 写入剪贴板并聚焦输入框 → {code}"),
+                            format!("国服礼包码：[{idx_display}/{total}] 已复制礼包码到剪贴板 → {code}"),
                         );
                         self.dialog_phase = DialogPhase::PressY;
                         StepOutcome::Wait
                     }
                     DialogPhase::PressY => {
-                        // 再次写入剪贴板避免期间被外部覆盖；SetClipboard 不与手柄 Y 冲突。
+                        // 再次写入剪贴板避免期间被外部覆盖。
+                        // 偶次（首次、第 2 次重试）发手柄 Y 粘贴；奇次（第 1、3 次重试）直接鼠标点击底部「粘贴」按钮。
                         self.pending.push(SideEffect::SetClipboard(code.clone()));
-                        self.log(
-                            "Info",
-                            format!("国服礼包码：[{idx_display}/{total}] 按手柄 Y 粘贴 {code}"),
-                        );
                         self.dialog_phase = DialogPhase::VerifyAndConfirm;
-                        StepOutcome::Act(ActionKind::Y)
-                    }
-                    DialogPhase::VerifyAndConfirm => {
-                        if input_box_is_placeholder(ctx.ocr) && self.paste_retries < MAX_PASTE_RETRIES
-                        {
-                            self.paste_retries += 1;
+                        if self.paste_retries % 2 == 0 {
                             self.log(
-                                "Warn",
+                                "Info",
+                                format!("国服礼包码：[{idx_display}/{total}] 按手柄 Y 粘贴 {code}"),
+                            );
+                            StepOutcome::Act(ActionKind::Y)
+                        } else {
+                            let (px, py) = find_word_in_band(
+                                ctx.ocr,
+                                &["粘贴", "粘貼", "贴上", "貼上"],
+                                0.35..=0.65,
+                                0.68..=0.80,
+                            )
+                            .unwrap_or(FALLBACK_DIALOG_PASTE);
+                            self.click(px, py);
+                            self.log(
+                                "Info",
                                 format!(
-                                    "国服礼包码：输入框仍为占位提示，重试 Y 粘贴（{}/{}）",
-                                    self.paste_retries, MAX_PASTE_RETRIES
+                                    "国服礼包码：[{idx_display}/{total}] 点击弹窗底部「粘贴」({px:.3},{py:.3}) → {code}"
                                 ),
                             );
-                            self.dialog_phase = DialogPhase::PressY;
-                            return StepOutcome::Wait;
+                            StepOutcome::Wait
+                        }
+                    }
+                    DialogPhase::VerifyAndConfirm => {
+                        if input_box_is_placeholder(ctx.ocr) {
+                            if self.paste_retries < MAX_PASTE_RETRIES {
+                                self.paste_retries += 1;
+                                self.log(
+                                    "Warn",
+                                    format!(
+                                        "国服礼包码：输入框仍为占位提示，切换粘贴方式重试（{}/{}）",
+                                        self.paste_retries, MAX_PASTE_RETRIES
+                                    ),
+                                );
+                                self.dialog_phase = DialogPhase::PressY;
+                                return StepOutcome::Wait;
+                            }
+                            let msg = format!(
+                                "礼包码 {code} 粘贴失败（手柄 Y 与点击「粘贴」均未填入输入框），已停止以免空提交"
+                            );
+                            self.log("Error", msg.clone());
+                            return StepOutcome::Error(msg);
                         }
                         let (cx, cy) = find_word_in_band(
                             ctx.ocr,
@@ -499,38 +700,143 @@ impl Scenario for CnGiftCode {
                         StepOutcome::Wait
                     }
                     DialogPhase::WaitResult { ticks } => {
-                        if let Some(status) = classify_result_keywords(ctx.ocr) {
-                            self.record_current(status);
-                            if self.current_idx >= self.codes.len() {
-                                self.done = true;
-                                let summary = self.summary();
-                                self.log("Success", summary.clone());
-                                return StepOutcome::Done(summary);
-                            }
+                        if let Some((status, reason)) = classify_result_with_reason(ctx.ocr) {
+                            let (cx, cy) = find_word_in_band(
+                                ctx.ocr,
+                                &["取消"],
+                                0.30..=0.70,
+                                0.58..=0.72,
+                            )
+                            .unwrap_or(FALLBACK_DIALOG_CANCEL);
+                            self.click(cx, cy);
+                            self.log(
+                                if status == RedeemStatus::Invalid {
+                                    "Warn"
+                                } else {
+                                    "Info"
+                                },
+                                format!(
+                                    "国服礼包码：[{idx_display}/{total}] {code} 提示「{reason}」，点击取消关闭弹窗并跳过"
+                                ),
+                            );
+                            self.dialog_phase = DialogPhase::CloseDialog {
+                                status,
+                                from_timeout: false,
+                                retries: 1,
+                            };
                             return StepOutcome::Wait;
                         }
                         if ticks + 1 >= MAX_WAIT_RESULT_TICKS {
-                            self.record_current(RedeemStatus::Submitted);
-                            if self.current_idx >= self.codes.len() {
-                                self.done = true;
-                                let summary = self.summary();
-                                self.log("Success", summary.clone());
-                                return StepOutcome::Done(summary);
-                            }
+                            // 实机中无效/过期礼包码只闪现 1~2 秒浮动提示后消失，画面留在输入弹窗且旧码未清空。
+                            // 若超时仍留在输入弹窗且未弹出「礼包码使用成功」，按无效跳过并点击「取消」重置弹窗。
+                            let (cx, cy) = find_word_in_band(
+                                ctx.ocr,
+                                &["取消"],
+                                0.30..=0.70,
+                                0.58..=0.72,
+                            )
+                            .unwrap_or(FALLBACK_DIALOG_CANCEL);
+                            self.click(cx, cy);
+                            self.log(
+                                "Warn",
+                                format!(
+                                    "国服礼包码：[{idx_display}/{total}] {code} 提交后未弹出使用成功窗口（可能无效/过期，浮动提示已消失），点击取消关闭弹窗并跳过"
+                                ),
+                            );
+                            self.dialog_phase = DialogPhase::CloseDialog {
+                                status: RedeemStatus::Invalid,
+                                from_timeout: true,
+                                retries: 1,
+                            };
                             return StepOutcome::Wait;
                         }
                         self.dialog_phase = DialogPhase::WaitResult { ticks: ticks + 1 };
                         StepOutcome::Wait
                     }
+                    DialogPhase::CloseDialog {
+                        status,
+                        from_timeout,
+                        retries,
+                    } => {
+                        let (next_status, next_from_timeout) = if from_timeout {
+                            if let Some((detected, reason)) = classify_result_with_reason(ctx.ocr) {
+                                self.log(
+                                    if detected == RedeemStatus::Invalid {
+                                        "Warn"
+                                    } else {
+                                        "Info"
+                                    },
+                                    format!(
+                                        "国服礼包码：[{idx_display}/{total}] {code} 补捕获提示「{reason}」"
+                                    ),
+                                );
+                                (detected, false)
+                            } else {
+                                (status, from_timeout)
+                            }
+                        } else {
+                            (status, from_timeout)
+                        };
+
+                        if retries >= MAX_CLOSE_DIALOG_RETRIES {
+                            self.record_current(next_status);
+                            let msg = format!(
+                                "关闭礼包码弹窗失败（{code} 已按「{}」跳过，但多次点击取消未生效），已停止",
+                                next_status.label()
+                            );
+                            self.log("Error", msg.clone());
+                            return StepOutcome::Error(msg);
+                        }
+
+                        let next_retries = retries + 1;
+                        self.dialog_phase = DialogPhase::CloseDialog {
+                            status: next_status,
+                            from_timeout: next_from_timeout,
+                            retries: next_retries,
+                        };
+                        // 优先鼠标点击「取消」；第 3 次重试若仍被遮挡/未响应，辅以一次手柄 B 退出弹窗。
+                        if next_retries == 3 {
+                            self.log(
+                                "Info",
+                                format!(
+                                    "国服礼包码：[{idx_display}/{total}] 弹窗仍未关闭，按手柄 B 重试关闭（{next_retries}/{MAX_CLOSE_DIALOG_RETRIES}）"
+                                ),
+                            );
+                            StepOutcome::Act(ActionKind::Back)
+                        } else {
+                            let (cx, cy) = find_word_in_band(
+                                ctx.ocr,
+                                &["取消"],
+                                0.30..=0.70,
+                                0.58..=0.72,
+                            )
+                            .unwrap_or(FALLBACK_DIALOG_CANCEL);
+                            self.click(cx, cy);
+                            self.log(
+                                "Info",
+                                format!(
+                                    "国服礼包码：[{idx_display}/{total}] 重试点击「取消」关闭弹窗（{next_retries}/{MAX_CLOSE_DIALOG_RETRIES}）"
+                                ),
+                            );
+                            StepOutcome::Wait
+                        }
+                    }
                 }
             }
 
             GcScreen::SettingsPage => {
-                // 若刚提交完礼包码后弹窗自动退回设置页，视为该码已提交并推进。
-                if matches!(self.dialog_phase, DialogPhase::WaitResult { .. })
-                    && self.current_idx < self.codes.len()
-                {
-                    self.record_current(RedeemStatus::Submitted);
+                self.home_nav_steps = 0;
+                self.home_quit_edge_waits = 0;
+                // 弹窗已确认关闭退回设置页：在此统一结算当前码并推进索引，
+                // 确保上一码的输入框已彻底清空，且最后一码不会在弹窗未关闭前提前结束。
+                match self.dialog_phase.clone() {
+                    DialogPhase::CloseDialog { status, .. } if self.current_idx < self.codes.len() => {
+                        self.record_current(status);
+                    }
+                    DialogPhase::WaitResult { .. } if self.current_idx < self.codes.len() => {
+                        self.record_current(RedeemStatus::Submitted);
+                    }
+                    _ => {}
                 }
                 if self.current_idx >= self.codes.len() {
                     self.done = true;
@@ -585,23 +891,75 @@ impl Scenario for CnGiftCode {
                     self.log("Success", summary.clone());
                     return StepOutcome::Done(summary);
                 }
-                let (sx, sy) = if let Some((wx, wy)) =
-                    find_word_in_band(ctx.ocr, &["设置", "設置"], 0.55..=0.95, 0.65..=0.92)
-                {
-                    // 「设置」文字在卡片正下方（y≈0.835），往上偏移落在大图标按钮中心（y≈0.715）。
-                    (wx, (wy - 0.12).clamp(0.65, 0.78))
+                // 优先判定：若底排「设置」卡片已完整可见（如 21:9 宽屏或已滚动到位），
+                // 直接点击 OCR 实时坐标，零手柄操作且绝不误点相邻的「我的战队 / 退出游戏」。
+                if let Some((sx, sy)) = find_home_settings_card(ctx.ocr) {
+                    self.home_nav_steps = 0;
+                    self.home_quit_edge_waits = 0;
+                    self.click(sx, sy);
+                    self.log(
+                        "Info",
+                        format!("国服礼包码：推荐页已识别「设置」卡片，点击 ({sx:.3},{sy:.3})"),
+                    );
+                    return StepOutcome::Wait;
+                }
+
+                // 安全红线：已看到底排最右端的「退出游戏」却未识别到「设置」，
+                // 说明已到列表右边界，停止继续右移（防焦点停在退出游戏），仅原地复查 OCR。
+                if find_home_quit_card_x(ctx.ocr).is_some() {
+                    if self.home_quit_edge_waits < MAX_QUIT_EDGE_WAITS {
+                        self.home_quit_edge_waits += 1;
+                        self.log(
+                            "Warn",
+                            format!(
+                                "国服礼包码：推荐页已见「退出游戏」但未读出「设置」，原地复查（{}/{}）",
+                                self.home_quit_edge_waits, MAX_QUIT_EDGE_WAITS
+                            ),
+                        );
+                        return StepOutcome::Wait;
+                    }
+                    let msg = "推荐页已滚到最右端（见「退出游戏」）仍未识别到「设置」卡片，为防误触已停止".to_string();
+                    self.log("Error", msg.clone());
+                    return StepOutcome::Error(msg);
+                }
+                self.home_quit_edge_waits = 0;
+
+                if self.home_nav_steps >= MAX_HOME_NAV_STEPS {
+                    let msg = format!(
+                        "推荐页已尝试滚动 {} 次仍未找到「设置」卡片，请手动进入「设置 → 礼包码」后再启动",
+                        self.home_nav_steps
+                    );
+                    self.log("Error", msg.clone());
+                    return StepOutcome::Error(msg);
+                }
+
+                self.home_nav_steps += 1;
+                // 前 2 步先发 Down（兼容初始焦点在顶栏「推荐」→ 中间 Banner → 底排卡片行），
+                // 随后逐拍发 Right 将右侧「设置」卡片滚入画面；全程禁止在底排按 A。
+                if self.home_nav_steps <= 2 {
+                    self.log(
+                        "Info",
+                        format!(
+                            "国服礼包码：推荐页未见完整「设置」卡片，手柄下移落到底排（第 {} 步）",
+                            self.home_nav_steps
+                        ),
+                    );
+                    StepOutcome::Act(ActionKind::Down)
                 } else {
-                    FALLBACK_HOME_SETTINGS
-                };
-                self.click(sx, sy);
-                self.log(
-                    "Info",
-                    format!("国服礼包码：推荐页点击下排「设置」({sx:.3},{sy:.3})"),
-                );
-                StepOutcome::Wait
+                    self.log(
+                        "Info",
+                        format!(
+                            "国服礼包码：推荐页未见完整「设置」卡片，手柄右移滚出「设置」（第 {} 步）",
+                            self.home_nav_steps
+                        ),
+                    );
+                    StepOutcome::Act(ActionKind::Right)
+                }
             }
 
             GcScreen::HomeOtherTab => {
+                self.home_nav_steps = 0;
+                self.home_quit_edge_waits = 0;
                 let (rx, ry) = find_word_in_band(ctx.ocr, &["推荐", "推薦"], 0.15..=0.45, 0.02..=0.18)
                     .unwrap_or(FALLBACK_TAB_RECOMMEND);
                 self.click(rx, ry);
@@ -634,6 +992,8 @@ impl Scenario for CnGiftCode {
         self.dialog_phase = DialogPhase::PrepareClipboard;
         self.paste_retries = 0;
         self.scroll_attempts = 0;
+        self.home_nav_steps = 0;
+        self.home_quit_edge_waits = 0;
         self.results.clear();
         self.pending.clear();
         self.done = false;
@@ -726,7 +1086,7 @@ mod tests {
         let eff = s.take_effects();
         assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.680).abs() < 0.02)));
 
-        // 4. 礼包码弹窗：第一拍写剪贴板 + 点输入框
+        // 4. 礼包码弹窗：第一拍仅写入剪贴板（禁止点输入框防触发 IME 闪退）
         let dialog_empty = ocr_words(&[
             ("礼包码", 0.500, 0.270),
             ("请输入正确的礼包码", 0.500, 0.340),
@@ -739,7 +1099,7 @@ mod tests {
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
         let eff = s.take_effects();
         assert!(eff.iter().any(|e| matches!(e, SideEffect::SetClipboard(t) if t == "EFB2026")));
-        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        assert!(!eff.iter().any(|e| matches!(e, SideEffect::Click { .. })), "不得点击文本输入框");
 
         // 5. 第二拍：发送手柄 Y 粘贴
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
@@ -768,5 +1128,380 @@ mod tests {
         // 8. 回到设置页且无剩余码 → Done
         let out = s.step(&make_ctx(&settings_gift));
         assert!(matches!(out, StepOutcome::Done(msg) if msg.contains("成功 1")));
+    }
+
+    #[test]
+    fn home_recommend_scrolls_down_then_right_when_settings_offscreen() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["W7B52M31Y0E".to_string()];
+        s.apply_config(&cfg);
+
+        // 16:9 默认首页：底排只到「我的战队」，未显示「设置」
+        let home_default = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("签约", 0.610, 0.075),
+            ("商店", 0.720, 0.075),
+            ("天梯巅峰赛", 0.145, 0.820),
+            ("活动中心", 0.320, 0.820),
+            ("球队阵容", 0.495, 0.820),
+            ("我的球队", 0.675, 0.820),
+            ("我的战队", 0.850, 0.820),
+        ]);
+        // 前 2 步先 Down 落到底排，绝不盲点固定坐标
+        assert_eq!(s.step(&make_ctx(&home_default)), StepOutcome::Act(ActionKind::Down));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        assert_eq!(s.step(&make_ctx(&home_default)), StepOutcome::Act(ActionKind::Down));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        // 第 3 步开始 Right 滚出「设置」
+        assert_eq!(s.step(&make_ctx(&home_default)), StepOutcome::Act(ActionKind::Right));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+
+        // 滚动后「设置」和「退出游戏」出现 → 立刻精准鼠标点击「设置」，绝不按 A
+        let home_scrolled = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("签约", 0.610, 0.075),
+            ("商店", 0.720, 0.075),
+            ("我的球队", 0.320, 0.820),
+            ("我的战队", 0.500, 0.820),
+            ("设置", 0.680, 0.820),
+            ("退出游戏", 0.860, 0.820),
+        ]);
+        assert_eq!(s.step(&make_ctx(&home_scrolled)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, .. } if (*x - 0.680).abs() < 0.01 && (*y - 0.700).abs() < 0.02
+        )));
+    }
+
+    #[test]
+    fn home_recommend_stops_safely_if_quit_visible_without_settings() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["W7B52M31Y0E".to_string()];
+        s.apply_config(&cfg);
+
+        // 已见「退出游戏」但 OCR 漏读了「设置」：禁止继续 Right，复查 2 拍后安全报错停机
+        let home_quit_only = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("签约", 0.610, 0.075),
+            ("商店", 0.720, 0.075),
+            ("我的战队", 0.500, 0.820),
+            ("退出游戏", 0.860, 0.820),
+        ]);
+        assert_eq!(s.step(&make_ctx(&home_quit_only)), StepOutcome::Wait);
+        assert_eq!(s.step(&make_ctx(&home_quit_only)), StepOutcome::Wait);
+        assert!(matches!(s.step(&make_ctx(&home_quit_only)), StepOutcome::Error(_)));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+    }
+
+    #[test]
+    fn home_recommend_rejects_merged_settings_and_quit_word() {
+        let merged = OcrResult {
+            words: vec![
+                OcrWord::new("设置 退出游戏", 0.770, 0.820, 0.22, 0.04),
+            ],
+            width: 1280,
+            height: 720,
+        };
+        assert!(find_home_settings_card(&merged).is_none());
+    }
+
+    #[test]
+    fn gift_dialog_alternates_y_and_click_paste_and_stops_on_exhaustion() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["W7B52M31Y0E".to_string()];
+        s.apply_config(&cfg);
+
+        let dialog_empty = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("请使用键盘输入", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+
+        // 写剪贴板（不点输入框）
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        // 第 0 次：手柄 Y
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
+        let _ = s.take_effects();
+        // 仍占位 → 重试 1/3
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        // 第 1 次重试：点击底部「粘贴」按钮
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { x, y, .. } if (*x - 0.510).abs() < 0.02 && (*y - 0.734).abs() < 0.02)));
+        // 仍占位 → 重试 2/3 → 手柄 Y
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
+        let _ = s.take_effects();
+        // 仍占位 → 重试 3/3 → 点击底部「粘贴」按钮
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        // 重试耗尽仍为空 → 必须 Error 停止，绝不点「确认」空提交
+        assert!(matches!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Error(_)));
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+    }
+
+    #[test]
+    fn real_success_modal_clicks_confirm_and_advances_to_next_code() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["2H961T48S0R".to_string(), "51Z7P084J2K".to_string()];
+        s.apply_config(&cfg);
+
+        let settings_gift = ocr_words(&[
+            ("设置", 0.115, 0.110),
+            ("游戏设置", 0.220, 0.460),
+            ("礼包码", 0.220, 0.680),
+            ("输入礼包码以领取奖励", 0.250, 0.710),
+        ]);
+        let dialog_empty = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("请使用键盘输入", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        let dialog_filled = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("2H961T48S0R", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        // 实机成功弹窗：居中浅灰弹窗 + 蓝色「确认」(y≈0.595)
+        let real_success = ocr_words(&[
+            ("礼包码使用成功", 0.500, 0.400),
+            ("请前往收件箱收取物品", 0.500, 0.490),
+            ("确认", 0.500, 0.595),
+        ]);
+
+        assert_eq!(classify(&real_success), GcScreen::ResultPopup);
+        assert_eq!(classify_result_keywords(&real_success), Some(RedeemStatus::Success));
+
+        // 走完第一码：写剪贴板 → Y 粘贴 → 点确认 → 弹出「礼包码使用成功」
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_filled)), StepOutcome::Wait);
+        let _ = s.take_effects();
+
+        // 实机成功弹窗 → 点蓝色「确认」(0.500, 0.595)
+        assert_eq!(s.step(&make_ctx(&real_success)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.595).abs() < 0.02)));
+
+        // 回到设置页 → 结算第一码为 Success，并自动点击「礼包码」继续第二码
+        assert_eq!(s.step(&make_ctx(&settings_gift)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("2H961T48S0R") && text.contains("MARK_REDEEMED"))));
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.680).abs() < 0.02)));
+        assert_eq!(s.current_idx, 1);
+    }
+
+    #[test]
+    fn error_toast_on_gift_dialog_clicks_cancel_skips_and_reopens() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["11".to_string(), "W7B52M31Y0E".to_string()];
+        s.apply_config(&cfg);
+
+        let settings_gift = ocr_words(&[
+            ("设置", 0.115, 0.110),
+            ("游戏设置", 0.220, 0.460),
+            ("礼包码", 0.220, 0.680),
+            ("输入礼包码以领取奖励", 0.250, 0.710),
+        ]);
+        let dialog_empty = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("请使用键盘输入", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        let dialog_bad = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("11", 0.350, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        // 实机错误浮动条覆盖输入框和确认按钮，下方「取消」「粘贴」仍可见
+        let dialog_toast = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("礼包码不存在，请重新输入！", 0.500, 0.500),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        assert_eq!(classify(&dialog_toast), GcScreen::GiftDialog);
+
+        // 输入并提交错误码 11
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_bad)), StepOutcome::Wait);
+        let _ = s.take_effects();
+
+        // 捕获浮动错误提示 → 立即点击「取消」(y≈0.646) 并进入 CloseDialog（此时尚不推进索引）
+        assert_eq!(s.step(&make_ctx(&dialog_toast)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.646).abs() < 0.02)));
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("礼包码不存在"))));
+        assert_eq!(s.current_idx, 0);
+
+        // 假设浮动条消失但首次点击取消被拦住，仍留在弹窗 → 重试点击「取消」而非重新粘贴
+        assert_eq!(s.step(&make_ctx(&dialog_bad)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.646).abs() < 0.02)));
+        assert!(!eff.iter().any(|e| matches!(e, SideEffect::SetClipboard(_))));
+
+        // 回到设置页 → 结算 11 为 Invalid (KEEP_UNREDEEMED)，并点击「礼包码」重开流程处理第二码
+        assert_eq!(s.step(&make_ctx(&settings_gift)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("11") && text.contains("KEEP_UNREDEEMED"))));
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.680).abs() < 0.02)));
+        assert_eq!(s.current_idx, 1);
+    }
+
+    #[test]
+    fn missed_transient_toast_times_out_as_invalid_and_clicks_cancel() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["EXPIRED999".to_string()];
+        s.apply_config(&cfg);
+
+        let settings_gift = ocr_words(&[
+            ("设置", 0.115, 0.110),
+            ("游戏设置", 0.220, 0.460),
+            ("礼包码", 0.220, 0.680),
+            ("输入礼包码以领取奖励", 0.250, 0.710),
+        ]);
+        let dialog_empty = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("请使用键盘输入", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        let dialog_filled = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("EXPIRED999", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+
+        // 写剪贴板 → Y 粘贴 → 点确认
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_filled)), StepOutcome::Wait);
+        let _ = s.take_effects();
+
+        // 浮动提示未抓到，连续停留在输入弹窗 MAX_WAIT_RESULT_TICKS 拍
+        for _ in 0..(MAX_WAIT_RESULT_TICKS - 1) {
+            assert_eq!(s.step(&make_ctx(&dialog_filled)), StepOutcome::Wait);
+            assert!(s.take_effects().is_empty());
+        }
+        // 第 MAX_WAIT_RESULT_TICKS 拍：按无效跳过并点击「取消」（最后一码在关窗前不得提前 Done）
+        assert_eq!(s.step(&make_ctx(&dialog_filled)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.646).abs() < 0.02)));
+
+        // 关窗回到设置页 → 结算为「无效 1」（绝非已提交）并 Done
+        let out = s.step(&make_ctx(&settings_gift));
+        assert!(matches!(out, StepOutcome::Done(msg) if msg.contains("无效 1") && msg.contains("已提交 0")));
+    }
+
+    #[test]
+    fn late_success_modal_overrides_timeout_invalid() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["SLOWOK123".to_string()];
+        s.apply_config(&cfg);
+
+        let settings_gift = ocr_words(&[
+            ("设置", 0.115, 0.110),
+            ("游戏设置", 0.220, 0.460),
+            ("礼包码", 0.220, 0.680),
+            ("输入礼包码以领取奖励", 0.250, 0.710),
+        ]);
+        let dialog_empty = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("请使用键盘输入", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        let dialog_filled = ocr_words(&[
+            ("礼包码", 0.500, 0.270),
+            ("请输入正确的礼包码", 0.500, 0.340),
+            ("SLOWOK123", 0.420, 0.445),
+            ("确认", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("粘贴", 0.510, 0.734),
+        ]);
+        let real_success = ocr_words(&[
+            ("礼包码使用成功", 0.500, 0.400),
+            ("请前往收件箱收取物品", 0.500, 0.490),
+            ("确认", 0.500, 0.595),
+        ]);
+
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_filled)), StepOutcome::Wait);
+        let _ = s.take_effects();
+
+        // 先超时进入 CloseDialog(Invalid, from_timeout=true)
+        for _ in 0..MAX_WAIT_RESULT_TICKS {
+            assert_eq!(s.step(&make_ctx(&dialog_filled)), StepOutcome::Wait);
+            let _ = s.take_effects();
+        }
+
+        // 网络延迟后弹出「礼包码使用成功」→ 纠正为 Success 并点击确认
+        assert_eq!(s.step(&make_ctx(&real_success)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { y, .. } if (*y - 0.595).abs() < 0.02)));
+
+        // 回到设置页 → 最终统计应为「成功 1」而非「无效 1」
+        let out = s.step(&make_ctx(&settings_gift));
+        assert!(matches!(out, StepOutcome::Done(msg) if msg.contains("成功 1") && msg.contains("无效 0")));
+    }
+
+    #[test]
+    fn already_used_takes_priority_over_reenter_prompt() {
+        let toast = ocr_words(&[
+            ("该礼包码已使用，请重新输入！", 0.500, 0.500),
+        ]);
+        assert_eq!(classify_result_keywords(&toast), Some(RedeemStatus::AlreadyUsed));
     }
 }
