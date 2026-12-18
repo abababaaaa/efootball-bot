@@ -1091,6 +1091,23 @@ impl StartOptions {
         self
     }
 
+    /// 断点续挂基线：把「已恢复的完成场次」从本次上限里扣掉。
+    ///
+    /// 只改上限，**不恢复任何导航状态、不重放任何按键队列** —— 引擎照常从
+    /// 「识别当前画面」开始。`cap == 0`（无限）保持 0。
+    /// 上限已被基线吃满时保持原值，由调用方在恢复前拒绝（`0` 会被引擎当成无限）。
+    pub fn with_resume_baseline(mut self, base_matches: u64, base_key_matches: u64) -> Self {
+        if self.stop_after_matches > 0 && base_matches < self.stop_after_matches {
+            self.stop_after_matches =
+                crate::checkpoint::remaining(self.stop_after_matches, base_matches);
+        }
+        if self.stop_after_key_matches > 0 && base_key_matches < self.stop_after_key_matches {
+            self.stop_after_key_matches =
+                crate::checkpoint::remaining(self.stop_after_key_matches, base_key_matches);
+        }
+        self
+    }
+
     pub fn with_module(mut self, module_id: impl Into<String>) -> Self {
         self.module_id = module_id.into();
         // 比赛中统一按 A（国际服与国服一致；国服赛中 RT 为误判项）。

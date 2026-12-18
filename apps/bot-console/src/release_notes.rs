@@ -2,7 +2,15 @@
 use bot_sys::update::{is_newer, UpdateInfo};
 use std::{fs, path::Path};
 
-const HISTORY: &str = include_str!("../../../CHANGELOG.md");
+static HISTORY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use std::io::Read;
+    let data = include_bytes!(concat!(env!("OUT_DIR"), "/embedded/history.deflate"));
+    let mut text = String::new();
+    flate2::read::DeflateDecoder::new(&data[..])
+        .read_to_string(&mut text)
+        .expect("embedded changelog");
+    text
+});
 const RECEIPT: &str = "installed-update.json";
 
 pub struct Installed {

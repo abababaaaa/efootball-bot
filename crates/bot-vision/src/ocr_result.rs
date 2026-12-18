@@ -9,7 +9,7 @@
 //! - **行合并**：OCR 常把一句话拆成多个词，判定「关键比赛」这类短语必须先合并；
 //! - **坐标是归一化 0~1**：不同分辨率（1080p / 1440p / 窗口化）共用同一套词表。
 
-use crate::ocr::OcrText;
+use crate::ocr::{normalize, OcrText};
 
 /// 一个识别出的词。
 #[derive(Debug, Clone, PartialEq)]
@@ -40,7 +40,7 @@ impl OcrWord {
         self
     }
 
-    /// 归一化后的文本。第一次访问时算，之后复用。
+    /// 归一化后的文本。
     pub fn norm(&self) -> OcrText {
         OcrText::new(&self.text)
     }
@@ -95,10 +95,10 @@ impl OcrResult {
     pub fn lines(&self) -> Vec<OcrLine> {
         const SAME_LINE_Y: f64 = 0.012;
 
-        let mut sorted = self.words.clone();
+        let mut sorted: Vec<_> = self.words.iter().collect();
         sorted.sort_by(|a, b| a.center_y().total_cmp(&b.center_y()));
 
-        let mut lines: Vec<Vec<OcrWord>> = Vec::new();
+        let mut lines: Vec<Vec<&OcrWord>> = Vec::new();
         for word in sorted {
             match lines.last_mut() {
                 Some(cur) if (word.center_y() - cur[0].center_y()).abs() <= SAME_LINE_Y => {
@@ -116,11 +116,7 @@ impl OcrResult {
                 let x1 = group.iter().map(|w| w.right()).fold(f64::NEG_INFINITY, f64::max);
                 let y = group[0].center_y();
                 let h = group.iter().map(|w| w.h).fold(0.0, f64::max);
-                let text = group
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("");
+                let text = group.iter().map(|w| w.text.as_str()).collect();
                 OcrLine {
                     text,
                     x: (x0 + x1) / 2.0,
@@ -134,50 +130,54 @@ impl OcrResult {
 
     /// 找包含关键词的词（关键词与文本都先归一化）。
     pub fn find_all(&self, keyword: &str) -> Vec<&OcrWord> {
-        let key = OcrText::new(keyword);
-        if key.is_empty() {
-            return Vec::new();
-        }
-        self.words
-            .iter()
-            .filter(|w| w.norm().contains(key.norm()))
+        let key = normalize(keyword);
+        self.words.iter()
+            .filter(|w| !key.is_empty() && normalize(&w.text).contains(&key))
             .collect()
     }
 
-    /// 是否存在关键词。
     pub fn contains(&self, keyword: &str) -> bool {
-        !self.find_all(keyword).is_empty()
+        let key = normalize(keyword);
+        !key.is_empty() && self.words.iter().any(|w| normalize(&w.text).contains(&key))
     }
 
-    /// 任意一个关键词命中。
     pub fn contains_any(&self, keywords: &[&str]) -> bool {
-        keywords.iter().any(|k| self.contains(k))
+        let keys: Vec<_> = keywords.iter().map(|k| normalize(k)).filter(|k| !k.is_empty()).collect();
+        !keys.is_empty() && self.words.iter().any(|w| {
+            let text = normalize(&w.text);
+            keys.iter().any(|key| text.contains(key))
+        })
     }
 
     /// 找包含关键词的行（跨词的短语必须用这个）。
     pub fn find_lines(&self, keyword: &str) -> Vec<OcrLine> {
-        let key = OcrText::new(keyword);
+        let key = normalize(keyword);
         if key.is_empty() {
             return Vec::new();
         }
         self.lines()
             .into_iter()
-            .filter(|l| OcrText::new(&l.text).contains(key.norm()))
+            .filter(|l| normalize(&l.text).contains(&key))
             .collect()
     }
 
     /// 所有行拼成一段（跨行短语匹配用）。
     pub fn joined_text(&self) -> String {
-        self.lines()
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("")
+        self.lines().into_iter().map(|l| l.text).collect()
     }
 
     /// 拼接文本里是否包含关键词。
     pub fn joined_contains(&self, keyword: &str) -> bool {
-        OcrText::new(&self.joined_text()).contains(keyword)
+        self.joined_contains_any(&[keyword])
+    }
+
+    /// 一批关键词共用一次分行、拼接和词典纠错。
+    pub fn joined_contains_any(&self, keywords: &[&str]) -> bool {
+        let text = normalize(&self.joined_text());
+        keywords.iter().any(|k| {
+            let key = normalize(k);
+            !key.is_empty() && text.contains(&key)
+        })
     }
 
     /// 取第一个整数（场次 / 组别 / 等级）。
@@ -296,6 +296,7 @@ mod tests {
             ..Default::default()
         };
         assert!(r.joined_contains("场次3/10"));
+        assert!(r.joined_contains_any(&["取消", "場次３／１０"]));
     }
 
     #[test]
@@ -328,6 +329,8 @@ mod tests {
             words: vec![word("abc", 0.5, 0.5)],
             ..Default::default()
         };
+        assert!(!r.joined_contains("！"));
+        assert!(!r.contains_any(&["", "！"]));
         assert!(r.find_all("").is_empty(), "空关键词不能匹配所有词");
     }
 

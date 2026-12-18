@@ -374,10 +374,7 @@ impl ItemPurchase {
         }
         if self.phase == PurchasePhase::Buying && !items::is_insufficient_points_dialog(ocr) {
             let item_list_now = is_item_list(ocr);
-            let has_dialog_words = ocr.joined_contains("取消")
-                || ocr.joined_contains("确认")
-                || ocr.joined_contains("确定")
-                || ocr.joined_contains("確定");
+            let has_dialog_words = ocr.joined_contains_any(&["取消", "确认", "确定", "確定"]);
             let dialog = (!item_list_now || has_dialog_words)
                 && (matches!(
                     screen,
@@ -729,11 +726,7 @@ impl ItemPurchase {
             }
             // 只有真有弹窗按钮词时才让路，否则 MatchMenu 是宽泛分类，
             // 主页也会落到这里 —— 让路就成了「永远不进 Buying」。
-            if ocr.joined_contains("确认")
-                || ocr.joined_contains("取消")
-                || ocr.joined_contains("確定")
-                || ocr.joined_contains("确定")
-                || ocr.joined_contains("下一步")
+            if ocr.joined_contains_any(&["确认", "取消", "確定", "确定", "下一步"])
             {
                 return None;
             }

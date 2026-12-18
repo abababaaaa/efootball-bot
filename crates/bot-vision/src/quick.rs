@@ -46,7 +46,7 @@
 //! 保活交给 Session::idle_tap 的 RT 节奏。
 
 use crate::probe::{blue_advance_ratio, has_top_right_skip_capsule};
-use crate::{popup, OcrResult, OcrText};
+use crate::{ocr::normalize, popup, OcrResult};
 
 /// 国际服新引擎比赛内可立刻按 A 跳过的回放/进球提示词。
 const INTL_IN_MATCH_CUTSCENE_WORDS: [&str; 6] = [
@@ -139,10 +139,6 @@ pub struct QuickHit {
     pub click_pos: Option<(f64, f64)>,
 }
 
-fn joined(ocr: &OcrResult) -> String {
-    ocr.joined_text()
-}
-
 fn has_word(ocr: &OcrResult, word: &str) -> bool {
     ocr.contains(word)
 }
@@ -152,24 +148,26 @@ pub fn is_difficulty_choice(ocr: &OcrResult) -> bool {
     if ocr
         .lines()
         .iter()
-        .any(|l| l.text.replace(' ', "").contains(DIFFICULTY_TITLE))
+        .any(|l| normalize(&l.text).contains(DIFFICULTY_TITLE))
     {
         return true;
     }
     // HasDifficultyList：≥2 个难度名落在不同的纵坐标（四舍五入到 0.1）
-    let mut ys: Vec<i64> = Vec::new();
-    for d in DIFFICULTIES {
-        for w in &ocr.words {
-            if w.text.replace(' ', "").contains(d) {
+    let mut seen = [false; DIFFICULTIES.len()];
+    let mut first_y = None;
+    for w in &ocr.words {
+        let text = normalize(&w.text);
+        for (i, d) in DIFFICULTIES.iter().enumerate() {
+            if !seen[i] && text.contains(d) {
+                seen[i] = true;
                 let y = (w.y * 10.0).round() as i64;
-                if !ys.contains(&y) {
-                    ys.push(y);
+                if *first_y.get_or_insert(y) != y {
+                    return true;
                 }
-                break;
             }
         }
     }
-    ys.len() >= 2
+    false
 }
 
 /// 游戏启动设定窗（画面模式/分辨率）：确认键是默认焦点，不上移。
@@ -185,6 +183,24 @@ pub fn settings_like(ocr: &OcrResult) -> bool {
 /// 弹窗上带「取消 / 关闭」—— 见到就交回弹窗阶梯，绝不走快通道。
 pub fn popup_has_cancel(ocr: &OcrResult) -> bool {
     has_word(ocr, "取消") || has_word(ocr, "关闭")
+}
+
+// OCR 可能把取消/关闭切成两个词。仅在暗遮罩和白色面板同时存在时
+// 才用同行拼接结果阻止快进，避免背景说明文字误拦截。
+fn dialog_veto(ocr: &OcrResult, frame: Option<(&[u8], u32, u32)>) -> bool {
+    if popup_has_cancel(ocr) || settings_like(ocr) {
+        return true;
+    }
+    let Some((pixels, w, h)) = frame else { return false };
+    if !ocr.words.iter().any(|word| matches!(word.text.trim(), "取" | "关" | "關")) {
+        return false;
+    }
+    let dark = crate::probe::mask_dark_ratio(pixels, w, h);
+    crate::probe::has_center_dialog_panel(pixels, w, h, dark)
+        && ocr.lines().iter().any(|line| {
+            let s = normalize(&line.text);
+            s.contains("取消") || s.contains("关闭") || s.contains("关閉")
+        })
 }
 
 /// 「下一步 / 继续」类纯推进覆盖层（含繁体「繼續」与国际服英文整词 `next`/`continue`）。
@@ -203,10 +219,10 @@ pub fn has_next_step_word(ocr: &OcrResult) -> bool {
 /// `OK` 走整词 O/0 归一（白底白字小字常读成 `0K`），不用拼接子串 ——
 /// 球员名 `Koke` / `Opoku` 会误命中。
 pub fn is_in_match_advance(ocr: &OcrResult) -> bool {
-    let j = joined(ocr);
+    let j = normalize(&ocr.joined_text());
     if IN_MATCH_PUSH_WORDS
         .iter()
-        .any(|w| j.contains(OcrText::new(*w).norm()))
+        .any(|w| j.contains(&normalize(w)))
     {
         return true;
     }
@@ -296,9 +312,8 @@ pub fn quick_advance_for(
             // ① 弹窗 / 设置面板 / 周活动导航页优先：
             // 见到「取消/关闭」、难度设定窗、或明显属于周活动/列表导航页的词时，
             // 绝不由通用快通道盲按「下一步」，交给业务模块自己决定是进还是退。
-            if popup_has_cancel(ocr)
-                || settings_like(ocr)
-                || [
+            if dialog_veto(ocr, frame)
+                || ocr.joined_contains_any(&[
                     "挑战清单",
                     "对阵电脑",
                     "对阵玩家",
@@ -314,9 +329,7 @@ pub fn quick_advance_for(
                     "消耗",
                     "抽取",
                     "使用物品",
-                ]
-                .iter()
-                .any(|w| ocr.joined_contains(w))
+                ])
             {
                 return None;
             }
@@ -390,7 +403,7 @@ pub fn in_match_advance_for(
 ) -> Option<QuickHit> {
     // ⓪ 带「取消/关闭」的弹窗一律交回弹窗阶梯 —— 和 `quick_advance` 同一条否决。
     if let Some(ocr) = ocr {
-        if popup_has_cancel(ocr) || settings_like(ocr) {
+        if dialog_veto(ocr, frame) {
             return None;
         }
     }
@@ -549,6 +562,27 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn split_cancel_needs_dialog_pixels() {
+        let o = ocr_words(&[("取", 0.39, 0.62), ("消", 0.43, 0.62), ("下一步", 0.9, 0.92)]);
+        let mut pixels = vec![0u8; 256 * 256 * 4];
+        for y in 64..205 {
+            pixels[(y * 256 + 64) * 4..(y * 256 + 192) * 4].fill(240);
+        }
+        let frame = Some((pixels.as_slice(), 256, 256));
+        assert!(quick_advance_for(Some(&o), frame, true).is_none());
+        assert!(in_match_advance_for(Some(&o), frame, false).is_none());
+        assert!(quick_advance_for(Some(&o), None, true).is_some());
+    }
+
+    #[test]
+    fn traditional_difficulty_vetoes_advance() {
+        let list = ocr_words(&[("業餘", 0.3, 0.4), ("職業", 0.3, 0.55), ("下一步", 0.9, 0.92)]);
+        assert!(quick_advance_for(Some(&list), None, false).is_none());
+        assert!(is_difficulty_choice(&ocr_words(&[("選擇賽事等級", 0.5, 0.2)])));
+        assert!(is_in_match_advance(&ocr_words(&[("繼續比賽", 0.9, 0.92)])));
     }
 
     #[test]

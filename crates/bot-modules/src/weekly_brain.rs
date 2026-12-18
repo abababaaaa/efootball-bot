@@ -196,10 +196,7 @@ pub fn is_event_intro(ocr: &OcrResult) -> bool {
 /// 积分版活动主页：左上有「前往比赛」，右栏有积分三件套之一。
 pub fn is_event_home(ocr: &OcrResult) -> bool {
     ocr.joined_contains("前往比赛")
-        && (ocr.joined_contains("总活动积分")
-            || ocr.joined_contains("胜场积分")
-            || ocr.joined_contains("球员加分")
-            || ocr.joined_contains("主要奖励"))
+        && (ocr.joined_contains_any(&["总活动积分", "胜场积分", "球员加分", "主要奖励"]))
 }
 
 /// 阵容挑战（Team Effort）主页：固定词三件套。
@@ -208,24 +205,22 @@ pub fn is_event_home(ocr: &OcrResult) -> bool {
 /// 收「活动已完成」是因为赛程打完的主页没有「下一场比赛」行，不收就会漏成 None
 /// → 场景层按弹窗盲按 A，在已完成的活动上反复按前往比赛（2026-11-27 实机）。
 pub fn is_team_effort_home(ocr: &OcrResult) -> bool {
-    if ocr.joined_contains("选择赛事等级")
-        || ocr.joined_contains("赛程表")
-        || ocr.joined_contains("我的联赛积分")
-        || ocr.joined_contains("兑换积分")
-        || ocr.joined_contains("赛季纪录")
+    if ocr.joined_contains_any(&[
+        "选择赛事等级", "赛程表", "我的联赛积分", "兑换积分",
+        "赛季纪录",
+    ])
     {
         return false;
     }
     ocr.joined_contains("前往比赛")
         && ocr.joined_contains("赛程")
-        && (ocr.joined_contains("下一场比赛")
-            || ocr.joined_contains("赛事等级")
+        && (ocr.joined_contains_any(&["下一场比赛", "赛事等级"])
             || is_activity_completed(ocr))
 }
 
 /// 阵容挑战主页的完成态：赛程全部打完，标题换成固定文案。
 pub fn is_activity_completed(ocr: &OcrResult) -> bool {
-    ocr.joined_contains("活动已完成") || ocr.joined_contains("收件箱领取奖励")
+    ocr.joined_contains_any(&["活动已完成", "收件箱领取奖励"])
 }
 
 /// 比赛历史页：★必须在任何弹窗 / 主页判定之前。
@@ -244,8 +239,7 @@ pub fn is_match_history(ocr: &OcrResult) -> bool {
 ///
 /// 面板右上角「B 关闭」是蓝色按钮，会被 YOLO 判成 `btn_confirm`。
 pub fn is_advice_panel(ocr: &OcrResult) -> bool {
-    ocr.joined_contains("建议列表")
-        || ocr.joined_contains("场比赛的建议")
+    ocr.joined_contains_any(&["建议列表", "场比赛的建议"])
         || (any_word_at(ocr, "关闭", |w| w.center_y() < 0.16)
             && (any_word(ocr, "分析师") || any_word(ocr, "建议")))
 }
@@ -312,7 +306,7 @@ pub fn is_match_plan_invalid_popup(ocr: &OcrResult) -> bool {
 /// 比赛计划编辑页（底栏 Y 打开的阵容页）。
 pub fn is_squad_lineup_edit(ocr: &OcrResult) -> bool {
     has_squad_sidebar(ocr)
-        && (ocr.joined_contains("实时更新评价") || ocr.joined_contains("球员详细数据"))
+        && (ocr.joined_contains_any(&["实时更新评价", "球员详细数据"]))
 }
 
 /// 「自动配置球员」选项弹窗（编辑页背后侧边栏仍在 + 屏中部出现「重视」）。
@@ -457,8 +451,7 @@ pub fn classify(ocr: &OcrResult, frame: Frame<'_>) -> WkScreen {
     }
 
     // 11) 盖层弹窗门控。
-    let popup_on_top = ocr.joined_contains("下一步")
-        || ocr.joined_contains("确认")
+    let popup_on_top = ocr.joined_contains_any(&["下一步", "确认"])
         || find_button(ocr, "OK").is_some_and(|w| w.center_y() < 0.85);
     let event_home_body = is_event_home(ocr);
     let team_effort_home_body = is_team_effort_home(ocr);

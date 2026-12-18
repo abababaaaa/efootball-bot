@@ -180,6 +180,9 @@ pub struct RealIo {
     last_dhash: u64,
     /// 上一次真正提交 OCR 时的 dHash：UI 区域没变（汉明距离 ≤ 3）就不重复推理。
     last_submit_dhash: Option<u64>,
+    submitted_ui: Option<LocalUi>,
+    unchanged_since_submit: bool,
+    navigation_needs_frame: bool,
     /// 刚按过键 / 点过鼠标：下一拍必须立刻重读（动作后闭环验证）。
     force_ocr: bool,
     /// 上一发 OCR 用的语义 ROI；ROI 读到 0 词时下一发自动回退全图。
@@ -455,6 +458,9 @@ impl RealIo {
             last_vision_submit_ms: None,
             last_dhash: 0,
             last_submit_dhash: None,
+            submitted_ui: None,
+            unchanged_since_submit: false,
+            navigation_needs_frame: false,
             force_ocr: true,
             last_roi: crate::ort_ocr::OcrRoi::Full,
             roi_force_full: false,
@@ -1020,6 +1026,13 @@ impl RealIo {
         self.black_streak = 0;
         self.last_was_black = false;
 
+        // 比较连续帧，不能只靠稀疏 dHash 判定完全相同。保留抓帧时间和看门狗计数。
+        self.unchanged_since_submit = self.unchanged_since_submit
+            && reusable_menu(self.last_screen)
+            && self.last_frame.as_ref().is_some_and(|old| {
+                old.w == f.w && old.h == f.h && old.bgra == f.bgra
+            });
+
         // 探针（像素统计）算进「取帧」：包含角区、亮度、草地/暗光草地、右上角徽标、右下角蓝键与整幅白底。
         let t_probe = Instant::now();
         let (probe, mostly_light, dhash) = bot_vision::probe_all_with_dhash(&f.bgra, f.w, f.h);
@@ -1151,8 +1164,47 @@ impl MatchMotion {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct LocalUi {
+    size: Option<(u32, u32)>,
+    dialog: bool,
+    skip: bool,
+    blue: bool,
+}
+
+impl LocalUi {
+    fn changed(self, prior: Option<Self>, hash: u64, submitted: Option<u64>) -> bool {
+        prior != Some(self) || submitted.is_none_or(|h| {
+            bot_vision::dhash_distance(h, hash) > bot_vision::UI_DHASH_STILL_MAX_DIST
+        })
+    }
+}
+
+fn reusable_menu(screen: Screen) -> bool {
+    matches!(screen, Screen::MainMenu | Screen::MatchHub | Screen::CnWeeklyPage)
+}
+
+fn refresh_interval(identical: bool, screen: Screen, full_text: bool) -> u64 {
+    if identical && full_text && reusable_menu(screen) {
+        5_000
+    } else {
+        2_500
+    }
+}
+
+#[cfg(test)]
 fn classify_frame(
     ocr: &bot_engine::OcrSnapshot,
+    probe: &bot_engine::classify::ProbeInput,
+    dets: bot_engine::classify::DetCounts,
+    ctx: bot_engine::classify::ClassifyContext,
+    t: &ProbeThresholds,
+) -> (Screen, String, bool) {
+    classify_prepared(&bot_engine::classify::PreparedOcr::new(ocr), probe, dets, ctx, t)
+}
+
+fn classify_prepared(
+    ocr: &bot_engine::classify::PreparedOcr<'_>,
     probe: &bot_engine::classify::ProbeInput,
     dets: bot_engine::classify::DetCounts,
     ctx: bot_engine::classify::ClassifyContext,
@@ -1164,7 +1216,7 @@ fn classify_frame(
         corner_min: t.corner_content_min,
         mask_min: t.mask_min,
     };
-    let out = bot_engine::classify::classify(ocr, probe, dets, ctx, thresholds);
+    let out = bot_engine::classify::classify_prepared(ocr, probe, dets, ctx, thresholds);
     (
         out.screen,
         format!("{} · {}", out.evidence, format_probe_evidence(probe)),
@@ -1230,6 +1282,16 @@ fn fingerprint(bgra: &[u8]) -> u64 {
 
 impl EngineIo for RealIo {
     fn refresh_navigation(&mut self) {
+        self.cached_probe = None;
+        self.peeked_new = false;
+        self.navigation_needs_frame = true;
+        if let Some(v) = self.vision.as_mut() {
+            v.invalidate_detections();
+        }
+        self.pending_ocr_check = self.vision.is_some();
+        self.last_dets = Default::default();
+        self.last_det_boxes.clear();
+        self.last_det_total = 0;
         self.force_ocr = true;
         self.roi_force_full = true;
         if let Some(v) = self.vision.as_ref() {
@@ -1299,6 +1361,15 @@ impl EngineIo for RealIo {
                 evidence: probe_note, ..Default::default() });
         }
         self.last_fingerprint = fp;
+
+        // 复核必须看到请求之后的新帧，不能重新识别抓图超时留下的旧像素。
+        if self.navigation_needs_frame {
+            if !got_new {
+                return Ok(Observation { screen: Screen::Unknown, hold: Some("等待当前画面识别"),
+                    evidence: probe_note, ..Default::default() });
+            }
+            self.navigation_needs_frame = false;
+        }
 
         if is_same {
             self.stale_streak = self.stale_streak.saturating_add(1);
@@ -1374,19 +1445,31 @@ impl EngineIo for RealIo {
             } else {
                 true
             };
-            // UI 区域 dHash 门控：背景流光不触发推理；UI 真变了 / 刚按过键 / 2.5s 保活才读。
-            let ui_changed = self.last_submit_dhash.map_or(true, |h| {
-                bot_vision::dhash_distance(h, self.last_dhash) > bot_vision::UI_DHASH_STILL_MAX_DIST
-            });
+            // 局部按钮与面板独立于 dHash。完全静止的菜单最多复用 5 秒，动作后强制刷新。
+            let local = LocalUi {
+                size: self.last_frame.as_ref().map(|f| (f.w, f.h)),
+                dialog: self.last_center_dialog_panel,
+                skip: self.last_top_right_skip_capsule,
+                blue: self.last_probe.blue_advance_ratio >= bot_vision::quick::PIXEL_STRONG_MIN,
+            };
+            let ui_changed = local.changed(self.submitted_ui, self.last_dhash, self.last_submit_dhash);
+            // 异步回包可能来自切页前。尺寸或控件变化时先复核，避免旧文字与新按钮组合。
+            if self.submitted_ui.is_some_and(|prior| prior != local) {
+                fresh_ocr_ready = false;
+                self.force_ocr = true;
+                self.roi_force_full = true;
+            }
             // 画面真正切换时立刻作废上一页残留的 YOLO 检测计数，避免「新画面 + 旧按钮」跨帧误判。
             if ui_changed && self.last_det_total > 0 {
                 self.last_dets = bot_engine::classify::DetCounts::default();
                 self.last_det_boxes.clear();
                 self.last_det_total = 0;
             }
-            let keepalive = self
-                .last_vision_submit_ms
-                .map_or(true, |t| now_det.saturating_sub(t) >= 2_500);
+            let refresh_ms = refresh_interval(self.unchanged_since_submit, self.last_screen,
+                !self.last_ocr.words.is_empty() && !self.pending_ocr_check
+                    && self.last_roi == crate::ort_ocr::OcrRoi::Full);
+            let keepalive = self.last_vision_submit_ms
+                .map_or(true, |t| now_det.saturating_sub(t) >= refresh_ms);
             let gate_open = ui_changed || keepalive;
             // 国际服比赛中 3D 镜头每帧都在动，`ui_changed` 常年为真；只要当前未出现弹窗暗遮罩或居中弹窗，
             // 不因 3D 画面变动置 `pending_ocr_check = true` 阻塞输入，允许像素快通道零等待跳过过场。
@@ -1428,6 +1511,8 @@ impl EngineIo for RealIo {
                     if let Some(request) = accepted {
                         self.last_vision_submit_ms = Some(now_det);
                         self.last_submit_dhash = Some(self.last_dhash);
+                        self.submitted_ui = Some(local);
+                        self.unchanged_since_submit = true;
                         self.force_ocr = false;
                         self.roi_force_full = false;
                         self.last_roi = roi;
@@ -1522,15 +1607,16 @@ impl EngineIo for RealIo {
         dets_for_cls.center_dialog_panel =
             dets_for_cls.center_dialog_panel || self.last_center_dialog_panel;
         self.frame_seq = self.frame_seq.saturating_add(1);
-        let (mut screen, mut evidence, mut weak_fallback) = classify_frame(
-            &self.last_ocr,
+        let prepared = bot_engine::classify::PreparedOcr::new(&self.last_ocr);
+        let (mut screen, mut evidence, mut weak_fallback) = classify_prepared(
+            &prepared,
             &self.last_probe,
             dets_for_cls,
             ctx,
             &self.probes,
         );
         if screen == Screen::Unknown && self.ocr_received > 0
-            && bot_engine::classify::match_scene_candidate(&self.last_ocr, &self.last_probe, dets_for_cls)
+            && prepared.candidate(&self.last_probe, dets_for_cls)
         {
             if !is_same && self.match_motion.observe(self.last_dhash, now) {
                 screen = Screen::InMatch;
@@ -1561,8 +1647,8 @@ impl EngineIo for RealIo {
         } else if screen == Screen::InMatch
             && self.last_match_ctx_ms.is_none_or(|at| now.saturating_sub(at) >= 45_000)
         {
-            let independent = !ctx.allow_corner_in_match || classify_frame(
-                &self.last_ocr, &self.last_probe, dets_for_cls,
+            let independent = !ctx.allow_corner_in_match || classify_prepared(
+                &prepared, &self.last_probe, dets_for_cls,
                 bot_engine::ClassifyContext { allow_corner_in_match: false, ..ctx },
                 &self.probes,
             ).0 == Screen::InMatch;
@@ -2652,13 +2738,42 @@ mod tests {
         assert!(!m.observe(0, 6000));
     }
 
+    #[test]
+    fn local_change_wakes_even_with_equal_hash() {
+        use super::LocalUi;
+        let base = LocalUi { size: Some((1280, 720)), dialog: false, skip: false, blue: false };
+        assert!(!base.changed(Some(base), 0, Some(0)));
+        for ui in [
+            LocalUi { dialog: true, ..base },
+            LocalUi { skip: true, ..base },
+            LocalUi { blue: true, ..base },
+            LocalUi { size: Some((1920, 1080)), ..base },
+        ] {
+            assert!(ui.changed(Some(base), 0, Some(0)));
+            assert!(base.changed(Some(ui), 0, Some(0)));
+        }
+        assert!(base.changed(Some(base), u64::MAX, Some(0)));
+    }
+
+    #[test]
+    fn static_menu_reuse_is_bounded() {
+        use super::{refresh_interval, Screen};
+        assert_eq!(refresh_interval(true, Screen::MainMenu, true), 5000);
+        assert_eq!(refresh_interval(false, Screen::MainMenu, true), 2500);
+        assert_eq!(refresh_interval(true, Screen::MainMenu, false), 2500);
+        assert_eq!(refresh_interval(true, Screen::InMatch, true), 2500);
+        assert_eq!(refresh_interval(true, Screen::HasConfirm, true), 2500);
+    }
+
     /// 离线独立帧诊断，不连接游戏，不将目录名当成实际决策依据。
     #[test]
     #[ignore = "需要本地精华图库及 OCR 模型"]
     fn curated_frames() {
         use std::io::Write;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let data = root.join("dataset_work/for_xanylabeling");
+        let data = std::env::var_os("EBOT_REPLAY_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("dataset_work/for_xanylabeling"));
+        std::fs::create_dir_all(root.join("dataset_work")).unwrap();
         let mut files: Vec<_> = std::fs::read_dir(data).unwrap().map(|f| f.unwrap().path())
             .filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
         files.sort();
@@ -2667,6 +2782,9 @@ mod tests {
         assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
         let mut out = std::fs::File::create(root.join("dataset_work/curated-replay.tmp")).unwrap();
         let mut conflicts = Vec::new();
+        let mut labeled = 0;
+        let mut wrong = 0;
+        let mut missed = 0;
         let mut focus_cases = 0;
         let mut repeated_cases = 0;
         writeln!(out, "file\tscreen\tpopup\tmatch_hint\tevidence\tcold_screen\tdialog\tcandidate\tcold_evidence").unwrap();
@@ -2687,10 +2805,11 @@ mod tests {
             };
             let mut dets = crate::vision_client::to_det_counts(&boxes);
             dets.center_dialog_panel |= p.has_center_dialog_panel;
-            let (cold, cold_evidence, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            let prepared = bot_engine::classify::PreparedOcr::new(&snap);
+            let (cold, cold_evidence, _) = super::classify_prepared(&prepared, &super::to_probe_input(&p, light),
                 dets, bot_engine::ClassifyContext { cn: true, allow_corner_in_match: false, ..Default::default() },
                 &super::ProbeThresholds::default());
-            let (screen, evidence, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            let (screen, evidence, _) = super::classify_prepared(&prepared, &super::to_probe_input(&p, light),
                 dets, bot_engine::ClassifyContext { cn: true, ..Default::default() },
                 &super::ProbeThresholds::default());
             let frame = Some((pixels.as_slice(), w, h));
@@ -2706,16 +2825,29 @@ mod tests {
             let name = path.file_name().unwrap().to_str().unwrap();
             let key = name.split('_').next().unwrap();
             let expected = match key {
-                "0255" | "0256" | "0260" | "0263" | "0265" | "1032" | "0846" | "0853" => Some(HasConfirm),
+                "0255" | "0256" | "0260" | "0263" | "0265" | "1032" => Some(CnWeeklyPage),
+                "0846" | "0853" => Some(HasConfirm),
+                // 04 分组中的五张比赛回放，以及三张右下角 RT 跳过的暗场动画。
+                "0038" | "0056" | "0100" | "0122" | "0131" | "0042" | "0045" | "0103" => Some(InMatch),
                 "0186" | "0241" | "0252" | "0356" | "0379" | "0613" | "0686" | "0911" => Some(InMatch),
                 "0271" | "0275" | "0280" => Some(CampaignGridPage),
                 "0002" | "0004" | "0024" | "0067" => Some(CnWeeklyPage),
                 _ => None,
             };
+            if let Some(want) = expected {
+                labeled += 1;
+                if cold == Unknown { missed += 1; }
+                else if cold != want { wrong += 1; }
+            }
             if expected.is_some_and(|want| cold != want || screen != want) {
                 conflicts.push(format!("{name} 期望 {expected:?}，实际 {cold:?}/{screen:?}"));
             }
-            if matches!(name.split('_').nth(1), Some("02" | "03" | "04" | "05" | "07" | "09"))
+            if matches!(key, "0042" | "0045" | "0103") {
+                eprintln!("{key} 蓝键 {:.3}，{dets:?}，{hint}，{:?}", p.blue_advance_ratio,
+                    snap.words.iter().filter(|w| w.y > 0.8).map(|w| (&w.text, w.x, w.y)).collect::<Vec<_>>());
+                if hint != "RT" { conflicts.push(format!("{name} 未识别 RT 跳过")); }
+            }
+            if expected != Some(InMatch) && matches!(name.split('_').nth(1), Some("02" | "03" | "04" | "05" | "07" | "09"))
                 && (screen == InMatch || cold == InMatch) {
                 conflicts.push(format!("{name} 非比赛页面被当作比赛"));
             }
@@ -2734,6 +2866,8 @@ mod tests {
             if i % 100 == 0 { eprintln!("已验证 {} / {}", i + 1, files.len()); }
         }
         drop(out);
+        eprintln!("冷启动已标注 {labeled}，误判 {wrong}，漏判 {missed}");
+        assert_eq!(labeled, 31);
         assert_eq!(focus_cases, 4);
         assert!(repeated_cases > 0);
         eprintln!("焦点回放 {focus_cases}，重复帧守卫 {repeated_cases}，冲突 {conflicts:?}");

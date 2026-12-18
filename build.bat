@@ -3,6 +3,7 @@ REM Ebot-r formal build script (ASCII only: cmd.exe parses .bat as GBK)
 REM   build.bat         -> release build, exe copied to dist\Ebot-r.exe
 REM   build.bat debug   -> debug build
 REM   build.bat test    -> run all unit tests
+REM   build.bat test replay -> run labeled screenshot suite (EBOT_REPLAY_DIR)
 setlocal
 cd /d "%~dp0"
 set "CARGO_TARGET_DIR=%LOCALAPPDATA%\EfootballBeta\target-msvc"
@@ -26,5 +27,15 @@ if errorlevel 1 (
 exit /b %ERRORLEVEL%
 
 :tests
+if /i "%~2"=="cache" goto cache
+if /i "%~2"=="replay" goto replay
 cargo test --workspace
+exit /b %ERRORLEVEL%
+
+:cache
+cargo test -p bot-console --bin bot-console -- --ignored --exact ort_ocr::cache_replay --nocapture
+exit /b %ERRORLEVEL%
+
+:replay
+cargo test -p bot-console --bin bot-console -- --ignored --exact real_io::tests::curated_frames --nocapture
 exit /b %ERRORLEVEL%

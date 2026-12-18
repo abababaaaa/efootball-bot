@@ -891,6 +891,12 @@ pub struct Engine<I: EngineIo> {
     last_reconnect_log_ms: Option<u64>,
     /// 弹窗焦点决策「挪格失效就退回直接 A」的计数（对应 `ConfirmRepositionRounds`）。
     popup_reposition: u32,
+    /// 当前弹窗的内容身份（OCR 文字指纹）；同屏换弹窗时据此识别身份切换。
+    popup_identity: Option<String>,
+    /// 记录 `popup_identity` 时所在的弹窗类界面。
+    popup_screen: Option<Screen>,
+    /// 当前弹窗连续等待轮数；身份切换时重置，避免沿用旧弹窗的等待。
+    popup_streak: u32,
     /// 上一条弹窗处置日志的「结论」与当时的同屏轮数。
     ///
     /// 为什么要记：弹窗页每帧都会重新判一次焦点，结论不变时**不该再写一行** ——
@@ -974,6 +980,9 @@ impl<I: EngineIo> Engine<I> {
             last_reconnect_ms: None,
             last_reconnect_log_ms: None,
             popup_reposition: 0,
+            popup_identity: None,
+            popup_screen: None,
+            popup_streak: 0,
             popup_last_note: None,
             popup_last_log_streak: 0,
             last_quick_ms: None,
@@ -1008,6 +1017,10 @@ impl<I: EngineIo> Engine<I> {
         self.flow.reset();
         self.navigation = Default::default();
         self.flow_diag.reset();
+        self.popup_identity = None;
+        self.popup_screen = None;
+        self.popup_streak = 0;
+        self.popup_reposition = 0;
     }
 
     /// 注入「按模块 id 造状态机」的工厂（接力用）。
@@ -1313,6 +1326,7 @@ impl<I: EngineIo> Engine<I> {
         // 页面超时只会给一句「页面超时：xx」，而这里的提示能告诉用户
         // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
         let signature = self.io.liveness_signature();
+        self.note_popup_identity(observation.screen, signature.as_deref());
         let (loop_msg, loop_recovery, in_page_progress) = self.flow_diag.observe_page_recovery(
             observation.screen,
             signature.as_deref(),
@@ -1640,8 +1654,8 @@ impl<I: EngineIo> Engine<I> {
         //      RT 型页面，一直按 A 只会空转到页面超时）。
         if !observation.screen.is_popup_like() {
             self.popup_reposition = 0;
-        self.popup_last_note = None;
-        self.popup_last_log_streak = 0;
+            self.popup_last_note = None;
+            self.popup_last_log_streak = 0;
         }
         // 为什么模块优先：共享 `decide` 只认「界面形态」，它能做的是
         // 「弹窗确认 / 结算连按 / 主页开赛」这类通用推进；
@@ -1671,7 +1685,7 @@ impl<I: EngineIo> Engine<I> {
             .module_id()
             .is_some_and(|m| m.starts_with("cn"))
             && self.brain.is_some()
-            && self.session.streak() >= 3;
+            && self.popup_streak >= 3;
         let cn_giftcode_dialog =
             self.session.module_id() == Some(bot_core::catalog::ids::CN_GIFT_CODE)
                 && self.io.ocr_result().is_some_and(|ocr| {
@@ -1713,7 +1727,14 @@ impl<I: EngineIo> Engine<I> {
             dec
         } else if let navigation::Route::Move { action, next, goal } = route {
             if self.navigation.sent >= 3 && now.saturating_sub(self.last_action_ms) >= self.config.retap_after_ms {
-                let reason = format!("导航停滞：{} 已尝试 3 次，预期进入{}", page.label(), next.label());
+                if self.navigation.allow_stall_review() {
+                    let reason = format!("导航停滞：{} 已尝试 3 次，预期进入{}；先强制整屏复核再判定", page.label(), next.label());
+                    self.io.capture_frame("nav-review", &reason);
+                    self.io.log("Warn", &reason);
+                    self.io.refresh_navigation();
+                    return LoopOutcome::Continue;
+                }
+                let reason = format!("导航停滞：{} 已尝试 3 次，强制复核后仍未进入{}，停止操作", page.label(), next.label());
                 self.io.capture_frame("nav-stall", &reason);
                 self.io.log("Warn", &reason);
                 let _ = self.session.stop();
@@ -2206,6 +2227,45 @@ impl<I: EngineIo> Engine<I> {
         out
     }
 
+    /// 跟踪弹窗内容身份：同屏换弹窗时重置等待轮数和焦点复核计数。
+    ///
+    /// 只用 OCR 文字指纹判断身份，不拿焦点结论当身份 —— 同一个弹窗里焦点
+    /// 挪动会让结论来回变，若据此重置等待，B 逃生等保护会被永久绕过。
+    /// 读不到指纹时保留旧身份、继续累计等待（宁可不重置，也不放松保护）。
+    fn note_popup_identity(&mut self, screen: Screen, signature: Option<&str>) {
+        if !screen.is_popup_like() {
+            self.popup_identity = None;
+            self.popup_screen = None;
+            self.popup_streak = 0;
+            self.popup_reposition = 0;
+            self.popup_last_note = None;
+            self.popup_last_log_streak = 0;
+            return;
+        }
+        let content = signature.filter(|s| !s.trim().is_empty());
+        let screen_changed = self.popup_screen != Some(screen);
+        let identity_changed = matches!(
+            (self.popup_identity.as_deref(), content),
+            (Some(old), Some(new)) if old != new
+        );
+        if screen_changed || identity_changed {
+            self.popup_identity = None;
+            self.popup_streak = 1;
+            self.popup_reposition = 0;
+            self.popup_last_note = None;
+            self.popup_last_log_streak = 0;
+            if identity_changed && !screen_changed {
+                self.io.log("Info", "弹窗：内容已切换，重置等待与焦点复核");
+            }
+        } else {
+            self.popup_streak = self.popup_streak.saturating_add(1).max(1);
+        }
+        self.popup_screen = Some(screen);
+        if let Some(content) = content {
+            self.popup_identity = Some(content.to_owned());
+        }
+    }
+
     /// 把「直接 A」细化成「按上下关系挪一格再 A」（对应 C# `PopupBrain.Decide`）。
     ///
     /// **只在**屏是 `Popup` 且当前决策已经是「直接确认」时才动手 —— 模块若给了
@@ -2227,7 +2287,7 @@ impl<I: EngineIo> Engine<I> {
         // A 永不生效的 RT 型页面：30 轮后每 5 轮按一次 B 逃生（`PeriodicBackAction`）。
         // 这条要在焦点判定**之前**，因为那时按什么都不重要了，先脱身。
         // ★比赛内（`self.session.in_match()`）绝不把 A 改写成 B（B 在比赛中是铲球/取消键）。
-        let streak = self.session.streak();
+        let streak = self.popup_streak.max(1);
         if !self.session.in_match() && decide::popup_escape_due(streak) {
             decision.action = ActionKind::Back;
             self.log_popup_change(streak, format!("久按无效（{streak} 轮），B 逃生"), "Info");
@@ -2733,6 +2793,8 @@ mod tests {
         fail_observe: bool,
         /// 收到的存帧请求（tag, reason）。
         captures: Vec<(String, String)>,
+        /// 收到的强制整屏复核请求次数。
+        nav_refreshes: u32,
         /// 每帧返回的掉线重连识别结论（队列空了就一直返回 `None`）。
         probes: VecDeque<Option<ReconnectProbe>>,
         /// 每帧返回的弹窗焦点识别结论（队列空了就一直返回 `None`）。
@@ -2775,6 +2837,7 @@ mod tests {
                 clock: 0,
                 fail_observe: false,
                 captures: Vec::new(),
+                nav_refreshes: 0,
                 probes: VecDeque::new(),
                 popups: VecDeque::new(),
                 quicks: VecDeque::new(),
@@ -2838,6 +2901,9 @@ mod tests {
         }
         fn capture_frame(&mut self, tag: &str, reason: &str) {
             self.captures.push((tag.into(), reason.into()));
+        }
+        fn refresh_navigation(&mut self) {
+            self.nav_refreshes = self.nav_refreshes.saturating_add(1);
         }
         fn reconnect_probe(&mut self) -> Option<ReconnectProbe> {
             if self.probes.len() > 1 {
@@ -4543,6 +4609,148 @@ mod tests {
             warn.as_deref().is_some_and(|w| w.contains("已连续执行 3 次「手柄 🎮A」")),
             "连续 3 次同一动作且超过 9 秒时才应告警，实际：{warn:?}"
         );
+    }
+
+    #[test]
+    fn navigation_stall_reviews_once_before_stopping() {
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::ItemList)]), cfg());
+        e.start("cnweekly", None).unwrap();
+        e.config.retap_after_ms = 0;
+        let mut outcome = LoopOutcome::Continue;
+        for _ in 0..10 {
+            outcome = e.step();
+            if !matches!(outcome, LoopOutcome::Continue) {
+                break;
+            }
+        }
+        assert!(
+            matches!(outcome, LoopOutcome::Completed(ref m) if m.contains("导航停滞") && m.contains("强制复核")),
+            "强制复核仍无效后必须停机：{outcome:?}"
+        );
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Back; 3]);
+        assert_eq!(e.io_mut().nav_refreshes, 1, "停滞后只允许一次强制整屏复核，不能无限重读");
+        assert!(e.io_mut().captures.iter().any(|(tag, _)| tag == "nav-review"));
+        assert!(e.is_halted());
+    }
+
+    #[test]
+    fn navigation_stall_review_recovers_when_forced_read_shows_expected_page() {
+        let mut frames = vec![obs(Screen::ItemList); 4];
+        frames.push(obs(Screen::PointsPage));
+        frames.push(obs(Screen::PointsPage));
+        let mut e = Engine::new(FakeIo::new(frames), cfg());
+        e.start("cnweekly", None).unwrap();
+        e.config.retap_after_ms = 0;
+        for _ in 0..4 {
+            assert!(matches!(e.step(), LoopOutcome::Continue));
+        }
+        assert_eq!(e.io_mut().actions, vec![ActionKind::Back; 3]);
+        assert_eq!(e.io_mut().nav_refreshes, 1);
+        assert!(!e.is_halted(), "复核前不能提前停机");
+
+        // 第 5 拍：强制复核读到预期 PointsPage → 到达并重新规划下一步。
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        assert!(e
+            .io_mut()
+            .logs
+            .iter()
+            .any(|(_, t)| t.contains("到达下一页") && t.contains(Screen::PointsPage.label())));
+        assert_eq!(e.navigation.expected, Some(Screen::LeaguePage));
+        assert_eq!(e.navigation.sent, 1);
+    }
+
+    #[test]
+    fn continuous_scenario_simulation_handles_popup_switch_then_nav_stall() {
+        // 一次会话内连续模拟：同屏弹窗身份切换 → 弹窗结束进入列表页 → 导航停滞复核停机。
+        let frames = vec![
+            obs(Screen::HasConfirm),
+            obs(Screen::HasConfirm),
+            obs(Screen::HasConfirm),
+            obs(Screen::ItemList),
+        ];
+        let mut io = FakeIo::new(frames);
+        for sig in ["弹窗A：确认奖励", "弹窗A：确认奖励", "弹窗B：确认奖励"] {
+            io.signatures.push_back(Some(sig.into()));
+        }
+        for _ in 0..8 {
+            io.popups
+                .push_back(Some(popup_probe(PopupAction::UpThenConfirm, "焦点在下方取消")));
+        }
+        let mut e = Engine::new(io, cfg());
+        e.start("cnweekly", None).unwrap();
+        e.set_brain(Box::new(UpBrain));
+        e.config.retap_after_ms = 0;
+
+        // 前两拍同一弹窗 A：正常挪格两轮。
+        for _ in 0..2 {
+            assert!(matches!(e.step(), LoopOutcome::Continue));
+        }
+        assert_eq!(
+            e.io_mut().actions,
+            vec![
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Up,
+                ActionKind::Confirm
+            ]
+        );
+        assert_eq!(e.popup_streak, 2);
+        assert_eq!(e.popup_reposition, 2);
+
+        // 第 3 拍弹窗身份切到 B：等待轮数与焦点复核计数必须清零，
+        // 不能沿用 A 的第 3 轮（否则会交还模块或退回盲目直接 A）。
+        assert!(matches!(e.step(), LoopOutcome::Continue));
+        assert_eq!(
+            e.io_mut().actions,
+            vec![
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Up,
+                ActionKind::Confirm
+            ],
+            "身份切换后应按新弹窗重新做焦点挪格，不能盲按"
+        );
+        assert_eq!(e.popup_streak, 1);
+        assert_eq!(e.popup_reposition, 1);
+        assert!(e
+            .io_mut()
+            .logs
+            .iter()
+            .any(|(_, t)| t.contains("弹窗：内容已切换")));
+
+        // 弹窗结束进入 ItemList：连续帧确认后连续送出 3 次导航键，
+        // 第 3 次后只允许一次强制复核，仍停在同一页才停机。
+        let mut outcome = LoopOutcome::Continue;
+        for _ in 0..16 {
+            outcome = e.step();
+            if !matches!(outcome, LoopOutcome::Continue) {
+                break;
+            }
+        }
+        assert!(
+            matches!(outcome, LoopOutcome::Completed(ref m) if m.contains("导航停滞") && m.contains("强制复核")),
+            "连续场景最终应安全停机：{outcome:?}"
+        );
+        assert!(e.is_halted());
+        assert_eq!(
+            e.io_mut().actions,
+            vec![
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Up,
+                ActionKind::Confirm,
+                ActionKind::Back,
+                ActionKind::Back,
+                ActionKind::Back
+            ],
+            "弹窗阶段只做焦点挪格，导航阶段只发 3 次返回，复核拍不得盲按"
+        );
+        assert!(e.io_mut().captures.iter().any(|(tag, _)| tag == "nav-review"));
+        assert_eq!(e.io_mut().nav_refreshes, 2, "一次是入页复核，一次是停滞强制复核");
     }
 
     #[test]

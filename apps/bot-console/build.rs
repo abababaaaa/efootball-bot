@@ -63,9 +63,9 @@ fn compress_embedded_assets() {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let want_stamp = format!("{raw_len}:{mtime}");
+        let want_stamp = format!("best:{raw_len}:{mtime}");
 
         let up_to_date = dst_path.is_file()
             && std::fs::read_to_string(&stamp_path)
@@ -75,7 +75,7 @@ fn compress_embedded_assets() {
         if !up_to_date {
             let raw = std::fs::read(&src_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
             enc.write_all(&raw).expect("deflate write");
             let compressed = enc.finish().expect("deflate finish");
             std::fs::write(&dst_path, &compressed).expect("write compressed asset");
@@ -84,6 +84,7 @@ fn compress_embedded_assets() {
         (raw_len, format!("{out_name}.deflate"))
     };
 
+    pack("../CHANGELOG.md", "history");
     let mut code = String::new();
     code.push_str("pub struct EmbeddedAsset {\n");
     code.push_str("    pub rel: &'static str,\n");

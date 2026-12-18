@@ -154,9 +154,7 @@ pub fn classify_stud_screen(ocr: &OcrResult) -> StudScreen {
     }
     if ocr.joined_contains("OK")
         && !ocr.joined_contains("获得")
-        && (ocr.joined_contains("技巧列表")
-            || ocr.joined_contains("技巧训练")
-            || ocr.joined_contains("使"))
+        && (ocr.joined_contains_any(&["技巧列表", "技巧训练", "使"]))
         && !ocr.joined_contains("选择要使用的物品")
         && !ocr.joined_contains("执行训练课")
         && !ocr.joined_contains("付款确认")
@@ -171,7 +169,7 @@ pub fn classify_stud_screen(ocr: &OcrResult) -> StudScreen {
     }
     if ocr.joined_contains("技巧训练")
         && ocr.joined_contains("附加技巧")
-        && (ocr.joined_contains("技巧列表") || ocr.joined_contains("关闭"))
+        && (ocr.joined_contains_any(&["技巧列表", "关闭"]))
     {
         return StudScreen::SkillTraining;
     }
@@ -197,7 +195,7 @@ pub fn classify_stud_screen(ocr: &OcrResult) -> StudScreen {
         return StudScreen::SortPopup;
     }
     if !has_filter_done_button(ocr)
-        && (ocr.joined_contains("未完成培育") || ocr.joined_contains("已完成培育"))
+        && (ocr.joined_contains_any(&["未完成培育", "已完成培育"]))
     {
         return StudScreen::TrainingFilter;
     }
@@ -232,7 +230,7 @@ pub fn classify_stud_screen(ocr: &OcrResult) -> StudScreen {
         return StudScreen::SquadList;
     }
     if has_filter_done_button(ocr)
-        && (ocr.joined_contains("球员筛选") || ocr.joined_contains("俱乐部球队"))
+        && (ocr.joined_contains_any(&["球员筛选", "俱乐部球队"]))
     {
         return StudScreen::Filter;
     }
@@ -246,7 +244,7 @@ pub fn classify_stud_screen(ocr: &OcrResult) -> StudScreen {
         return StudScreen::MyTeamHome;
     }
     if ocr.joined_contains("合约")
-        && (ocr.joined_contains("特殊球员名单") || ocr.joined_contains("可自定义物品"))
+        && (ocr.joined_contains_any(&["特殊球员名单", "可自定义物品"]))
     {
         return StudScreen::ContractHome;
     }

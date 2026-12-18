@@ -208,7 +208,7 @@ fn joined(ocr: &OcrSnapshot) -> String {
 /// 迟早出现「OCR 说命中、分类说没命中」的鬼故事（`OcrText::norm` 的注释里
 /// 已经因为繁体「確認/確認」问题踩过一次）。
 fn norm_text(text: &str) -> String {
-    bot_vision::OcrText::new(text).norm().to_string()
+    bot_vision::ocr::normalize(text)
 }
 
 fn contains(joined: &str, kw: &str) -> bool {
@@ -708,9 +708,38 @@ pub fn classify(
     ctx: ClassifyContext,
     t: Thresholds,
 ) -> Classified {
-    let ws = words_of(ocr);
-    let lines = lines_of(&ws);
-    let j = joined(ocr);
+    classify_prepared(&PreparedOcr::new(ocr), probe, dets, ctx, t)
+}
+
+/// 同一帧的冷启动、常规和比赛候选判定共享文本，保留原词序及分行顺序。
+pub struct PreparedOcr<'a> {
+    ocr: &'a OcrSnapshot,
+    ws: Vec<W>,
+    lines: Vec<(f64, String)>,
+    j: String,
+}
+
+impl<'a> PreparedOcr<'a> {
+    pub fn new(ocr: &'a OcrSnapshot) -> Self {
+        let ws = words_of(ocr);
+        let lines = lines_of(&ws);
+        let j = ws.iter().map(|w| w.norm.as_str()).collect();
+        Self { ocr, ws, lines, j }
+    }
+
+    pub fn candidate(&self, p: &ProbeInput, d: DetCounts) -> bool {
+        candidate_with(self.ocr, p, d, Some(&self.j))
+    }
+}
+
+pub fn classify_prepared(
+    input: &PreparedOcr<'_>,
+    probe: &ProbeInput,
+    dets: DetCounts,
+    ctx: ClassifyContext,
+    t: Thresholds,
+) -> Classified {
+    let PreparedOcr { ocr, ws, lines, j } = input;
 
     let pitch_like = probe.pitch_ratio >= t.pitch_min || probe.dark_pitch_ratio >= t.dark_pitch_min;
     let top_right_has_content = probe.badge_ratio > 0.06;
@@ -1153,10 +1182,14 @@ pub fn classify(
     } else {
         contains(&j, "跳过") || contains(&j, "skip") || ocr.words.len() <= 8
     };
+    // 球员通道与比分动画也会压暗四边。只有蓝键和同位置的跳过文字同时存在，
+    // 才允许放宽遮罩条件；居中按钮、返回键、弹窗文字仍可否决。
+    let dark_skip = ctx.cn && probe.blue_advance_ratio >= bot_vision::quick::PIXEL_STRONG_MIN
+        && ws.iter().any(|w| w.x >= 0.75 && w.y >= 0.84 && w.norm.contains("跳过"));
     if !dets.center_dialog_panel
         && !dets.center_confirm
         && !dets.bottom_left_back
-        && !has_popup_mask(probe, &t)
+        && (!has_popup_mask(probe, &t) || dark_skip)
         && (probe.blue_advance_ratio >= 0.15 || dets.bottom_right_confirm)
         && !has_ok_button(&j, &ws)
         && !contains_any(
@@ -1421,7 +1454,7 @@ pub fn classify(
     }
 
     // 所有专属页面均未命中时，再用独立的场景证据接管中途启动。
-    let scene = match_scene_candidate(ocr, probe, dets);
+    let scene = input.candidate(probe, dets);
     if scene && has_live_match_hud(&ws) {
         hit!(Screen::InMatch, "左上队名和拆分比分 + 全屏场景");
     }
@@ -1490,6 +1523,10 @@ pub fn classify(
 /// 仅用于专属页面均未命中的画面。角区和低文字密度只构成候选，
 /// 无比分或球场证据时还需连续新画面的变化才能接管。
 pub fn match_scene_candidate(ocr: &OcrSnapshot, p: &ProbeInput, d: DetCounts) -> bool {
+    candidate_with(ocr, p, d, None)
+}
+
+fn candidate_with(ocr: &OcrSnapshot, p: &ProbeInput, d: DetCounts, cached: Option<&str>) -> bool {
     let sparse = ocr.words.len() <= 6 && p.mean_luma >= 0.13 && p.badge_ratio > 0.10
         && p.corner_content_ratio >= 0.45 && p.mask_dark_ratio < 0.52;
     if p.mostly_light || (!sparse && (p.mask_dark_ratio >= 0.32 || p.mean_luma < 0.13
@@ -1499,7 +1536,11 @@ pub fn match_scene_candidate(ocr: &OcrSnapshot, p: &ProbeInput, d: DetCounts) ->
         || ocr.words.len() > 18 {
         return false;
     }
-    let text = joined(ocr);
+    let owned;
+    let text = match cached {
+        Some(text) => text,
+        None => { owned = joined(ocr); &owned }
+    };
     !text.to_ascii_lowercase().contains("campaign") && !contains_any(&text, &["返回", "取消", "确认", "确定", "领取", "奖励",
         "购买", "签约", "设置", "活动", "联赛", "新球员", "公告", "登录", "下一步"])
 }
@@ -1570,6 +1611,22 @@ mod tests {
             words,
             width: 1280,
             height: 720,
+        }
+    }
+
+    #[test]
+    fn shared_preprocessing_matches_separate_classifications() {
+        let snap = ocr(vec![w("選擇", 0.3, 0.2), w("賽事等級", 0.5, 0.2), w("下一步", 0.9, 0.9)]);
+        let prepared = PreparedOcr::new(&snap);
+        assert_eq!(prepared.j, joined(&snap));
+        let probe = probe_menu();
+        let d = DetCounts::default();
+        assert_eq!(prepared.candidate(&probe, d), match_scene_candidate(&snap, &probe, d));
+        for allow_corner_in_match in [false, true] {
+            let ctx = ClassifyContext { cn: true, allow_corner_in_match, ..Default::default() };
+            let t = Thresholds::default();
+            assert_eq!(classify_prepared(&prepared, &probe, d, ctx, t),
+                classify(&snap, &probe, d, ctx, t));
         }
     }
 
@@ -2394,6 +2451,21 @@ mod tests {
             Thresholds::default(),
         );
         assert_eq!(res.screen, Screen::InMatch, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn dark_skip_needs_matching_button_and_no_popup() {
+        let run = |x: f64, blue: f32, panel: bool| classify(
+            &ocr(vec![w("RT 跳过", x, 0.93)]),
+            &ProbeInput { mask_dark_ratio: 0.94, blue_advance_ratio: blue, ..probe_menu() },
+            DetCounts { btn_confirm: 1, bottom_right_confirm: true, center_dialog_panel: panel, ..Default::default() },
+            ClassifyContext { cn: true, allow_corner_in_match: false, ..Default::default() },
+            Thresholds::default(),
+        ).screen;
+        assert_eq!(run(0.9, 0.35, false), Screen::InMatch);
+        assert_ne!(run(0.3, 0.35, false), Screen::InMatch);
+        assert_ne!(run(0.9, 0.10, false), Screen::InMatch);
+        assert_ne!(run(0.9, 0.35, true), Screen::InMatch);
     }
 
     #[test]

@@ -812,6 +812,7 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .min_w_0()
         .gap(px(8.))
         .child(head)
+        .child(checkpoint_card(app, state, cx))
         .child(module_settings_card)
         .child(common_settings_card);
 
@@ -881,6 +882,101 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     }
 
     body.into_any_element()
+}
+
+/// 「断点续挂」卡片（可选功能，默认不占位：无存档时整张不渲染）。
+///
+/// 只在安全场次模块上出现，且**必须手动确认账号**后才能点「按断点续挂」——
+/// 不确认就是灰的、点不动。恢复只接续场次，不恢复任何导航或按键状态。
+fn checkpoint_card(
+    app: &ConsoleApp,
+    state: bot_core::RunState,
+    cx: &Context<ConsoleApp>,
+) -> AnyElement {
+    let Some(cp) = app.checkpoint.as_ref() else {
+        return div().into_any_element();
+    };
+    let module_id = app.selected_module.as_ref();
+    let now = crate::checkpoint::now_unix();
+    let fresh = crate::checkpoint::is_fresh(cp, now);
+    let same_module = cp.module_id == module_id;
+    let safe = crate::checkpoint::is_safe_module(module_id);
+    let confirmed = app.checkpoint_account_confirmed;
+    let can_resume = state.can_start() && fresh && same_module && safe && confirmed;
+
+    let module_name = bot_core::catalog::find(&cp.module_id)
+        .map(|m| m.name)
+        .unwrap_or(cp.module_id.as_str());
+    let age_min = now.saturating_sub(cp.saved_at_unix) / 60;
+
+    let mut card = ui::card()
+        .gap(px(8.))
+        .child(ui::card_title("断点续挂（可选）"))
+        .child(ui::tip_row(
+            "存档",
+            ui::Tone::Info,
+            format!(
+                "{module_name} · 已完成 {} 场（关键 {}）· 保存于 {age_min} 分钟前",
+                cp.matches_done, cp.key_matches
+            ),
+        ))
+        .child(ui::tip_row(
+            "边界",
+            ui::Tone::Accent,
+            "只接续已完成场次，不恢复导航状态、不重放任何按键队列；存档 24 小时后失效。",
+        ));
+
+    if !fresh {
+        card = card.child(ui::warn("存档已超过 24 小时，已失效；请丢弃后按新会话启动。"));
+    } else if !safe {
+        card = card.child(ui::warn("当前模块不在安全场次白名单内，不支持断点续挂。"));
+    } else if !same_module {
+        card = card.child(ui::warn(format!(
+            "存档属于「{module_name}」，与当前模块不一致，不能续挂。"
+        )));
+    }
+
+    card = card.child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.))
+            .flex_wrap()
+            .items_center()
+            .child(ui::clickable(
+                ui::btn_outline(if confirmed {
+                    "已确认账号一致（点击取消）"
+                } else {
+                    "我确认当前账号与保存时一致"
+                }),
+                "ckpt-confirm",
+                cx,
+                |me, cx| me.toggle_checkpoint_confirm(cx),
+            ))
+            .child(if can_resume {
+                ui::clickable(ui::btn_primary_sm("按断点续挂"), "ckpt-resume", cx, |me, cx| {
+                    let mid = me.selected_module.to_string();
+                    me.resume_module(&mid, cx);
+                })
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .child(ui::btn_outline_dim("按断点续挂"))
+                    .into_any_element()
+            })
+            .child(ui::clickable(
+                ui::btn_outline("丢弃存档"),
+                "ckpt-discard",
+                cx,
+                |me, cx| me.discard_checkpoint(cx),
+            )),
+    );
+
+    if !confirmed {
+        card = card.child(ui::note("未手动确认账号前，「按断点续挂」不可点击。"));
+    }
+
+    card.into_any_element()
 }
 
 fn cn_hints_body() -> AnyElement {

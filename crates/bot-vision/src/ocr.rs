@@ -209,76 +209,61 @@ impl OcrText {
 
     /// 「x/y」形式的分数（场次进度、满级进度）。
     pub fn fraction(&self) -> Option<(i64, i64)> {
-        let norm = &self.norm;
-        let slash = norm.find('/')?;
-        let left = &norm[..slash];
-        let right = &norm[slash + 1..];
-
-        let l = left
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect::<String>();
-        let r = right
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>();
-        if l.is_empty() || r.is_empty() {
-            return None;
-        }
+        let (left, right) = self.norm.split_once('/')?;
+        let non_digit = |c: char| !c.is_ascii_digit();
+        let l = left.rsplit(non_digit).next()?;
+        let r = right.split(non_digit).next()?;
         Some((l.parse().ok()?, r.parse().ok()?))
     }
 }
 
 /// 归一化主函数。
 pub fn normalize(input: &str) -> String {
-    // 1) 全角 → 半角（数字、字母、常见标点）
-    let half = to_halfwidth(input);
-    // 2) 去掉标点与空白，但保留两个功能性符号：
-    //    `/` —— 场次进度「x/y」；`-` —— 负数差值（经验值/积分可能为负）。
-    //    滤掉它们会让 fraction() 与 first_int() 在真实数据上失效。
-    let stripped: String = half
-        .chars()
-        .filter(|c| c.is_alphanumeric() || is_cjk(*c) || *c == '/' || *c == '-')
-        .collect();
-    // 3) 繁简替换
-    let mut out = stripped;
-    for (from, to) in REPLACEMENTS {
-        if out.contains(from) {
-            out = out.replace(from, to);
+    // 表中的多字短语均等价于逐字映射，测试覆盖每个词条。
+    static MAP: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut map = vec!['\0'; 0xa000 - 0x4e00];
+        for &(from, to) in REPLACEMENTS {
+            for (a, b) in from.chars().zip(to.chars()) {
+                map[a as usize - 0x4e00] = b;
+            }
+        }
+        map
+    });
+    let mut out = String::with_capacity(input.len());
+    let mut unicode_case = false;
+    for c in input.chars() {
+        let c = match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        };
+        match c {
+            '\u{4e00}'..='\u{9fff}' => {
+                let mapped = map[c as usize - 0x4e00];
+                out.push(if mapped == '\0' { c } else { mapped });
+            }
+            '/' | '-' => out.push(c),
+            c if c.is_ascii_alphanumeric() => out.push(c.to_ascii_lowercase()),
+            c if c.is_alphanumeric() || matches!(c, '\u{3400}'..='\u{4dbf}') => {
+                unicode_case = true;
+                out.push(c);
+            }
+            _ => {}
         }
     }
-    // 4) 英文小写（中文不受影响）
-    crate::lexicon::apply_overrides_owned(out.to_lowercase())
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
-}
-
-fn to_halfwidth(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            // 全角 ASCII（！～）→ 半角
-            if (0xFF01..=0xFF5E).contains(&u) {
-                char::from_u32(u - 0xFEE0).unwrap_or(c)
-            } else if u == 0x3000 {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    crate::lexicon::apply_overrides_owned(if unicode_case { out.to_lowercase() } else { out })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_replacement_matches() {
+        for &(from, to) in REPLACEMENTS {
+            assert_eq!(normalize(from), to);
+        }
+    }
 
     #[test]
     fn punctuation_and_spaces_removed() {

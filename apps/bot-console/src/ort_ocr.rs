@@ -66,7 +66,44 @@ pub fn shared_ort_env(dll_path: &Path) -> Result<ort::environment::Environment, 
 fn ensure_ort_env(dll_path: &Path) -> Result<ort::environment::Environment, String> {
     shared_ort_env(dll_path)
 }
+// 缓存完整批次，保持 padding、排序与批大小不变。缓存只属于当前模型会话。
+#[derive(Default)]
+struct RecCache {
+    entries: Vec<(Vec<u8>, Vec<VisionWord>)>,
+    hits: u64,
+    batches: u64,
+    reused: u64,
+    reported: u64,
+    warned: bool,
+    disabled: bool,
+}
+
+fn batch_key(frame: &[u8], w: u32, h: u32, batch: &[(usize, DetBox, f32)], budget: usize) -> Option<Vec<u8>> {
+    let mut bytes = 8;
+    for (_, b, _) in batch {
+        bytes += 16 + (b.x1 - b.x0) as usize * (b.y1 - b.y0) as usize * 4;
+        if bytes > budget { return None; }
+    }
+    let mut key = Vec::with_capacity(bytes);
+    key.extend(w.to_le_bytes());
+    key.extend(h.to_le_bytes());
+    for (_, b, _) in batch {
+        for v in [b.x0, b.y0, b.x1, b.y1] { key.extend(v.to_le_bytes()); }
+        for y in b.y0..b.y1 {
+            let row = y as usize * w as usize;
+            key.extend_from_slice(frame.get((row + b.x0 as usize)*4..(row + b.x1 as usize)*4)?);
+        }
+    }
+    Some(key)
+}
+
+fn same_words(a: &[VisionWord], b: &[VisionWord]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a,b)| a.t == b.t &&
+        [a.x,a.y,a.w,a.h,a.s].map(f32::to_bits) == [b.x,b.y,b.w,b.h,b.s].map(f32::to_bits))
+}
+
 pub struct OrtOcrEngine {
+    cache: Mutex<RecCache>,
     det: Mutex<Session>,
     rec: Mutex<Session>,
     dict: Vec<String>,
@@ -74,6 +111,19 @@ pub struct OrtOcrEngine {
 }
 
 impl OrtOcrEngine {
+    pub fn cache_report(&self) -> Option<String> {
+        let mut c = self.cache.lock().ok()?;
+        if c.disabled && !c.warned {
+            c.warned = true;
+            return Some("[Warn] OCR 批次复核结果不一致，本次模型会话已停用缓存".into());
+        }
+        if c.disabled || c.batches - c.reported < 1024 {
+            return None;
+        }
+        c.reported = c.batches;
+        Some(format!("OCR 全图批次 {}，缓存命中 {}，实际复用 {}", c.batches, c.hits, c.reused))
+    }
+
     pub fn load(
         dll_path: &Path,
         det_path: &Path,
@@ -123,6 +173,7 @@ impl OrtOcrEngine {
             .map_err(|e| format!("加载 ORT rec 模型失败：{e}"))?;
 
         Ok(Self {
+            cache: Mutex::new(RecCache::default()),
             det: Mutex::new(det),
             rec: Mutex::new(rec),
             dict,
@@ -244,7 +295,28 @@ impl OrtOcrEngine {
             .lock()
             .map_err(|_| "ORT rec 会话锁异常".to_string())?;
 
+        let mut cache = self.cache.lock().map_err(|_| "识别缓存锁异常")?;
+        let mut next = Vec::new();
+        let mut budget = 2 * 1024 * 1024;
         for chunk in indexed.chunks(BATCH_SIZE) {
+            if roi == OcrRoi::Full { cache.batches += 1; }
+            let key = if roi == OcrRoi::Full && !cache.disabled && indexed.len() <= 128 {
+                batch_key(bgra, fw, fh, chunk, budget)
+            } else { None };
+            if let Some(k) = &key { budget -= k.len(); }
+            let old = key.as_ref().and_then(|k| cache.entries.iter().position(|(p,_)| p == k));
+            if let Some(i) = old {
+                cache.hits += 1;
+                // 首次及之后每 64 个缓存命中重新推理，比较坐标、置信度和文字。
+                if cache.hits % 64 != 1 {
+                    cache.reused += 1;
+                    let entry = cache.entries.swap_remove(i);
+                    words.extend_from_slice(&entry.1);
+                    next.push(entry);
+                    continue;
+                }
+            }
+            let start = words.len();
             let max_ratio = chunk
                 .iter()
                 .map(|(_, _, r)| *r)
@@ -322,7 +394,18 @@ impl OrtOcrEngine {
                     s: score,
                 });
             }
+            if let Some(i) = old {
+                if !same_words(&cache.entries[i].1, &words[start..]) {
+                    cache.disabled = true;
+                    cache.entries.clear();
+                    next.clear();
+                }
+            }
+            if !cache.disabled {
+                if let Some(k) = key { next.push((k, words[start..].to_vec())); }
+            }
         }
+        if roi == OcrRoi::Full { cache.entries = next; }
 
         order_words(&mut words);
 
@@ -343,6 +426,51 @@ fn order_words(words: &mut [crate::vision_client::VisionWord]) {
         words[start..end].sort_by(|a, b| a.x.total_cmp(&b.x));
         start = end;
     }
+}
+
+#[test]
+#[ignore = "需要 EBOT_REPLAY_DIR 与 ORT 模型"]
+fn cache_replay() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let models = root.join("assets/models/v6-tiny");
+    let dll = root.join("assets/onnxruntime.dll");
+    let load = || OrtOcrEngine::load(&dll, &models.join("PP-OCRv6_det_small.onnx"),
+        &models.join("PP-OCRv6_rec_small.onnx"), &models.join("ppocrv6_small_dict.txt"), 960, 2).unwrap();
+    let engine = load();
+    let uncached = load();
+    uncached.cache.lock().unwrap().disabled = true;
+    let dir = std::env::var_os("EBOT_REPLAY_DIR").unwrap();
+    for prefix in ["0255_", "0846_", "0255_"] {
+        let path = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|s| s == "png")
+                && p.file_stem().unwrap().to_string_lossy().starts_with(prefix)).unwrap();
+        let (pixels, w, h) = bot_capture::load_png_bgra(path.to_str().unwrap()).unwrap();
+        let run = || engine.run_bgra_roi(&pixels, w, h, OcrRoi::Full).unwrap();
+        let reference = uncached.run_bgra_roi(&pixels, w, h, OcrRoi::Full).unwrap();
+        assert!(!reference.is_empty());
+        let before = engine.cache.lock().unwrap().reused;
+        for _ in 0..5 {
+            assert!(same_words(&reference, &run()), "{prefix}");
+        }
+        let c = engine.cache.lock().unwrap();
+        assert!(!c.disabled && c.reused > before);
+        eprintln!("{prefix} 复用 {} 批次", c.reused - before);
+    }
+    assert!(uncached.cache_report().unwrap().contains("停用"));
+    assert!(uncached.cache_report().is_none());
+}
+
+#[test]
+fn exact_rec_cache_respects_pixels_shape_and_budget() {
+    let mut pixels = vec![0; 64];
+    let batch = [(0, DetBox { x0: 1, y0: 1, x1: 3, y1: 3 }, 1.)];
+    let key = batch_key(&pixels, 4, 4, &batch, 40).unwrap();
+    assert_ne!(batch_key(&pixels, 4, 3, &batch, 40).unwrap(), key);
+    assert!(batch_key(&pixels, 4, 4, &batch, 39).is_none());
+    pixels[0] = 1;
+    assert_eq!(batch_key(&pixels, 4, 4, &batch, 40).unwrap(), key);
+    pixels[20] = 1;
+    assert_ne!(batch_key(&pixels, 4, 4, &batch, 40).unwrap(), key);
 }
 
 #[test]

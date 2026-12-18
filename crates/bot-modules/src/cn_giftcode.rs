@@ -123,14 +123,14 @@ pub fn classify(ocr: &OcrResult) -> GcScreen {
         }
         return GcScreen::HomeOtherTab;
     }
-    if ocr.joined_contains("开始游戏") || ocr.joined_contains("開始遊戲") {
+    if ocr.joined_contains_any(&["开始游戏", "開始遊戲"]) {
         return GcScreen::BootStart;
     }
     GcScreen::Unknown
 }
 
 fn is_gift_dialog(ocr: &OcrResult) -> bool {
-    if ocr.joined_contains("请输入正确的礼包码") || ocr.joined_contains("請輸入正確的禮包碼") {
+    if ocr.joined_contains_any(&["请输入正确的礼包码", "請輸入正確的禮包碼"]) {
         return true;
     }
     let has_cancel = find_word_in_band(ocr, &["取消"], 0.30..=0.70, 0.58..=0.72).is_some();
@@ -147,7 +147,7 @@ fn is_gift_dialog(ocr: &OcrResult) -> bool {
     if !has_title && !ocr.joined_contains("请使用键盘输入") {
         return false;
     }
-    if ocr.joined_contains("请使用键盘输入") || ocr.joined_contains("粘贴") {
+    if ocr.joined_contains_any(&["请使用键盘输入", "粘贴"]) {
         return true;
     }
     let has_confirm = find_word_in_band(ocr, &["确认", "確認"], 0.30..=0.70, 0.46..=0.62).is_some();
@@ -247,10 +247,10 @@ fn is_result_popup(ocr: &OcrResult) -> bool {
     }
     // 兜底：实机成功弹窗若「确认」按钮偶发漏字，仍凭强特征标题/副标题识别。
     status == RedeemStatus::Success
-        && (ocr.joined_contains("礼包码使用成功")
-            || ocr.joined_contains("禮包碼使用成功")
-            || ocr.joined_contains("请前往收件箱")
-            || ocr.joined_contains("請前往收件箱"))
+        && (ocr.joined_contains_any(&[
+            "礼包码使用成功", "禮包碼使用成功", "请前往收件箱",
+            "請前往收件箱",
+        ]))
 }
 
 fn is_settings_page(ocr: &OcrResult) -> bool {
@@ -296,7 +296,7 @@ fn is_home_top_bar(ocr: &OcrResult) -> bool {
 
 fn is_home_recommend_row(ocr: &OcrResult) -> bool {
     const ROW_KW: [&str; 5] = ["活动中心", "球队阵容", "我的球队", "我的战队", "退出游戏"];
-    if ROW_KW.iter().any(|k| ocr.joined_contains(k)) {
+    if ocr.joined_contains_any(&ROW_KW) {
         return true;
     }
     ocr.words

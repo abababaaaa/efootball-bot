@@ -784,6 +784,11 @@ impl VisionClient {
                         }
                     };
                     let _ = ocr_tx.send(VisionReply::Ocr(request, words, frame.w, frame.h));
+                    if let OcrBackend::Ort(engine) = &ocr {
+                        if let Some(line) = engine.cache_report() {
+                            let _ = ocr_tx.send(VisionReply::Log(line));
+                        }
+                    }
                 }
             }) {
             Ok(h) => h,
@@ -945,6 +950,11 @@ impl VisionClient {
     }
 
     /// 非阻塞收割 YOLO 结果 `(框表, 推理耗时ms)`。
+    pub fn invalidate_detections(&mut self) {
+        self.pending_det = None;
+        self.ready_det = None;
+    }
+
     pub fn drain_detect(&mut self) -> Option<(Vec<VisionDet>, f64)> {
         self.pump_replies();
         self.ready_det.take()
@@ -1269,6 +1279,16 @@ mod tests {
         c.ocr_box = Some(FrameMailbox::new());
         c.upload_frame(&[0; 4], 1, 1).unwrap();
         (c, tx)
+    }
+
+    #[test]
+    fn navigation_recheck_discards_buffered_and_inflight_detections() {
+        let (mut c, tx) = controlled_client();
+        c.ready_det = Some((vec![], 5.0));
+        c.pending_det = Some(1);
+        c.invalidate_detections();
+        tx.send(VisionReply::Detect(1, vec![], 10.0)).unwrap();
+        assert!(c.drain_detect().is_none());
     }
 
     #[test]

@@ -319,7 +319,7 @@ pub fn shows_challenge_panel(ocr: &bot_vision::OcrResult) -> bool {
 
 /// 是不是「积分不足」提示弹窗。
 pub fn is_insufficient_points_dialog(ocr: &bot_vision::OcrResult) -> bool {
-    ocr.joined_contains("积分不足") || ocr.joined_contains("insufficient")
+    ocr.joined_contains_any(&["积分不足", "insufficient"])
 }
 
 /// 从一行文字里读「Nx」档位数字（`2x` / `3x` / `4x`）。

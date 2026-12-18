@@ -155,7 +155,7 @@ pub fn is_squad_reward_pick(ocr: &OcrResult) -> bool {
     if bundles >= 2 {
         return true;
     }
-    let title = ocr.joined_contains("阵容奖励") || ocr.joined_contains("阵容强化奖励");
+    let title = ocr.joined_contains_any(&["阵容奖励", "阵容强化奖励"]);
     title
         && (bundles >= 1
             || (ocr.joined_contains("前锋") && ocr.joined_contains("中场"))
@@ -172,7 +172,7 @@ pub fn is_squad_reward_pick(ocr: &OcrResult) -> bool {
 /// 鼠标在下一步上空点三千多次、整场卡死（用户 2026-11-25 实机）。
 /// 新版晋级之路「增能教练」三选一页（「增能教练」/「选择一个增能教练加入球队」）。
 pub fn is_booster_coach_pick(ocr: &OcrResult) -> bool {
-    if ocr.joined_contains("前往比赛") || ocr.joined_contains("通关奖励") {
+    if ocr.joined_contains_any(&["前往比赛", "通关奖励"]) {
         return false;
     }
     ocr.joined_contains("选择一个增能教练")
@@ -196,9 +196,7 @@ const GENERIC_THREE_PICK_EXCLUDE: [&str; 12] = [
 ];
 
 fn is_excluded_reward_page(ocr: &OcrResult) -> bool {
-    GENERIC_THREE_PICK_EXCLUDE
-        .iter()
-        .any(|kw| ocr.joined_contains(kw))
+    ocr.joined_contains_any(&GENERIC_THREE_PICK_EXCLUDE)
 }
 
 /// 通用赛后三选一保底识别（应对后续文案/标题/卡片结构改动）：
@@ -242,7 +240,7 @@ pub fn is_level_reward_pick(ocr: &OcrResult) -> bool {
             return true;
         }
     }
-    let title = ocr.joined_contains("特殊奖励") || ocr.joined_contains("等级强化奖励");
+    let title = ocr.joined_contains_any(&["特殊奖励", "等级强化奖励"]);
     if !title {
         return is_generic_three_pick(ocr);
     }
@@ -280,12 +278,10 @@ pub fn is_level_reward_pick(ocr: &OcrResult) -> bool {
 /// 两者都是单键「确定」，背景是活动主页（`前往比赛`/`通关奖励` 都能读到）——
 /// 不先认出来会被主页分支按 A 前往比赛，弹窗永远关不掉。
 pub fn is_reward_result_popup(ocr: &OcrResult) -> bool {
-    let title = ocr.joined_contains("新球员加入")
-        || ocr.joined_contains("加入你的挑战阵容")
-        || ocr.joined_contains("加入你的阵容")
-        || ocr.joined_contains("已发放至收件箱")
-        || ocr.joined_contains("奖励已发放")
-        || ocr.joined_contains("道具已发放");
+    let title = ocr.joined_contains_any(&[
+        "新球员加入", "加入你的挑战阵容", "加入你的阵容",
+        "已发放至收件箱", "奖励已发放", "道具已发放",
+    ]);
     if !title {
         return false;
     }
@@ -313,7 +309,7 @@ pub fn is_reward_result_popup(ocr: &OcrResult) -> bool {
 
 /// 「奖励已发放至收件箱」版弹窗（「确定」比「新球员加入」高 0.08）。
 pub fn reward_popup_is_inbox(ocr: &OcrResult) -> bool {
-    ocr.joined_contains("收件箱") || ocr.joined_contains("已发放")
+    ocr.joined_contains_any(&["收件箱", "已发放"])
 }
 
 /// 结果弹窗的按钮行兜底坐标（两版不同）。

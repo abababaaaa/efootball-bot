@@ -97,16 +97,15 @@ pub fn is_difficulty_page(ctx: &ModuleContext<'_>) -> bool {
 
 /// 画面背景/正文是否包含国服「我的联赛」专属证据（用于区分半透明难度页与周活动残留难度页）。
 fn has_league_overlay_evidence(ocr: &OcrResult) -> bool {
-    ocr.joined_contains("我的联赛")
-        || ocr.joined_contains("赛程表")
-        || ocr.joined_contains("兑换积分")
-        || ocr.joined_contains("赛季纪录")
-        || ocr.joined_contains("可赚取的我")
+    ocr.joined_contains_any(&[
+        "我的联赛", "赛程表", "兑换积分", "赛季纪录",
+        "可赚取的我",
+    ])
 }
 
 /// 画面是否包含周活动专属证据（用于识别从周活动残留难度页启动我的联赛的场景）。
 fn has_weekly_event_evidence(ocr: &OcrResult) -> bool {
-    [
+    ocr.joined_contains_any(&[
         "总活动积分",
         "胜场积分",
         "球员加分",
@@ -117,9 +116,7 @@ fn has_weekly_event_evidence(ocr: &OcrResult) -> bool {
         "活动加成",
         "活动设置",
         "巡回活动",
-    ]
-    .iter()
-    .any(|w| ocr.joined_contains(w))
+    ])
 }
 
 /// 在我的联赛主页左上区域定位「前往比赛」按钮中心（找不到时返回 `None`，由调用方回退实机验证兜底坐标）。
@@ -184,7 +181,7 @@ pub fn is_key_match_popup(ocr: &OcrResult) -> bool {
     if !ocr.joined_contains("关键比赛") && !ocr.joined_contains("重要比赛") {
         return false;
     }
-    if ocr.joined_contains("即将进行的是关键比赛") || ocr.joined_contains("下一场比赛有固定的赛事等级")
+    if ocr.joined_contains_any(&["即将进行的是关键比赛", "下一场比赛有固定的赛事等级"])
     {
         return true;
     }

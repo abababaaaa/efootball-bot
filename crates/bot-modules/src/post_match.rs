@@ -88,7 +88,7 @@ pub fn is_popup(ocr: &OcrResult) -> bool {
     if progress {
         return true;
     }
-    ocr.joined_contains("获取") || ocr.joined_contains("消耗") || ocr.joined_contains("取消")
+    ocr.joined_contains_any(&["获取", "消耗", "取消"])
 }
 
 /// 活动列表 / 活动主页特征（卡片奖励栏印着「机会交易」）。
@@ -96,13 +96,10 @@ pub fn is_popup(ocr: &OcrResult) -> bool {
 /// 弹窗只覆盖在活动地图上，这些页面出现候选词一律不是弹窗。
 fn is_list_or_home_page(ocr: &OcrResult) -> bool {
     // 「结束到数」是正式版刻意保留的错别字变体（OCR 把「倒」读成「到」）。
-    ocr.joined_contains("结束倒数")
-        || ocr.joined_contains("结束到数")
-        || ocr.joined_contains("对阵AI")
-        || ocr.joined_contains("对阵玩家")
-        || ocr.joined_contains("活动设置")
-        || ocr.joined_contains("比赛计划")
-        || ocr.joined_contains("前往比赛")
+    ocr.joined_contains_any(&[
+        "结束倒数", "结束到数", "对阵AI", "对阵玩家",
+        "活动设置", "比赛计划", "前往比赛",
+    ])
 }
 
 /// 活动地图主界面：「当前位置」为全游戏唯一词（底部 Y 键说明），
@@ -111,7 +108,7 @@ fn is_list_or_home_page(ocr: &OcrResult) -> bool {
 /// 弹窗先行判定 —— 弹窗背景暗化后仍可能读到地图词。
 pub fn is_map(ocr: &OcrResult) -> bool {
     ocr.joined_contains("当前位置")
-        && (ocr.joined_contains("下一步") || ocr.joined_contains("奖励"))
+        && (ocr.joined_contains_any(&["下一步", "奖励"]))
 }
 
 pub fn classify(ocr: &OcrResult) -> PmScreen {

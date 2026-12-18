@@ -42,6 +42,10 @@ pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route 
     }
 }
 
+/// 同一导航预期已送出 3 次仍无跳转时，允许的强制整屏复核次数。
+/// 复核仍无法确认落点就停机，避免无限重读或继续盲按。
+pub const STALL_REVIEW_LIMIT: u8 = 1;
+
 /// 只对真正送出的导航键计数。页面变了就废弃旧路线，重新求下一步。
 #[derive(Default)]
 pub struct Progress {
@@ -50,6 +54,8 @@ pub struct Progress {
     exits: Vec<Screen>,
     pub sent: u8,
     pub uncertain_since: Option<u64>,
+    // 已经用掉的强制复核次数；到达/重新规划后清零。
+    stall_reviews: u8,
     // 同一拍可能有多个输入，共用下一次通过定位检查的观测。
     pending: Vec<(Screen, String, u64)>,
 }
@@ -92,12 +98,22 @@ impl Progress {
 
     pub fn arrived(&mut self, page: Screen) -> Option<bool> {
         self.sent = 0;
+        self.stall_reviews = 0;
         self.expected.take().map(|next| next == page)
     }
 
     pub fn sent(&mut self, next: Screen) {
         self.sent = self.sent.saturating_add(1);
         self.expected = Some(next);
+    }
+
+    /// 导航停滞时是否还允许发起一次强制整屏复核。
+    pub fn allow_stall_review(&mut self) -> bool {
+        if self.stall_reviews >= STALL_REVIEW_LIMIT {
+            return false;
+        }
+        self.stall_reviews = self.stall_reviews.saturating_add(1);
+        true
     }
 }
 
@@ -149,6 +165,18 @@ mod tests {
         assert_eq!(progress.sent, 0);
         assert!(matches!(step(PaymentConfirmDialog), Route::Move { action: ActionKind::Back, .. }));
         assert_eq!(step(MatchHub), Route::Scenario);
+    }
+
+    #[test]
+    fn stall_review_is_limited_and_reset_after_arrival() {
+        let mut p = Progress::default();
+        p.sent(PointsPage);
+        p.sent(PointsPage);
+        p.sent(PointsPage);
+        assert!(p.allow_stall_review(), "第 3 次送出后应允许一次强制复核");
+        assert!(!p.allow_stall_review(), "复核额度必须有限");
+        assert_eq!(p.arrived(PointsPage), Some(true));
+        assert!(p.allow_stall_review(), "到达后应重新获得复核额度");
     }
 
     #[test]

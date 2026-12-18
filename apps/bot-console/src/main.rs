@@ -32,6 +32,7 @@ mod pages;
 mod text_fields;
 mod logview;
 mod abnormal_stop;
+mod checkpoint;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -264,6 +265,17 @@ struct ConsoleApp {
     engine_matches: u64,
     engine_key_matches: u64,
     engine_elapsed: u64,
+    /// 盘上待恢复的断点存档（启动时读一次；被消费或主动丢弃后清空）。
+    checkpoint: Option<checkpoint::Checkpoint>,
+    /// 本次会话已恢复的场次基线（只用于展示与存档；引擎自己仍从 0 记账）。
+    checkpoint_base_matches: u64,
+    checkpoint_base_key_matches: u64,
+    /// 用户是否已**手动**确认「当前账号与保存时一致」。未确认时不允许恢复。
+    checkpoint_account_confirmed: bool,
+    /// 本次会话是否配置了跨模块接力（接力会话不存不恢复）。
+    session_handoff: bool,
+    /// 本次会话实际启动的模块 id（存档只认它，不认当前页签）。
+    session_module_id: String,
     /// 环境检测结果（启动算一次，点「重新检测」重算）。
     env: EnvStatus,
     /// 引擎最近上报的界面名（右栏「当前画面」）。
@@ -730,7 +742,7 @@ impl ConsoleApp {
             runtime: RuntimeController::default(),
             logs: boot.into_iter().map(logview::Line::from_text).collect(),
             log_scroll: gpui::UniformListScrollHandle::new(),
-            exe_dir,
+            exe_dir: exe_dir.clone(),
             settings,
             texts,
             ui_text: Vec::new(),
@@ -848,6 +860,12 @@ impl ConsoleApp {
             engine_matches: 0,
             engine_key_matches: 0,
             engine_elapsed: 0,
+            checkpoint: checkpoint::load(&exe_dir),
+            checkpoint_base_matches: 0,
+            checkpoint_base_key_matches: 0,
+            checkpoint_account_confirmed: false,
+            session_handoff: false,
+            session_module_id: String::new(),
             env,
             last_screen: None,
             dark: {
@@ -956,7 +974,39 @@ impl ConsoleApp {
     }
 
     /// 按指定模块 id 启动挂机（供主「开始」按钮与「一键测试换人」共用，不强制改当前页签）。
+    ///
+    /// 这条路**永远不恢复断点**：新会话从 0 开始记账。
     pub(crate) fn start_module(&mut self, target_id: &str, cx: &mut Context<Self>) {
+        self.start_module_inner(target_id, false, cx)
+    }
+
+    /// 断点续挂：只在用户显式点「按断点续挂」且已手动确认账号时走这条路。
+    ///
+    /// 不自动操作：没有点击就没有恢复；恢复前先消费存档，消费失败直接放弃本次启动。
+    pub(crate) fn resume_module(&mut self, target_id: &str, cx: &mut Context<Self>) {
+        self.start_module_inner(target_id, true, cx)
+    }
+
+    /// 手动确认/取消确认「当前账号与保存时一致」。
+    pub(crate) fn toggle_checkpoint_confirm(&mut self, cx: &mut Context<Self>) {
+        self.checkpoint_account_confirmed = !self.checkpoint_account_confirmed;
+        cx.notify();
+    }
+
+    /// 丢弃盘上的断点存档（用户明确不要续挂时）。
+    pub(crate) fn discard_checkpoint(&mut self, cx: &mut Context<Self>) {
+        match checkpoint::clear(&self.exe_dir) {
+            Ok(()) => {
+                self.checkpoint = None;
+                self.checkpoint_account_confirmed = false;
+                self.log("[Info] 已丢弃断点存档");
+            }
+            Err(e) => self.log(format!("[Warn] {e}")),
+        }
+        cx.notify();
+    }
+
+    fn start_module_inner(&mut self, target_id: &str, resume: bool, cx: &mut Context<Self>) {
         let Some(target_meta) = bot_core::catalog::find(target_id) else {
             self.log(format!("启动失败：未知模块 {target_id}"));
             cx.notify();
@@ -1131,8 +1181,60 @@ impl ConsoleApp {
             self.log("[Info] 影子模式（DryRun）已开启：真实抓帧与识别照常运行，仅拦截手柄输出");
         }
 
-        let opts = StartOptions::from_config(&cfg, real, hwnd)
+        let mut opts = StartOptions::from_config(&cfg, real, hwnd)
             .with_module_cfg(target_meta.id, &cfg);
+        // 接力目标由 `with_module_cfg` 按模块挑好；配了接力就不允许断点续挂。
+        let handoff_cfg = opts.handoff_target.is_some();
+
+        // 续挂校验失败时取消启动，避免意外从零开始。
+        //
+        // 校验放在引擎启动之前：任何一条不满足都不该先拉起引擎再反悔。
+        // 真正的「消费存档」放到引擎就绪之后 —— 启动失败时存档必须还在盘上，
+        // 而消费失败时必须整体放弃本次恢复（否则同一批场次会被记两次）。
+        let mut resume_base: Option<(u64, u64)> = None;
+        if resume {
+            let now = checkpoint::now_unix();
+            match self.checkpoint.as_ref() {
+                Some(cp) => {
+                    match checkpoint::check_resume(
+                        cp,
+                        target_meta.id,
+                        now,
+                        self.checkpoint_account_confirmed,
+                        handoff_cfg,
+                    ) {
+                        Ok(()) => resume_base = Some((cp.matches_done, cp.key_matches)),
+                        Err(e) => {
+                            self.log(format!("[Warn] 断点续挂已取消：{e}"));
+                        }
+                    }
+                }
+                None => self.log("[Warn] 没有可用的断点存档，已取消启动"),
+            }
+            // 上限已经被基线吃满时不恢复：`0` 在引擎里是「无限」，
+            // 把上限扣成 0 会变成再跑一整轮，直接多跑。
+            if let Some((base_m, base_k)) = resume_base {
+                let cap = opts.stop_after_matches;
+                let key_cap = opts.stop_after_key_matches;
+                if (cap > 0 && base_m >= cap) || (key_cap > 0 && base_k >= key_cap) {
+                    self.log(format!(
+                        "[Warn] 断点续挂已取消：存档场次已达上限（{base_m}/{cap}，关键 {base_k}/{key_cap}）"
+                    ));
+                    resume_base = None;
+                }
+            }
+            if resume_base.is_none() {
+                self.checkpoint_account_confirmed = false;
+                let _ = self.runtime.stop();
+                cx.notify();
+                return;
+            }
+        }
+
+        // 上限按剩余数执行：基线 + 本次新增不会超过用户设的上限。
+        if let Some((base_m, base_k)) = resume_base {
+            opts = opts.with_resume_baseline(base_m, base_k);
+        }
         let ok = self.engine.start(opts);
         for line in self.engine.drain_log() {
             self.log(line);
@@ -1148,8 +1250,51 @@ impl ConsoleApp {
             return;
         }
 
+        // 引擎已就绪 → 现在才消费存档。消费不掉就整体放弃本次恢复：
+        // 存档还留在盘上，再启动一次就会把同一批场次重复记账。
+        let mut base_matches = 0u64;
+        let mut base_key = 0u64;
+        if let Some((m, k)) = resume_base {
+            let cp = self.checkpoint.clone().expect("上面已确认存档存在");
+            match checkpoint::consume_then_check(
+                &self.exe_dir,
+                &cp,
+                target_meta.id,
+                checkpoint::now_unix(),
+                true,
+                handoff_cfg,
+            ) {
+                Ok(()) => {
+                    base_matches = m;
+                    base_key = k;
+                    self.checkpoint = None;
+                    self.checkpoint_account_confirmed = false;
+                    self.log(format!(
+                        "[Info] 断点续挂：已恢复 {} 场（关键 {}）为基线，本次上限按剩余数执行；不恢复任何导航或按键状态",
+                        m, k
+                    ));
+                }
+                Err(e) => {
+                    self.log(format!("[Warn] 断点续挂失败：{e}；已停止本次启动，存档保持原样"));
+                    self.engine.send(Msg::cmd_stop());
+                    self.engine.shutdown();
+                    let _ = self.runtime.stop();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
         if self.engine.send(Msg::cmd_start(&module_id)) {
             self.runtime.mark_running();
+            self.session_module_id = module_id.clone();
+            self.engine_matches = 0;
+            self.engine_key_matches = 0;
+            self.checkpoint_account_confirmed = false;
+            self.session_handoff = handoff_cfg;
+            self.checkpoint_base_matches = base_matches;
+            self.checkpoint_base_key_matches = base_key;
+            if resume { self.persist_checkpoint(); }
             self.log(format!("已下发启动：{module_name}（{module_id}）"));
             // 开始挂机就自动开实时画面（对齐正式版 `MainWindow.xaml.cs:445`
             // 的 `AutoOpenPreview()`）。挂机时用户最需要看的就是"它现在在干嘛"，
@@ -1166,6 +1311,16 @@ impl ConsoleApp {
             self.feed.session_start(self.feed_moment());
         } else {
             self.log("命令下发失败：引擎线程不可用");
+            if let Some((matches_done, key_matches)) = resume_base {
+                let cp = checkpoint::Checkpoint {
+                    module_id: module_id.clone(), matches_done, key_matches,
+                    saved_at_unix: checkpoint::now_unix(),
+                };
+                if let Err(e) = checkpoint::save(&self.exe_dir, &cp) {
+                    self.log(format!("[Warn] 恢复存档失败：{e}"));
+                }
+                self.checkpoint = Some(cp);
+            }
             let _ = self.runtime.stop();
         }
         cx.notify();
@@ -1192,8 +1347,59 @@ impl ConsoleApp {
         cx.notify();
     }
 
+    /// 把当前实际完成场次落盘成断点存档。
+    ///
+    /// **每场进度变化都写**：进程崩溃时盘上必须已经有最近一场的断点，
+    /// 否则崩溃后只能从 0 开始，之前跑的都白跑。
+    /// 只在安全场次模块、无接力、且确实跑过场次时才写。
+    fn persist_checkpoint(&mut self) {
+        if self.session_module_id.is_empty() {
+            return;
+        }
+        if !checkpoint::should_save(&self.session_module_id, self.session_handoff) {
+            return;
+        }
+        let total = checkpoint::total(self.checkpoint_base_matches, self.engine_matches);
+        let total_key = checkpoint::total(self.checkpoint_base_key_matches, self.engine_key_matches);
+        if total == 0 {
+            // 一场都没跑完就没有断点可存（写了也是 0 场，续挂没有意义）。
+            return;
+        }
+        let cp = checkpoint::Checkpoint {
+            module_id: self.session_module_id.clone(),
+            matches_done: total,
+            key_matches: total_key,
+            saved_at_unix: checkpoint::now_unix(),
+        };
+        match checkpoint::save(&self.exe_dir, &cp) {
+            Ok(()) => {
+                self.checkpoint = Some(cp);
+            }
+            Err(e) => self.log(format!("[Warn] 断点存档写入失败：{e}")),
+        }
+    }
+
+    /// 正常跑完（达到场次上限等正常收尾）时清档：目标已经达成，
+    /// 留着旧断点只会在下次启动时被误当成「还没跑完」。
+    fn clear_checkpoint_on_complete(&mut self) {
+        if !checkpoint::should_save(&self.session_module_id, self.session_handoff) {
+            return;
+        }
+        match checkpoint::clear(&self.exe_dir) {
+            Ok(()) => {
+                if self.checkpoint.take().is_some() {
+                    self.log("[Info] 本次已正常跑完，断点存档已清除");
+                }
+                self.checkpoint_account_confirmed = false;
+            }
+            Err(e) => self.log(format!("[Warn] {e}")),
+        }
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.persist_config(cx);
+        // 手动停止也是一次中断：先把当前进度落盘，再收尾。
+        self.persist_checkpoint();
         // 先收推送层：积压直接丢弃（停止摘要本身会带总场次，
         // 明细在用户已经关掉程序后再炸一串推送是反效果）。
         self.feed.session_stop();
@@ -1536,8 +1742,15 @@ impl ConsoleApp {
                     }
                 }
             } else if msg.is_ev(ev::STATS) {
+                let prev_matches = self.engine_matches;
+                let prev_key = self.engine_key_matches;
                 self.engine_matches = msg.Matches.unwrap_or(0).max(0) as u64;
                 self.engine_key_matches = msg.KeyMatches.unwrap_or(0).max(0) as u64;
+                // 每场进度变化立刻落盘：进程崩溃时盘上必须已有最近一场的断点。
+                // 只在数字真的变了时写，避免 5 秒一次的心跳把磁盘写爆。
+                if self.engine_matches != prev_matches || self.engine_key_matches != prev_key {
+                    self.persist_checkpoint();
+                }
                 // 场次涨了就推一条完赛。用差值而不是「等于」：
                 // stats 是周期上报，一次心跳里可能涨了 2 场（合并窗口会收住）。
                 if self.engine_matches > self.feed_last_matches {
@@ -1576,6 +1789,8 @@ impl ConsoleApp {
             } else if msg.is_ev(ev::STOPPED) {
                 self.close_preview(None);
                 let _ = self.runtime.stop();
+                // 停止即中断：先把当前实际完成场次落盘，再收尾。
+                self.persist_checkpoint();
                 self.log("引擎已停止会话");
                 self.engine.shutdown();
             } else if msg.is_ev(ev::EXITED) {
@@ -1599,6 +1814,13 @@ impl ConsoleApp {
                     && !reason.contains("PAD_TAKEOVER_BLOCKED")
                     && !reason.contains("游戏窗口已关闭")
                     && !reason.contains("[流程循环停机]");
+                // 正常跑完（达到场次上限等）→ 目标已达成，清档；
+                // 其余任何退出（崩溃、窗口关闭、手柄接管受阻）→ 先把进度落盘。
+                if clean_finish {
+                    self.clear_checkpoint_on_complete();
+                } else {
+                    self.persist_checkpoint();
+                }
                 if clean_finish && cfg_done.CloseGameOnComplete {
                     let exe_name = if self.selected().server == ServerRegion::Cn {
                         "eFootballOnline.exe"

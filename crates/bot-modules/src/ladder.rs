@@ -48,19 +48,14 @@ pub fn ai_classify(ocr: &bot_vision::OcrResult) -> AiScreen {
     // 我的联赛主页有「前往比赛」但没有这组词，以此区分；比赛页卡片描述
     // 「争取升级至更高组别!」没有「前往比赛」，不会命中。
     if ocr.joined_contains("前往比赛")
-        && (ocr.joined_contains("组别分布")
-            || ocr.joined_contains("比赛场次")
-            || ocr.joined_contains("当前积分")
+        && (ocr.joined_contains_any(&["组别分布", "比赛场次", "当前积分"])
             || parse_division(ocr).is_some())
     {
         return AiScreen::DivisionHome;
     }
     // 类别选择页：两卡标题带「类别」后缀。周活动列表页的「对阵AI / 对阵玩家」是页签、
     // 没有「类别」后缀，以此互斥 —— 裸词绝不能作判定点（2026-10-21 误判事故）。
-    if ocr.joined_contains("对阵AI类别")
-        || ocr.joined_contains("对阵玩家类别")
-        || ocr.joined_contains("AI类别")
-        || ocr.joined_contains("玩家类别")
+    if ocr.joined_contains_any(&["对阵AI类别", "对阵玩家类别", "AI类别", "玩家类别"])
     {
         return AiScreen::CategorySelect;
     }
