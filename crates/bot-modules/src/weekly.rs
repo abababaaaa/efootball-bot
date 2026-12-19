@@ -208,8 +208,42 @@ pub(crate) fn card_mark(ctx: &ModuleContext<'_>, left: f64, right: f64) -> Optio
     }).max_by(|a, b| a.score.total_cmp(&b.score)).map(|d| d.class)
 }
 
+fn journey_title(ocr: &bot_vision::OcrResult, left: f64, right: f64, top: f64, bottom: f64) -> bool {
+    let mut title = String::new();
+    for w in &ocr.words {
+        if (left..right).contains(&w.x) && (top..bottom).contains(&w.y) {
+            title.extend(w.text.chars().filter(|c| !c.is_whitespace()));
+            if title.eq_ignore_ascii_case("LongJourney") { return true; }
+            if !title.eq_ignore_ascii_case("Long") { title.clear(); }
+        }
+    }
+    false
+}
+
+fn journey_card(ctx: &ModuleContext<'_>, slot: usize) -> bool {
+    let right = brain::CARD_RIGHT_EDGES[slot.min(2)];
+    journey_title(ctx.ocr, right - 0.29, right, 0.14, 0.40)
+}
+
+// 只读顶部总活动积分，排除同排胜场积分、右侧奖励和弹出的奖励表。
+fn journey_total(ocr: &bot_vision::OcrResult) -> Option<u32> {
+    let mut values = ocr.words.iter().filter(|w|
+        (0.355..0.50).contains(&w.x) && (0.222..0.294).contains(&w.y)
+    ).filter_map(|w| {
+        let s = w.text.replace(['，', ',', ' '], "");
+        s.parse::<u32>().ok()
+    });
+    let score = values.next()?;
+    values.next().is_none().then_some(score)
+}
+
 fn event_mark(ctx: &ModuleContext<'_>, slot: usize) -> bool {
     let Some(&right) = brain::CARD_RIGHT_EDGES.get(slot.min(2)) else { return false };
+    if journey_card(ctx, slot) {
+        return ctx.dets.iter().any(|d| d.class == bot_engine::DetClass::LockIcon
+            && d.score >= 0.55 && (right as f32 - 0.29..right as f32).contains(&d.cx())
+            && (0.14..=0.85).contains(&d.cy()));
+    }
     card_mark(ctx, right - 0.29, right).is_some()
 }
 
@@ -917,7 +951,7 @@ impl WeeklyEvent {
         let mut marks: Vec<usize> = Vec::new();
         while slot < MAX_ACTIVITY_SLOTS {
             let blacklisted = self.done_slots.contains(&slot);
-            let green = !blacklisted && brain::detect_green_check(frame, slot);
+            let green = !blacklisted && !journey_card(ctx, slot) && brain::detect_green_check(frame, slot);
             let marked = slot < 3 && event_mark(ctx, slot);
             if !blacklisted && !green && !marked {
                 break;
@@ -1068,18 +1102,32 @@ impl WeeklyEvent {
             return Some(self.wait(600));
         }
 
-        if brain::is_main_reward_done(ctx.ocr, frame) {
+        let journey = journey_title(ctx.ocr, 0.04, 0.42, 0.02, 0.145);
+        let complete = if journey {
+            let Some(score) = journey_total(ctx.ocr) else {
+                self.attempts += 1;
+                if self.attempts >= 10 {
+                    return Some(StepOutcome::Error("Long Journey 总活动积分无法确认，暂停开赛".into()));
+                }
+                return Some(self.wait(800));
+            };
+            self.info(format!("Long Journey 总活动积分 {score}/15000"));
+            score >= 15_000
+        } else {
+            brain::is_main_reward_done(ctx.ocr, frame)
+        };
+        if complete {
             let slot = self.slot_index;
             self.done_slots.insert(slot);
             self.success(format!(
-                "活动（槽位 {}）主要奖励已完成，拉黑并返回列表换下一个",
+                "活动（槽位 {}）已达目标，返回列表换下一个",
                 slot + 1
             ));
             self.set_phase(WkPhase::Retreating);
             return Some(self.begin_one(ActionKind::Back, 2200));
         }
 
-        if !brain::main_reward_pending(ctx.ocr) && !self.probe_note_logged {
+        if !journey && !brain::main_reward_pending(ctx.ocr) && !self.probe_note_logged {
             self.probe_note_logged = true;
             self.info(
                 "主要奖励完成态探针未校准（右栏未读出「离获得主要奖励」），按进行中继续刷",
@@ -2528,6 +2576,24 @@ mod tests {
         w.step(&c); // 分类 → 拦截层直接退
         assert!(w.done_slots.contains(&0), "完成态必须拉黑槽位");
         assert_eq!(w.phase(), WkPhase::Retreating);
+    }
+
+    #[test]
+    fn long_journey_only_uses_total_points() {
+        for (title, score, done) in [
+            ("Long Journey", "0", false), ("Long Journey", "6,000", false),
+            ("LongJourney", "14,999", false), ("Long Journey", "15，000", true),
+            ("Long Journey", "16000", true), ("Other Journey", "6,000", true),
+        ] {
+            let o = ocr(vec![word(title, 0.22, 0.09), word("前往比赛", 0.13, 0.24),
+                word("总活动积分", 0.39, 0.21), word(score, 0.40, 0.25),
+                word("2,030", 0.85, 0.25), word("15,000点", 0.25, 0.58),
+                word("获得的主要奖励", 0.75, 0.60)]);
+            let mut w = WeeklyEvent::new();
+            let action = run(&mut w, &ctx(&o, Screen::MainMenu));
+            assert_eq!(action, StepOutcome::Act(if done { ActionKind::Back } else { ActionKind::X }));
+            assert_eq!(w.done_slots.contains(&0), done);
+        }
     }
 
     #[test]
