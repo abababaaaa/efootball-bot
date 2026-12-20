@@ -4705,6 +4705,40 @@ pub fn default_on(key: &str) -> bool {
             .into_any_element()
     }
 
+    pub fn league_extras(&self, cn: bool, cx: &Context<Self>) -> AnyElement {
+        let cfg = self.cfg(cx);
+        let league = if cn { &cfg.CnMyLeague } else { &cfg.MyLeague };
+        let row = || h_flex().w_full().min_w_0().items_center().flex_wrap().gap_x(px(8.)).gap_y(px(8.));
+        let group = || h_flex().items_center().flex_shrink_0().gap(px(7.));
+        let mut extras = v_flex().w_full().min_w_0().gap(px(8.));
+        {
+            extras = extras.child(ui::switch_row_layout().flex_wrap()
+                .child(self.switch_pill("只打关键比赛", if cn { "CnMyLeague.OnlyKeyMatches" } else { "MyLeague.OnlyKeyMatches" }, cx))
+                .child(group().text_size(px(12.)).text_color(ui::c(ui::TEXT_MUTED))
+                    .child("普通场开赛后")
+                    .child(self.text_input(if cn { "CnMyLeague.SkipNormalMatchDelaySeconds" } else { "MyLeague.SkipNormalMatchDelaySeconds" }, Some(48.)))
+                    .child("秒重启")));
+            if league.OnlyKeyMatches {
+                extras = extras.child(ui::warn("跳过普通场需重启游戏，约需 1～2 分钟，连续失败 3 次后自动停用。"));
+            }
+        }
+        extras.child(div().w_full().h(px(1.)).bg(ui::c(ui::BORDER_CARD)))
+            .child(ui::card_subtitle("自动购买道具").text_color(ui::c(ui::WARN)))
+            .child(row()
+            .child(ui::switch_group()
+            .child(self.switch_pill("经验加成", if cn { "CnMyLeague.BuyExpBoost" } else { "MyLeague.BuyExpBoost" }, cx))
+            .child(self.picker_str("pick-league-expboost", league.ExpBoostLevel.clone(),
+                &bot_core::config::EXP_BOOST_LEVELS, &league.ExpBoostLevel, 82., cx,
+                if cn { |c, v| c.CnMyLeague.ExpBoostLevel = v } else { |c, v| c.MyLeague.ExpBoostLevel = v })))
+            .child(ui::switch_group()
+                .child(self.switch_pill("状态加成", if cn { "CnMyLeague.BuyConditionBoost" } else { "MyLeague.BuyConditionBoost" }, cx))
+                .child(self.picker_str("pick-league-condition", league.ConditionLevel.clone(),
+                    &bot_core::config::CONDITION_LEVELS, &league.ConditionLevel, 82., cx,
+                    if cn { |c, v| c.CnMyLeague.ConditionLevel = v } else { |c, v| c.MyLeague.ConditionLevel = v })))
+            .child(ui::switch_group().child(self.switch_pill("教练强化", if cn { "CnMyLeague.BuyCoachBoost" } else { "MyLeague.BuyCoachBoost" }, cx))))
+            .into_any_element()
+    }
+
     /// 挂机页「运行设置」卡片：基础三项 + 物品/加成 + 节奏 + 赛后 + 运行环境。
     /// 「运行设置」卡片内容 —— 官方 `shot-game.png` 卡2：
     /// 5 个分区，之间用 `#434343` 1px 分隔线（官方 y=448/508/568/666，x=290..1125）。
@@ -4722,7 +4756,6 @@ pub fn default_on(key: &str) -> bool {
             difficulty
         };
 
-        let hairline = || -> Div { div().h(px(0.8)).w_full().flex_shrink_0().bg(ui::c(ui::HAIRLINE)) };
         let field_label = |t: &'static str| -> Div {
             div()
                 .text_size(px(11.5))
@@ -4820,86 +4853,6 @@ pub fn default_on(key: &str) -> bool {
                             ),
                             118.,
                         )),
-                )
-                .child(div().h(px(10.0)).flex_shrink_0())
-                .child(hairline())
-                .child(div().h(px(10.0)).flex_shrink_0())
-                // ── 分区 2：只打关键比赛（说明与开关同行）────────────────
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(10.))
-                        .flex_wrap()
-                        .items_center()
-                        .child(div().flex_shrink_0().child(self.switch_row_with(
-                            "只打关键比赛",
-                            "MyLeague.OnlyKeyMatches",
-                            cx,
-                        )))
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .child(field_label("开赛后等待"))
-                                .child(self.text_input("MyLeague.SkipNormalMatchDelaySeconds", Some(48.)))
-                                .child(field_label("秒再重启")),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.))
-                                .line_height(px(16.))
-                                .text_color(ui::c(ui::TEXT_DIM))
-                                .child("每跳过一场需重启游戏（约 1~2 分钟），连续 3 次失败自动停用"),
-                        ),
-                )
-                .child(div().h(px(10.0)).flex_shrink_0())
-                .child(hairline())
-                .child(div().h(px(10.0)).flex_shrink_0())
-                // ── 分区 3：物品页购买（分组防拆行）────────────────────
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(12.))
-                        .flex_wrap()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .child(self.switch_pill("物品页自动购买", "MyLeague.BuyExpBoost", cx))
-                                .child(field_label("经验值"))
-                                .child(self.picker_str(
-                                    "pick-intl-expboost",
-                                    cfg.MyLeague.ExpBoostLevel.clone(),
-                                    &bot_core::config::EXP_BOOST_LEVELS,
-                                    cfg.MyLeague.ExpBoostLevel.as_str(),
-                                    86.,
-                                    cx,
-                                    |c, v| c.MyLeague.ExpBoostLevel = v,
-                                )),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .child(self.switch_pill("教练强化", "MyLeague.BuyCoachBoost", cx))
-                                .child(field_label("状态"))
-                                .child(self.picker_str(
-                                    "pick-intl-condition",
-                                    cfg.MyLeague.ConditionLevel.clone(),
-                                    &bot_core::config::CONDITION_LEVELS,
-                                    cfg.MyLeague.ConditionLevel.as_str(),
-                                    86.,
-                                    cx,
-                                    |c, v| c.MyLeague.ConditionLevel = v,
-                                )),
-                        ),
                 )
                 .into_any_element();
         }
@@ -5215,52 +5168,25 @@ pub fn default_on(key: &str) -> bool {
                                     |c, v| c.CnMyLeague.StopAfterMatches = v,
                                 ),
                                 118.,
-                            )),
-                    )
-                    .child(div().h(px(10.0)).flex_shrink_0())
-                    .child(hairline())
-                    .child(div().h(px(10.0)).flex_shrink_0())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(12.))
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child(self.switch_pill("物品页自动购买", "CnMyLeague.BuyExpBoost", cx))
-                                    .child(field_label("经验值"))
-                                    .child(self.picker_str(
-                                        "pick-cnleague-expboost",
-                                        cfg.CnMyLeague.ExpBoostLevel.clone(),
-                                        &bot_core::config::EXP_BOOST_LEVELS,
-                                        cfg.CnMyLeague.ExpBoostLevel.as_str(),
-                                        86.,
-                                        cx,
-                                        |c, v| c.CnMyLeague.ExpBoostLevel = v,
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child(self.switch_pill("教练强化", "CnMyLeague.BuyCoachBoost", cx))
-                                    .child(self.switch_pill("状态加成", "CnMyLeague.BuyConditionBoost", cx))
-                                    .child(self.picker_str(
-                                        "pick-cnleague-condition",
-                                        cfg.CnMyLeague.ConditionLevel.clone(),
-                                        &bot_core::config::CONDITION_LEVELS,
-                                        cfg.CnMyLeague.ConditionLevel.as_str(),
-                                        86.,
-                                        cx,
-                                        |c, v| c.CnMyLeague.ConditionLevel = v,
-                                    )),
+                            ))
+                        .child(col(
+                            "关键比赛停止",
+                            self.picker_num(
+                                "pick-cn-stop-key",
+                                if cfg.CnMyLeague.StopAfterKeyMatches > 0 {
+                                    format!("{} 场", cfg.CnMyLeague.StopAfterKeyMatches)
+                                } else {
+                                    "0（无限）".to_string()
+                                },
+                                STOP_KEY_LABELS,
+                                &STOP_KEY_VALUES,
+                                cfg.CnMyLeague.StopAfterKeyMatches,
+                                118.,
+                                cx,
+                                |c, v| c.CnMyLeague.StopAfterKeyMatches = v,
                             ),
+                            118.,
+                        )),
                     );
             }
             bot_core::catalog::ids::CN_GIFT_CODE => {
@@ -5709,11 +5635,11 @@ pub fn default_on(key: &str) -> bool {
                     .gap(px(12.))
                     .flex_wrap()
                     .items_center()
-                    .child(self.switch_pill_link("拟人节奏", "Timing.HumanPacingEnabled", 0, cx))
-                    .child(self.switch_pill_link("后台停靠", "BackgroundParking.Enabled", 3, cx))
-                    .child(self.switch_pill_link("启用全局热键", "Hotkey.Enabled", 0, cx))
+                    .child(ui::switch_group().child(self.switch_pill_link("拟人节奏", "Timing.HumanPacingEnabled", 0, cx)))
+                    .child(ui::switch_group().child(self.switch_pill_link("后台停靠", "BackgroundParking.Enabled", 3, cx)))
+                    .child(ui::switch_group().flex_wrap().child(self.switch_pill_link("全局热键", "Hotkey.Enabled", 0, cx))
                     .child(ui::clickable(
-                        ui::btn_outline(if recording == Some(false) {
+                        ui::btn_sm_outline(if recording == Some(false) {
                             "按下目标键…"
                         } else {
                             "修改热键"
@@ -5727,7 +5653,7 @@ pub fn default_on(key: &str) -> bool {
                             .text_size(px(11.5))
                             .text_color(ui::c(ui::TEXT_STRONG))
                             .child(hotkey_text),
-                    ),
+                    )),
             )
             .child(div().h(px(8.0)).flex_shrink_0())
             .child(tip("超时: 单页 45 秒 · 单场 30 分钟；单场超时只作废本场并回菜单，会话继续跑，不会停挂机"));
@@ -6019,6 +5945,7 @@ fn cfg_bool(cfg: &AppConfig, key: &str) -> Option<bool> {
         "AutoCloseWhenDone" => cfg.AutoCloseWhenDone,
         "CloseGameOnComplete" => cfg.CloseGameOnComplete,
         "DryRun" => cfg.DryRun,
+        "CnMyLeague.OnlyKeyMatches" => cfg.CnMyLeague.OnlyKeyMatches,
         "MyLeague.OnlyKeyMatches" => cfg.MyLeague.OnlyKeyMatches,
         "MyLeague.BuyExpBoost" => cfg.MyLeague.BuyExpBoost,
         "MyLeague.BuyCoachBoost" => cfg.MyLeague.BuyCoachBoost,
@@ -6043,6 +5970,7 @@ fn cfg_bool(cfg: &AppConfig, key: &str) -> Option<bool> {
         "Update.AutoDownloadInstall" => cfg.Update.AutoDownloadInstall,
         "Audio.MuteGame" => cfg.Audio.MuteGame,
         // 满级换人用的是联赛模块的字段（官方同一份配置里也是 MyLeague.AutoSwapMaxLevel）
+        "CnSwap.Enabled" => cfg.CnMyLeague.AutoSwapMaxLevel,
         "Swap.Enabled" => cfg.MyLeague.AutoSwapMaxLevel,
         // 开发者页两个存帧开关
         "FrameDump.Enabled" => cfg.FrameDump.Enabled,
@@ -6059,6 +5987,7 @@ fn set_cfg_bool(cfg: &mut AppConfig, key: &str, value: bool) -> bool {
         "AutoCloseWhenDone" => cfg.AutoCloseWhenDone = value,
         "CloseGameOnComplete" => cfg.CloseGameOnComplete = value,
         "DryRun" => cfg.DryRun = value,
+        "CnMyLeague.OnlyKeyMatches" => cfg.CnMyLeague.OnlyKeyMatches = value,
         "MyLeague.OnlyKeyMatches" => cfg.MyLeague.OnlyKeyMatches = value,
         "MyLeague.BuyExpBoost" => cfg.MyLeague.BuyExpBoost = value,
         "MyLeague.BuyCoachBoost" => cfg.MyLeague.BuyCoachBoost = value,
@@ -6087,6 +6016,7 @@ fn set_cfg_bool(cfg: &mut AppConfig, key: &str, value: bool) -> bool {
             cfg.Audio.MuteGame = value;
             let _ = bot_sys::audio::apply_game_mute(value);
         }
+        "CnSwap.Enabled" => cfg.CnMyLeague.AutoSwapMaxLevel = value,
         "Swap.Enabled" => cfg.MyLeague.AutoSwapMaxLevel = value,
         "FrameDump.Enabled" => cfg.FrameDump.Enabled = value,
         "Learning.CollectSuspicious" => cfg.Learning.CollectSuspicious = value,

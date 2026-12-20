@@ -338,7 +338,7 @@ impl MyLeague {
     /// 巡检进行中如果页面上出现了「开赛链」的信号（比赛中 / 终场 / 难度页 /
     /// 关键比赛弹窗），说明巡检被带偏了：立刻 `reset()` 交还正常开赛，绝不
     /// 在比赛里按 A/Y（那是换人和暂停菜单）。
-    fn step_swap(&mut self, ctx: &ModuleContext<'_>) -> Option<StepOutcome> {
+    pub(crate) fn step_swap(&mut self, ctx: &ModuleContext<'_>) -> Option<StepOutcome> {
         let on_plan_screen = crate::pages::match_rule(crate::swap::SWAP_PAGES, ctx.ocr)
             .map(|p| p == "比赛计划" || p == "球员详情")
             .unwrap_or(false);

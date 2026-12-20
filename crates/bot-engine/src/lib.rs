@@ -718,6 +718,10 @@ impl FlowDiag {
         self.same_op_streak = 0;
         self.last_stall_warn_ms = None;
 
+        // 菜单内移动焦点会改变 OCR 指纹。保留页内进展，但不累计跨页访问。
+        if same_screen_new_content && matches!(screen, Screen::MainMenu | Screen::MatchHub) {
+            return (None, LoopRecovery::None, true);
+        }
         if key.is_empty() {
             return (None, LoopRecovery::None, false);
         }
@@ -4377,6 +4381,17 @@ mod tests {
             *receipts.borrow(),
             vec![(ActionKind::Confirm, ActionReceipt::Invalidated)]
         );
+    }
+
+    #[test]
+    fn event_list_focus_changes_do_not_trigger_cross_page_recovery() {
+        let mut diag = FlowDiag::default();
+        for i in 0..60 {
+            let key = if i % 2 == 0 { "活动列表" } else { "活动列表 槽位1" };
+            let (_, action, progress) = diag.observe_page_recovery(Screen::MainMenu, Some(key), "", i * 900);
+            assert_eq!(action, LoopRecovery::None);
+            assert_eq!(progress, i > 0);
+        }
     }
 
     #[test]

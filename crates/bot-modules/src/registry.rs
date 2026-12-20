@@ -38,6 +38,7 @@ pub fn create(module_id: &str) -> Option<Box<dyn Scenario>> {
         // `Factory = (engine, log) => new MyLeagueScenario(engine, log, swapTestOnly: true)`。
         // 早先这里错造成 `MaxLevelSwap` 本身——它一上来就在主页按 Y，而它不会
         // 自己导航到联赛主页，从别处启动就再也回不来。
+        ids::CN_SWAP_TEST => Some(Box::new(crate::cn_myleague::CnMyLeague::for_swap_test())),
         ids::INTL_SWAP_TEST => Some(Box::new(MyLeague::for_swap_test())),
         // 国服周活动单独一个状态机：主页页签导航（饱和归位 + 卡行六档阶梯）、
         // 巡回赛设置核验、主要奖励 i 弹窗 x/x、教练签下链、挑战子流程
@@ -303,7 +304,7 @@ mod tests {
             .filter(|m| m.kind == bot_core::ModuleKind::Scenario)
             .count();
         assert_eq!(names().len(), scenarios);
-        assert_eq!(names().len(), 11, "注册表里有 11 个场景");
+        assert_eq!(names().len(), 12, "注册表里有 12 个场景");
     }
 
     #[test]

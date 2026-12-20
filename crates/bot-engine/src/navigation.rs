@@ -15,7 +15,7 @@ pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route 
     if matches!(module, ids::INTL_TRAIN_FRAMES | ids::CN_GIFT_CODE) {
         return Route::Scenario;
     }
-    let league = matches!(module, ids::CN_MY_LEAGUE | ids::INTL_LEAGUE);
+    let league = matches!(module, ids::CN_MY_LEAGUE | ids::CN_SWAP_TEST | ids::INTL_LEAGUE);
     let goal = match page {
         Loading => return Route::Observe,
         CnWeeklyPage if module == ids::CN_MY_LEAGUE => MatchHub,
@@ -30,7 +30,7 @@ pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route 
         PaymentConfirmDialog => GachaPage,
         PurchaseDialog | ItemList | PointsPage if league && has_brain => return Route::Scenario,
         PurchaseDialog | ItemList | PointsPage => MatchHub,
-        LeagueSquadPage if matches!(module, ids::INTL_SWAP_TEST | ids::INTL_STUD_TRAIN | ids::INTL_STUD_BUY) => return Route::Scenario,
+        LeagueSquadPage if matches!(module, ids::INTL_SWAP_TEST | ids::CN_SWAP_TEST | ids::INTL_STUD_TRAIN | ids::INTL_STUD_BUY) => return Route::Scenario,
         LeagueSquadPage | MatchHistory | LeagueInfoPage => if league { LeaguePage } else { MatchHub },
     };
     let Some(path) = flow::plan(page, goal) else { return Route::Observe };

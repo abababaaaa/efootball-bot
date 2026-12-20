@@ -80,7 +80,7 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
     };
 
     match module_id {
-        ids::INTL_SWAP_TEST => {
+        ids::INTL_SWAP_TEST | ids::CN_SWAP_TEST => {
             mc.stop_after_matches = 0;
             mc.stop_after_key_matches = 0;
             mc.buy_exp_boost = false;
@@ -114,15 +114,16 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
         }
         ids::CN_MY_LEAGUE => {
             mc.stop_after_matches = cfg.CnMyLeague.StopAfterMatches.max(0) as u64;
-            mc.stop_after_key_matches = 0;
+            mc.stop_after_key_matches = cfg.CnMyLeague.StopAfterKeyMatches.max(0) as u64;
             mc.difficulty = cfg.CnMyLeague.Difficulty.clone();
-            mc.auto_swap_every_matches = 0;
+            mc.auto_swap_every_matches = if cfg.CnMyLeague.AutoSwapMaxLevel { cfg.CnMyLeague.AutoSwapEveryMatches.max(1) as _ } else { 0 };
             mc.buy_exp_boost = cfg.CnMyLeague.BuyExpBoost;
             mc.exp_boost_level = cfg.CnMyLeague.ExpBoostLevel.clone();
             mc.buy_coach_boost = cfg.CnMyLeague.BuyCoachBoost;
             mc.buy_condition_boost = cfg.CnMyLeague.BuyConditionBoost;
             mc.condition_level = cfg.CnMyLeague.ConditionLevel.clone();
-            mc.only_key_matches = false;
+            mc.only_key_matches = cfg.CnMyLeague.OnlyKeyMatches;
+            mc.skip_normal_match_delay_s = cfg.CnMyLeague.SkipNormalMatchDelaySeconds.max(0) as u64;
         }
         ids::CN_GIFT_CODE => {
             mc.stop_after_matches = 0;

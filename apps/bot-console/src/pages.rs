@@ -786,7 +786,16 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
 
     let mod_open = app.section_expanded("mod-specific", true);
     let common_open = app.section_expanded("mod-common", false);
-    let mod_summary = app.module_summary_line(cx);
+    let is_league = matches!(app.selected_module.as_ref(),
+        bot_core::catalog::ids::INTL_LEAGUE | bot_core::catalog::ids::CN_MY_LEAGUE);
+    let league = if is_cn { &cfg.CnMyLeague } else { &cfg.MyLeague };
+    let mut mod_summary = app.module_summary_line(cx);
+    if is_league {
+        if is_cn && league.OnlyKeyMatches { mod_summary.push_str(" · 只打关键场"); }
+        if league.BuyExpBoost { mod_summary.push_str(&format!(" · 经验 {}", league.ExpBoostLevel)); }
+        if league.BuyConditionBoost { mod_summary.push_str(&format!(" · 状态 {}", league.ConditionLevel)); }
+        if league.BuyCoachBoost { mod_summary.push_str(" · 教练强化"); }
+    }
     let common_summary = app.common_summary_line(cx, is_cn);
 
     let module_settings_card = ui::accordion_card(
@@ -795,7 +804,8 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         mod_summary,
         mod_open,
         cx,
-        app.module_settings(cx),
+        v_flex().w_full().gap(px(8.)).child(app.module_settings(cx))
+            .when(is_league, |d| d.child(app.league_extras(is_cn, cx))),
     );
 
     let common_settings_card = ui::accordion_card(
@@ -813,61 +823,53 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .gap(px(8.))
         .child(head)
         .child(checkpoint_card(app, state, cx))
-        .child(module_settings_card)
-        .child(common_settings_card);
+        .child(module_settings_card);
 
-    // 满级换人（仅国际服「我的联赛」，默认折叠以保证单屏完整显示）
-    if !is_cn && app.selected_module.as_ref() == bot_core::catalog::ids::INTL_LEAGUE {
+    if is_league {
         let swap_open = app.section_expanded("mod-swap", false);
-        let swap_summary = format!(
-            "{} · 每 {} 场检查",
-            if cfg.MyLeague.AutoSwapMaxLevel { "已开启" } else { "未开启" },
-            cfg.MyLeague.AutoSwapEveryMatches,
-        );
         let swap_body = v_flex()
             .w_full()
             .gap(px(8.))
             .child(
-                h_flex()
+                ui::switch_row_layout()
                     .w_full()
-                    .gap(px(10.))
                     .flex_wrap()
-                    .items_center()
-                    .child(div().flex_shrink_0().child(app.switch_row_with(
+                    .child(div().flex_shrink_0().child(app.switch_pill(
                         "满级自动换人",
-                        "Swap.Enabled",
+                        if is_cn { "CnSwap.Enabled" } else { "Swap.Enabled" },
                         cx,
                     )))
                     .child(app.picker_num(
                         "pick-swap-every",
-                        format!("每 {} 场", cfg.MyLeague.AutoSwapEveryMatches),
+                        format!("每 {} 场", league.AutoSwapEveryMatches),
                         crate::SWAP_EVERY_LABELS,
                         &crate::SWAP_EVERY_VALUES,
-                        cfg.MyLeague.AutoSwapEveryMatches,
+                        league.AutoSwapEveryMatches,
                         96.,
                         cx,
-                        |c, v| c.MyLeague.AutoSwapEveryMatches = v,
+                        if is_cn { |c, v| c.CnMyLeague.AutoSwapEveryMatches = v } else { |c, v| c.MyLeague.AutoSwapEveryMatches = v },
                     ))
                     .child(ui::clickable(
-                        ui::btn_primary_sm("一键测试换人"),
+                        ui::btn_sm_outline("测试换人"),
                         "swap-test-start",
                         cx,
-                        |me, cx| {
-                            me.start_module(bot_core::catalog::ids::INTL_SWAP_TEST, cx);
+                        move |me, cx| {
+                            me.start_module(if is_cn { bot_core::catalog::ids::CN_SWAP_TEST } else { bot_core::catalog::ids::INTL_SWAP_TEST }, cx);
                         },
-                    )),
-            )
-            .child(ui::warn("现阶段只能自动更换色卡，普卡无法自动培养，请切换手动模式"));
+                    ))
+                    .child(div().text_size(px(11.5)).text_color(ui::c(ui::TEXT_MUTED))
+                        .child("仅支持色卡，普卡需手动培养")),
+            );
         body = body.child(ui::accordion_card(
             "mod-swap",
-            "满级换人",
-            swap_summary,
+            "特殊设置",
+            if league.AutoSwapMaxLevel { format!("满级换人每 {} 场", league.AutoSwapEveryMatches) } else { "满级自动换人未开启".into() },
             swap_open,
             cx,
             swap_body,
         ));
     }
-
+    body = body.child(common_settings_card);
     // 国服使用提示（默认折叠，点击展开，避免挤占单屏操作区）
     if is_cn {
         let cn_open = app.section_expanded("mod-cn-hints", false);

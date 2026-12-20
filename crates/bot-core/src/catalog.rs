@@ -7,6 +7,7 @@ pub mod ids {
     pub const INTL_LADDER: &str = "intlladder";
     pub const INTL_STUD_BUY: &str = "intlstudbuy";
     pub const INTL_STUD_TRAIN: &str = "intlstudtrain";
+    pub const CN_SWAP_TEST: &str = "cnswaptest";
     pub const INTL_SWAP_TEST: &str = "intlswaptest";
     pub const INTL_TRAIN_FRAMES: &str = "intltrainframes";
     pub const INTL_PRE_MATCH: &str = "intlprematch";
@@ -56,6 +57,14 @@ const REGISTRY: &[BotModule] = &[
         ModuleKind::Scenario,
         "种马培训",
         "筛选与技巧训练",
+        false,
+    ),
+    BotModule::new(
+        ids::CN_SWAP_TEST,
+        ServerRegion::Cn,
+        ModuleKind::Scenario,
+        "满级换人测试",
+        "只跑一次巡检即自动停（排障）",
         false,
     ),
     BotModule::new(

@@ -939,7 +939,11 @@ impl WeeklyEvent {
         seq.push(ActionKind::Confirm);
         self.info(format!("活动列表：进入槽位 {}", slot + 1));
         self.set_phase(WkPhase::IntroPopups);
-        self.begin(&seq, 2800)
+        if hub_tile::MENU_HUB_SCREENS.contains(&ctx.screen) {
+            self.begin_on(&hub_tile::MENU_HUB_SCREENS, &seq, 2800)
+        } else {
+            self.begin(&seq, 2800)
+        }
     }
 
     /// 从当前槽位往后找第一张「既没拉黑、也没打勾」的卡。
@@ -2227,11 +2231,11 @@ impl Scenario for WeeklyEvent {
         let cur_menu_kind = Self::menu_kind(ctx.ocr);
         // 共享分类在主菜单/比赛页之间偶发抖动（MainMenu ↔ MatchHub）但 OCR 页面身份未变时，
         // 绝不中途清空导航队列，避免把整段「首页 → 比赛页 → 活动」导航从头重跑一遍。
-        let menu_flicker = cur_menu_kind != 0
-            && cur_menu_kind == self.last_menu_kind
+        let same_list = screen == WkScreen::EventsList && self.last_screen == screen;
+        let menu_flicker = (same_list || (cur_menu_kind != 0 && cur_menu_kind == self.last_menu_kind))
             && hub_tile::MENU_HUB_SCREENS.contains(&self.queue_screen)
             && hub_tile::MENU_HUB_SCREENS.contains(&ctx.screen);
-        let menu_switched = cur_menu_kind != self.last_menu_kind;
+        let menu_switched = !same_list && cur_menu_kind != self.last_menu_kind;
         if (!menu_flicker && self.queue_screen != ctx.screen)
             || menu_switched
             || screen != self.last_screen

@@ -468,6 +468,12 @@ pub struct CnMyLeague {
     key_match_rounds: u32,
     /// 本场是否关键比赛（难度页用来决定「不改选」）。
     next_match_is_key: bool,
+    normal_since: Option<std::time::Instant>,
+    skips: u8,
+    failures: u8,
+    swap_test: bool,
+    swap: Option<Box<crate::myleague::MyLeague>>,
+    last_swap: Option<u64>,
     /// 联赛物品购买子流程（默认空目标，由 `apply_config` 注入 `CnMyLeague` 勾选配置）。
     purchase: crate::purchase::ItemPurchase,
 }
@@ -479,6 +485,10 @@ impl Default for CnMyLeague {
 }
 
 impl CnMyLeague {
+    pub fn for_swap_test() -> Self {
+        Self { swap_test: true, ..Self::new() }
+    }
+
     pub fn new() -> Self {
         Self {
             phase: CnMlPhase::Home,
@@ -494,6 +504,12 @@ impl CnMyLeague {
             diff_round: 0,
             key_match_rounds: 0,
             next_match_is_key: false,
+            normal_since: None,
+            skips: 0,
+            failures: 0,
+            swap_test: false,
+            swap: None,
+            last_swap: None,
             purchase: crate::purchase::ItemPurchase::new(Vec::new()).with_cn_click_nav(true),
         }
     }
@@ -808,7 +824,7 @@ impl Scenario for CnMyLeague {
     }
 
     fn id(&self) -> &'static str {
-        bot_core::catalog::ids::CN_MY_LEAGUE
+        if self.swap_test { bot_core::catalog::ids::CN_SWAP_TEST } else { bot_core::catalog::ids::CN_MY_LEAGUE }
     }
 
     fn in_match(&self) -> bool {
@@ -821,8 +837,16 @@ impl Scenario for CnMyLeague {
 
     fn reset(&mut self) {
         let targets = self.purchase.targets().to_vec();
-        *self = Self::new();
+        *self = if self.swap_test { Self::for_swap_test() } else { Self::new() };
         self.purchase = crate::purchase::ItemPurchase::new(targets).with_cn_click_nav(true);
+    }
+
+    fn on_game_restarted(&mut self, success: bool) {
+        self.failures = if success { 0 } else { self.failures.saturating_add(1) };
+        self.normal_since = None;
+        self.queue.clear();
+        self.cooldown = 0;
+        self.purchase.reset_after_match();
     }
 
     fn take_effects(&mut self) -> Vec<SideEffect> {
@@ -860,9 +884,23 @@ impl Scenario for CnMyLeague {
 
         // 比赛中：右上角「跳过比赛」横幅亮绿勾且非庆祝「累计进球」时按 Start（Menu）唤出跳过确认；
         // A 是传球、鼠标会落到球场，绝不能发 Confirm。
+        if self.swap_test && matches!(ctx.screen, Screen::InMatch | Screen::DifficultyPage | Screen::MatchStartPage | Screen::KeyMatchDialog) {
+            return StepOutcome::Done("换人测试停止，请先返回我的联赛主页".into());
+        }
         if ctx.screen == Screen::InMatch {
             self.phase = CnMlPhase::InMatch;
-            self.next_match_is_key = false;
+            self.next_match_is_key |= ctx.ocr.joined_contains_any(&["关键比赛", "重要比赛"]);
+            if ctx.config.only_key_matches && !self.next_match_is_key
+                && self.failures < 3 && self.skips < 30 && !self.swap_test {
+                let start = self.normal_since.get_or_insert_with(std::time::Instant::now);
+                if start.elapsed().as_secs() >= ctx.config.skip_normal_match_delay_s.min(300) {
+                    self.skips += 1;
+                    self.next_match_is_key = true; // 重启回调前禁止重复请求
+                    self.info("只打关键比赛：重启游戏跳过国服普通场");
+                    self.effects.push(SideEffect::RestartGame);
+                    return StepOutcome::Wait;
+                }
+            }
             if crate::can_skip_cn_match(ctx.ocr, ctx.frame) {
                 return StepOutcome::Act(ActionKind::Start);
             }
@@ -870,6 +908,26 @@ impl Scenario for CnMyLeague {
                 return StepOutcome::Act(ActionKind::Confirm);
             }
             return StepOutcome::Yield;
+        }
+
+        if self.swap.is_some() || (is_cn_myleague_home(ctx.ocr)
+            && (self.swap_test || (ctx.config.auto_swap_every_matches > 0
+                && ctx.matches_done % ctx.config.auto_swap_every_matches == 0
+                && self.last_swap != Some(ctx.matches_done)))) {
+            let swap = self.swap.get_or_insert_with(|| Box::new(crate::myleague::MyLeague::for_swap_test()));
+            let result = swap.step_swap(ctx);
+            self.effects.extend(swap.take_effects());
+            match result {
+                Some(StepOutcome::Done(_)) | None => {
+                    self.swap = None;
+                    self.last_swap = Some(ctx.matches_done);
+                    if self.swap_test {
+                        return StepOutcome::Done("国服换人巡检已停止".into());
+                    }
+                    return StepOutcome::Wait;
+                }
+                Some(out) => return out,
+            }
         }
 
         // 国服赛中暂停 / 跳过确认 / 「对局获胜」横幅：
@@ -902,6 +960,8 @@ impl Scenario for CnMyLeague {
             && matches!(ctx.screen, Screen::MainMenu | Screen::LeaguePage)
         {
             self.phase = CnMlPhase::Home;
+            self.normal_since = None;
+            self.next_match_is_key = false;
             self.purchase.reset_after_match();
         }
 
@@ -1083,6 +1143,32 @@ mod tests {
             }
         }
         StepOutcome::Wait
+    }
+
+    #[test]
+    fn cn_swap_test_stops_before_launch() {
+        let mut m = CnMyLeague::for_swap_test();
+        m.reset();
+        assert_eq!(m.id(), bot_core::catalog::ids::CN_SWAP_TEST);
+        let o = plain(&["开始比赛"]);
+        assert!(matches!(m.step(&ctx(&o, Screen::MatchStartPage)), StepOutcome::Done(_)));
+    }
+
+    #[test]
+    fn cn_skip_protects_key_matches() {
+        let o = plain(&["比赛中"]);
+        let mut c = ctx(&o, Screen::InMatch);
+        c.config.only_key_matches = true;
+        c.config.skip_normal_match_delay_s = 0;
+        let mut m = CnMyLeague::new();
+        m.next_match_is_key = true;
+        m.step(&c);
+        m.step(&c);
+        assert!(!m.take_effects().contains(&SideEffect::RestartGame));
+        m.next_match_is_key = false;
+        m.step(&c);
+        m.step(&c);
+        assert_eq!(m.take_effects().iter().filter(|e| **e == SideEffect::RestartGame).count(), 1);
     }
 
     #[test]

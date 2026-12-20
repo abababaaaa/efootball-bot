@@ -507,7 +507,21 @@ pub fn divider() -> gpui::Div {
         .bg(c(HAIRLINE))
 }
 
-/// 可折叠分区（Impeccable 去同质化套娃卡片：以顶部 1px 发丝线直接贴合画布，无多余套框）。
+pub fn switch_row_layout() -> gpui::Div {
+    gpui::base::h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(8.))
+        .min_h(px(30.))
+}
+
+pub fn switch_group() -> gpui::Div {
+    gpui::base::h_flex().items_center().flex_shrink_0().gap(px(8.))
+        .min_h(px(36.)).px(px(8.)).py(px(3.))
+        .bg(c(SUB_BLOCK)).border_1().border_color(c(BTN_BORDER)).rounded(px(R_MD))
+}
+
+/// 可折叠的模块设置卡片。
 pub fn accordion_card(
     key: &'static str,
     title: &'static str,
@@ -517,16 +531,23 @@ pub fn accordion_card(
     content: impl IntoElement,
 ) -> gpui::AnyElement {
     let weak = cx.weak_entity();
+    let primary = key == "mod-specific";
+    let tone = match key {
+        "mod-specific" => ACCENT,
+        "mod-swap" | "mod-cn-extra" => WARN,
+        _ => LOG_TAG,
+    };
+    let flat = key == "mod-cn-hints";
     let header = div()
         .id(gpui::SharedString::from(format!("acc-{key}")))
         .group("ui-acc")
         .w_full()
-        .min_h(px(40.))
-        .px(px(6.))
-        .py(px(9.))
+        .min_h(px(36.))
+        .px(px(14.))
+        .py(px(6.))
         .flex()
         .items_center()
-        .gap(px(12.))
+        .gap(px(9.))
         .cursor_pointer()
         .rounded(px(R_SM))
         .hover(|s| s.bg(ca(WASH)))
@@ -534,13 +555,17 @@ pub fn accordion_card(
         .on_click(move |_, _, cx| {
             let _ = weak.update(cx, |me, cx| me.toggle_section(key, cx));
         })
-        .child(card_title(title))
+        .when(!flat, |d| d.child(div().w(px(3.)).h(px(15.)).rounded(px(2.))
+            .bg(c(tone))))
+        .child(card_title(title).flex_shrink_0()
+            .when(primary, |d| d.text_size(px(14.)).font_weight(FontWeight::BOLD))
+            .when(!primary, |d| d.text_size(px(13.))).text_color(c(tone)))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .text_size(px(11.5))
-                .text_color(c(TEXT_DIM))
+                .text_color(c(TEXT_MUTED))
                 .truncate()
                 .child(summary.into()),
         )
@@ -579,9 +604,9 @@ pub fn accordion_card(
     let mut box_el = gpui::base::v_flex()
         .w_full()
         .min_w_0()
-        .border_t_1()
-        .border_color(c(BORDER_LINE))
-        .pt(px(2.))
+        .when(flat, |d| d.border_t_1().border_color(c(BORDER_LINE)))
+        .when(!flat, |d| d.rounded(px(CARD_RADIUS)).bg(c(BG_CARD)).border_1()
+            .border_color(c(if primary && expanded { BTN_BORDER_HOVER } else { BORDER_CARD })))
         .child(header);
 
     if expanded {
@@ -589,9 +614,10 @@ pub fn accordion_card(
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(4.))
-                .pt(px(6.))
-                .pb(px(14.))
+                .px(px(16.))
+                .border_t_1()
+                .border_color(c(BORDER_CARD))
+                .py(px(10.))
                 .child(content),
         );
     }

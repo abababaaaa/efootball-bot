@@ -28,6 +28,7 @@ use crate::ConsoleApp;
 /// 键名尽量与 `AppConfig` 的 JSON 路径一致，方便对照配置文件和正式版。
 const SPECS: &[(&str, &str)] = &[
     // 我的联赛：只打关键比赛时，跳过一场后等多久再重启游戏（秒）
+    ("CnMyLeague.SkipNormalMatchDelaySeconds", ""),
     ("MyLeague.SkipNormalMatchDelaySeconds", ""),
     // 比赛中挂机节奏（秒，落到 Timing.IdleTapMinMs / MaxMs）
     ("Timing.IdleTapMinSec", ""),
@@ -56,6 +57,9 @@ fn is_ui_only(key: &str) -> bool {
 /// 初始文案：能从配置读就读配置，读不到用这里的默认值。
 fn initial(cfg: &AppConfig, key: &str) -> String {
     match key {
+        "CnMyLeague.SkipNormalMatchDelaySeconds" => {
+            cfg.CnMyLeague.SkipNormalMatchDelaySeconds.to_string()
+        }
         "MyLeague.SkipNormalMatchDelaySeconds" => {
             cfg.MyLeague.SkipNormalMatchDelaySeconds.to_string()
         }
@@ -95,6 +99,13 @@ fn fmt_f64(v: f64) -> String {
 fn apply(cfg: &mut AppConfig, key: &str, raw: &str) -> bool {
     let t = raw.trim();
     match key {
+        "CnMyLeague.SkipNormalMatchDelaySeconds" => match t.parse::<i32>() {
+            Ok(v) if v >= 0 => {
+                cfg.CnMyLeague.SkipNormalMatchDelaySeconds = v.min(600);
+                true
+            }
+            _ => false,
+        },
         "MyLeague.SkipNormalMatchDelaySeconds" => match t.parse::<i32>() {
             Ok(v) if v >= 0 => {
                 cfg.MyLeague.SkipNormalMatchDelaySeconds = v.min(600);
