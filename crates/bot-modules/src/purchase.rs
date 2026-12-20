@@ -82,7 +82,7 @@ fn find_exchange_points_word(ocr: &OcrResult) -> Option<(f64, f64)> {
     best.map(|w| (w.x, w.y))
 }
 
-/// 重验几次仍缺项就放弃本场（正式版 `_verifyRetries > 2`）。
+/// 经验加成核验失败时阻止开赛，其他道具沿用原有重试上限。
 const MAX_VERIFY_RETRIES: u32 = 3;
 /// 面板切换最多试几次（正式版 `++_navAttempts > 3`）。
 const MAX_PANEL_ATTEMPTS: u32 = 3;
@@ -314,7 +314,9 @@ impl ItemPurchase {
         self.item_scan_steps = 0;
         self.item_stall_rounds = 0;
         self.item_last_rows = None;
-        if self.verify_retries >= MAX_VERIFY_RETRIES {
+        if self.verify_retries >= MAX_VERIFY_RETRIES
+            && !self.targets.iter().any(|t| t.kind == items::ItemKind::ExpBoost)
+        {
             self.satisfied = true;
             self.warn(format!(
                 "购买流程连续 {MAX_VERIFY_RETRIES} 次失败，本场放弃道具核验，直接开赛（下场比赛结束后自动重试）"
@@ -362,6 +364,10 @@ impl ItemPurchase {
             self.queue.clear();
             self.queue_screen = screen;
         }
+        if !self.satisfied && self.verify_retries >= MAX_VERIFY_RETRIES
+            && self.targets.iter().any(|t| t.kind == items::ItemKind::ExpBoost) {
+            return Some(StepOutcome::Error("经验加成核验失败，已暂停开赛，请检查物品和积分".into()));
+        }
         if self.targets.is_empty() || self.satisfied {
             return None;
         }
@@ -398,7 +404,7 @@ impl ItemPurchase {
                             let first = digits.next()?;
                             digits.all(|n| n == first).then_some(first)
                         });
-                    if actual.is_some_and(|n| n != want) {
+                    if actual.is_some_and(|n| n != want) || (retry && !dialog && actual.is_none()) {
                         self.queue.clear();
                         self.cooldown = 0;
                         if self.pending_exp.take().is_some() {
@@ -527,8 +533,11 @@ impl ItemPurchase {
         }
         self.verify_retries = self.verify_retries.saturating_add(1);
         if self.verify_retries >= MAX_VERIFY_RETRIES {
-            self.satisfied = true;
             self.phase = PurchasePhase::Idle;
+            if self.targets.iter().enumerate().any(|(i, t)| t.kind == items::ItemKind::ExpBoost && !self.bought.contains(&i)) {
+                return StepOutcome::Error("多次核验仍缺经验加成，已停止开赛，请检查物品和积分".into());
+            }
+            self.satisfied = true;
             let n = missing.len();
             self.warn(format!(
                 "购买后重验仍缺 {n} 项，本场放弃（下一场比赛结束后自动重试）"
@@ -565,13 +574,16 @@ impl ItemPurchase {
             self.nav_attempts = self.nav_attempts.saturating_add(1);
             if self.nav_attempts > MAX_POINTS_NAV_ATTEMPTS {
                 self.reset_phase("兑换积分导航失败");
-                return None;
+                return Some(StepOutcome::Wait);
             }
-            if self.cn_click_nav && self.nav_attempts <= 2 {
+            let focused = detect_league_home_focus(frame, ocr);
+            if (self.cn_click_nav && self.nav_attempts <= 2)
+                || (!self.cn_click_nav && focused.is_none() && self.nav_attempts == 1)
+            {
                 if let Some((nx, ny)) = find_exchange_points_word(ocr) {
                     let n = self.nav_attempts;
                     self.info(format!(
-                        "国服兑换积分：后台点击「兑换积分」（第 {n} 次，{nx:.3},{ny:.3}）"
+                        "兑换积分：后台点击「兑换积分」（第 {n} 次，{nx:.3},{ny:.3}）"
                     ));
                     self.effects.push(SideEffect::Click {
                         x: nx,
@@ -585,7 +597,7 @@ impl ItemPurchase {
             }
             // 像素焦点直达：联赛主页焦点卡为整块纯白底（实测 0.87 vs 非焦点 0.02~0.06），
             // 直接按当前焦点走最短路径进「兑换积分」，避免无谓的 16 键盲归位与误走。
-            if let Some(focused_card) = detect_league_home_focus(frame, ocr) {
+            if let Some(focused_card) = focused {
                 let (desc, seq): (&str, Vec<ActionKind>) = match focused_card {
                     "兑换积分" => ("已在「兑换积分」，直接按 A", vec![ActionKind::Confirm]),
                     "赛季纪录" => (
@@ -659,7 +671,7 @@ impl ItemPurchase {
         self.nav_attempts = self.nav_attempts.saturating_add(1);
         if self.nav_attempts > MAX_POINTS_NAV_ATTEMPTS {
             self.reset_phase("兑换积分导航失败（意外界面）");
-            return None;
+            return Some(StepOutcome::Wait);
         }
         let n = self.nav_attempts;
         self.warn(format!("导航途中进入意外界面，B 退回（第 {n} 次）"));
@@ -698,7 +710,7 @@ impl ItemPurchase {
                 return Some(self.begin(&seq, 2500));
             }
             self.reset_phase("进入物品页失败");
-            return None;
+            return Some(StepOutcome::Wait);
         }
         Some(Self::wait(1500))
     }
@@ -795,7 +807,7 @@ impl ItemPurchase {
         if step == ItemScanAction::Stop {
             let f = focus.clone().unwrap_or_else(|| "未读".into());
             self.info(format!(
-                "逐行扫描命中目标「{label}」（画面出现目标档位，焦点行参考：{f}），按 A 购买"
+                "逐行扫描命中目标「{label}」（高亮行：{f}），按 A 购买"
             ));
             self.bought.push(idx);
             self.pending_exp = (target.kind == items::ItemKind::ExpBoost).then_some(idx);
@@ -805,7 +817,7 @@ impl ItemPurchase {
             return Some(self.begin_one(ActionKind::Confirm, 2500));
         }
 
-        let rows_now = rows_fingerprint(ocr);
+        let rows_now = format!("{}|{}", rows_fingerprint(ocr), focus.as_deref().unwrap_or_default());
         if self.item_last_rows.as_deref() == Some(rows_now.as_str()) {
             self.item_stall_rounds = self.item_stall_rounds.saturating_add(1);
         } else {
@@ -869,7 +881,7 @@ impl ItemPurchase {
             self.nav_attempts = self.nav_attempts.saturating_add(1);
             if self.nav_attempts > MAX_RETURN_ATTEMPTS {
                 self.reset_phase("返回主页失败");
-                return None;
+                return Some(StepOutcome::Wait);
             }
             return Some(self.begin_one(ActionKind::Back, 2200));
         }
@@ -1221,14 +1233,14 @@ mod tests {
     }
 
     #[test]
-    fn buying_confirms_only_when_the_tier_is_on_screen() {
+    fn visible_tier_without_focus_never_confirms() {
         let mut b = buyer_exp4x();
         b.phase = PurchasePhase::Buying;
         b.item_row = 1;
         let o = items_page(&[("经验值:2x", 0.40), ("经验值:4x", 0.55)]);
         let out = run(&mut b, Screen::MainMenu, &o);
-        assert_eq!(out, StepOutcome::Act(ActionKind::Confirm), "看到目标档位才按 A");
-        assert_eq!(b.bought.len(), 1);
+        assert_ne!(out, StepOutcome::Act(ActionKind::Confirm));
+        assert!(b.bought.is_empty());
     }
 
     #[test]
@@ -1253,8 +1265,8 @@ mod tests {
         let mut b = buyer_exp4x();
         b.phase = PurchasePhase::Buying;
         b.item_row = 1;
-        let page = items_page(&[("经验值加成 3x", 0.40), ("经验值加成 4x", 0.55)]);
-        assert_eq!(run(&mut b, Screen::MainMenu, &page), StepOutcome::Act(ActionKind::Confirm));
+        b.pending_exp = Some(0);
+        b.bought.push(0);
         let dialog = ocr(vec![word("经验值加成 3 ×", 0.5, 0.4), word("确认", 0.5, 0.7)]);
         assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), Some(StepOutcome::Act(ActionKind::Back)));
         assert!(b.bought.is_empty());
@@ -1326,13 +1338,24 @@ mod tests {
     }
 
     #[test]
-    fn reloading_the_panel_three_times_gives_up_for_this_match() {
+    fn failed_exchange_navigation_cannot_fall_through_to_kickoff() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::GoingPoints;
+        b.verify_retries = MAX_VERIFY_RETRIES - 1;
+        b.nav_attempts = MAX_POINTS_NAV_ATTEMPTS;
+        let home = home_items_missing();
+        assert_eq!(b.step(Screen::LeaguePage, &home, None), Some(StepOutcome::Wait));
+        assert!(matches!(b.step(Screen::LeaguePage, &home, None), Some(StepOutcome::Error(_))));
+        assert!(!b.satisfied());
+    }
+
+    #[test]
+    fn missing_exp_after_retries_blocks_kickoff() {
         let mut b = buyer_exp4x();
         b.verify_retries = MAX_VERIFY_RETRIES - 1;
         let out = run(&mut b, Screen::MainMenu, &home_items_missing());
-        // 最后这次核验不通过 → 放弃本场（面板先拨回）。
-        assert_eq!(out, StepOutcome::Act(ActionKind::RsLeft));
-        assert!(b.satisfied());
+        assert!(matches!(out, StepOutcome::Error(_)));
+        assert!(!b.satisfied());
     }
 
     #[test]
@@ -1414,12 +1437,12 @@ mod tests {
             "前两次点击未切页后必须回退原手柄盲归位"
         );
 
-        // 国际服模式：保持原纯手柄导航不变
+        // 国际服先点击一次，避免误入相邻卡片
         let mut intl_buyer = buyer_exp4x();
         intl_buyer.phase = PurchasePhase::GoingPoints;
         assert_eq!(
             intl_buyer.step(Screen::LeaguePage, &home_with_exchange, None),
-            Some(StepOutcome::Act(ActionKind::Left))
+            Some(StepOutcome::Wait)
         );
     }
 

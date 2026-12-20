@@ -424,6 +424,11 @@ pub fn decide_with_hints(
     frame: Option<(&[u8], u32, u32)>,
     hints: PopupHints,
 ) -> (PopupAction, String) {
+    if ocr.is_some_and(|o| o.joined_contains("我的联赛奖励")
+        && o.joined_contains("收件箱") && o.joined_contains("OK")
+        && !o.joined_contains_any(&["取消", "支付", "购买"])) {
+        return (PopupAction::PressConfirm, "我的联赛奖励已发送至收件箱，确认领取提示".into());
+    }
     // 若 YOLO 框出了弹窗大框，优先只看弹窗内部的 OCR 文字，彻底隔离半透明背景的「返回/取消」干扰。
     let scoped_ocr = match (ocr, hints.dialog_box) {
         (Some(raw), Some(dbox)) => {
@@ -722,6 +727,12 @@ mod tests {
             decide(Some(&stats), Some((&buf, 1280, 720))).0,
             PopupAction::None
         );
+    }
+
+    #[test]
+    fn league_reward_ok_without_dialog_box() {
+        let o = ocr(vec![("我的联赛奖励", 0.5, 0.3), ("奖励已发送至收件箱", 0.5, 0.4), ("OK", 0.5, 0.9)]);
+        assert_eq!(decide(Some(&o), None).0, PopupAction::PressConfirm);
     }
 
     #[test]

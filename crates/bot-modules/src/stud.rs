@@ -639,7 +639,7 @@ impl Stud {
             FlowStep::BuyGoContract => match screen {
                 StudScreen::ContractHome => {
                     self.flow = FlowStep::BuyGoNormal;
-                    Some(self.step_buy_go_normal(screen))
+                    Some(self.step_buy_go_normal(screen, ctx.ocr))
                 }
                 StudScreen::ContractPlayerList => {
                     self.flow = FlowStep::BuySortOpen;
@@ -659,7 +659,7 @@ impl Stud {
                 }
                 _ => None,
             },
-            FlowStep::BuyGoNormal => Some(self.step_buy_go_normal(screen)),
+            FlowStep::BuyGoNormal => Some(self.step_buy_go_normal(screen, ctx.ocr)),
             FlowStep::BuySortOpen => Some(self.step_buy_sort_open(screen)),
             FlowStep::BuySortNavigate => match screen {
                 StudScreen::ContractPlayerList => {
@@ -767,7 +767,7 @@ impl Stud {
         }
     }
 
-    fn step_buy_go_normal(&mut self, screen: StudScreen) -> StepOutcome {
+    fn step_buy_go_normal(&mut self, screen: StudScreen, ocr: &OcrResult) -> StepOutcome {
         match screen {
             StudScreen::ContractPlayerList => {
                 self.flow = FlowStep::BuySortOpen;
@@ -775,16 +775,20 @@ impl Stud {
             }
             StudScreen::ContractHome => {
                 self.phase = StudPhase::PlayerList;
-                self.log("Info", "[种马购买] 合约首页：左×9 归位 → 右×3（普通球员）→ A");
-                let mut seq: Vec<ActionKind> = std::iter::repeat_n(ActionKind::Left, 9).collect();
-                seq.extend([
-                    ActionKind::Right,
-                    ActionKind::Right,
-                    ActionKind::Right,
-                    ActionKind::Confirm,
-                ]);
-                self.flow = FlowStep::BuySortOpen;
-                self.emit_seq(&seq)
+                // 卡片顺序会随活动变动，仅点击明确的普通球员入口。
+                if self.stall % 5 == 0 {
+                    if let Some(w) = ocr.merged_words().into_iter().find(|w|
+                        matches!(w.text.trim(), "普通球员" | "普通球员名单")
+                        && (0.15..0.9).contains(&w.y)) {
+                        self.log("Info", "[种马购买] 点击普通球员入口，等待列表核验");
+                        self.effects.push(SideEffect::Click {
+                            x: w.x, y: w.y, hold_ms: 70, foreground: false,
+                        });
+                    } else {
+                        self.log("Warn", "[种马购买] 未找到普通球员入口，等待重新识别");
+                    }
+                }
+                StepOutcome::Wait
             }
             StudScreen::MainMenu => {
                 self.flow = FlowStep::BuyGoContract;
@@ -1620,6 +1624,17 @@ mod tests {
         assert_eq!(Stud::new().meta().name, "种马购买");
         assert_eq!(Stud::training().id(), ids::INTL_STUD_TRAIN);
         assert_eq!(Stud::training().meta().name, "种马培训");
+    }
+
+    #[test]
+    fn contract_targets_normal_players_and_never_the_pack() {
+        let mut buy = Stud::new();
+        let pack = ocr(&["组合包"]);
+        assert_eq!(buy.step_buy_go_normal(StudScreen::ContractHome, &pack), StepOutcome::Wait);
+        assert!(!buy.take_effects().iter().any(|x| matches!(x, SideEffect::Click { .. })));
+        let normal = ocr(&["普通球员"]);
+        buy.step_buy_go_normal(StudScreen::ContractHome, &normal);
+        assert!(buy.take_effects().iter().any(|x| matches!(x, SideEffect::Click { .. })));
     }
 
     #[test]

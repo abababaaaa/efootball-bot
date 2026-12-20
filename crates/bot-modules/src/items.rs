@@ -602,7 +602,7 @@ pub enum ItemScanAction {
 
 /// 经验加成的扫描步（正式版 `ItemScanStepExpBoost`）。
 ///
-/// 高亮行倍率优先，读不到倍率时沿用页面扫描规则。
+/// 只有高亮行的倍率可用于确认，其他可见行仅用于判断方向。
 pub fn item_scan_step_exp_boost(
     ocr: &bot_vision::OcrResult,
     target: &ItemTarget,
@@ -612,7 +612,7 @@ pub fn item_scan_step_exp_boost(
         return None;
     }
     let want = exp_digit(&target.level);
-    if let Some(actual) = focused.and_then(exp_multiplier) {
+    if let Some(actual) = focused.filter(|line| line.contains("经验")).and_then(exp_multiplier) {
         return Some(match actual.cmp(&want) {
             std::cmp::Ordering::Less => ItemScanAction::Down,
             std::cmp::Ordering::Equal => ItemScanAction::Stop,
@@ -626,7 +626,7 @@ pub fn item_scan_step_exp_boost(
         .filter_map(|l| level_digit(&l.text))
         .collect();
     if seen.contains(&want) {
-        return Some(ItemScanAction::Stop);
+        return None;
     }
     if seen.iter().any(|n| *n > want) {
         return Some(ItemScanAction::Up);
@@ -899,11 +899,11 @@ mod tests {
     }
 
     #[test]
-    fn exp_scan_stops_when_the_wanted_tier_is_visible() {
+    fn exp_scan_needs_focus_even_when_the_wanted_tier_is_visible() {
         let ocr = screen(&[("经验值:4x", 0.5, 0.40, 0.03)]);
         assert_eq!(
-            item_scan_step_exp_boost(&ocr, &ItemTarget::new(ItemKind::ExpBoost, "4x"), None),
-            Some(ItemScanAction::Stop)
+            item_scan_step_exp_boost(&ocr, &ItemTarget::new(ItemKind::ExpBoost, "4x"), Some("盘球99")),
+            None
         );
     }
 
