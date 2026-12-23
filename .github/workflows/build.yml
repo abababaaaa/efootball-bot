@@ -76,12 +76,18 @@ jobs:
           "body<<CHANGELOG_EOF`n$body`nCHANGELOG_EOF" >> $env:GITHUB_OUTPUT
 
       - name: Check signing configuration before release
+        id: signcfg
         shell: pwsh
         env:
           EBOT_UPDATE_KEY: ${{ secrets.EBOT_UPDATE_KEY }}
         run: |
-          if (-not $env:EBOT_UPDATE_KEY) { throw 'Missing EBOT_UPDATE_KEY' }
+          if (-not $env:EBOT_UPDATE_KEY) {
+            Write-Host '::warning::Missing EBOT_UPDATE_KEY secret; publishing unsigned legacy latest-rust.json bootstrap release only.'
+            'enabled=false' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
           ./tools/sign-update.ps1 lexicon updates/lexicon.json "$env:RUNNER_TEMP/sign-check.json"
+          'enabled=true' >> $env:GITHUB_OUTPUT
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -192,12 +198,14 @@ jobs:
           Set-Content -Path latest-rust.json -Value $manifest -Encoding utf8NoBOM
 
       - name: Sign update manifest
+        if: steps.signcfg.outputs.enabled == 'true'
         shell: pwsh
         env:
           EBOT_UPDATE_KEY: ${{ secrets.EBOT_UPDATE_KEY }}
         run: ./tools/sign-update.ps1 app latest-rust.json latest-rust.signed.json
 
       - name: Attach signed manifest
+        if: steps.signcfg.outputs.enabled == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -231,7 +239,9 @@ jobs:
           $channels = @('latest-rust-pre')
           if (-not $meta.prerelease) { $channels += 'latest-rust' }
           foreach ($channel in $channels) {
-            Push-Object 'latest-rust.signed.json' "$channel.signed.json" 'application/json' 'no-cache'
+            if (Test-Path 'latest-rust.signed.json') {
+              Push-Object 'latest-rust.signed.json' "$channel.signed.json" 'application/json' 'no-cache'
+            }
             # 旧客户端仍可升级到首个内置公钥版本。
             Push-Object 'latest-rust.json' "$channel.json" 'application/json' 'no-cache'
           }
