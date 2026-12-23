@@ -760,9 +760,35 @@ pub fn classify_prepared(
 
     // ---- 0b. 匹配中 / 加载中黑底转圈过场（实机：左下角带「< B 返回」，绝非弹窗）----
     // 绝不能在这里落入弹窗或按 B 返回，否则直接退掉正在匹配的比赛。
-    if probe.mean_luma < 0.14
-        && contains_any(&j, &["匹配中", "正在匹配", "连接服务器", "正在加载"])
-        && !contains_any(&j, &["确定", "确认", "重试", "取消", "下一步"])
+    //
+    // ★2026-12-21 实机（abnormal_20261220_133952 / abnormal_20261221_4450）：
+    // 国际服周活动「配对中...」页面同样是暗红转圈 + 左下角「返回」，OCR 只有
+    // 「配对中...」和「返回」两词，旧关键词只有「匹配中/正在匹配」→ 漏判成
+    // `HasConfirm`，周活动模块每秒刷「弹窗：暂不按键等一拍重判」，最后误报
+    // 「流程循环停机」。把「配对中」纳入匹配过场，交给 `Screen::Loading` 的
+    // 300 秒加载宽限，日志写「网络卡顿，请稍候」而不是误判弹窗循环。
+    // 国际服「配对中...」有两种底色：周活动暗红底（亮度 ~0.11）与新引擎深蓝 V 形底
+    // （abnormal 185210_dump：亮度 ~0.004，几乎全黑但未到「全黑盲帧」阈值）。深蓝底上
+    // OCR 容易只读出左下角「返回」而漏掉灰字「配对中」，所以再加一条极暗 + 返回 +
+    // 无弹窗/报错词的兜底，避免再次落回 btn_confirm → HasConfirm。
+    let pairing_related =
+        contains_any(&j, &["配对中", "匹配中", "正在匹配", "连接服务器", "正在加载"]);
+    let no_dialog_word = !contains_any(&j, &["确定", "确认", "重试", "取消", "下一步"]);
+    // 「配对中」兜底只认极暗（<0.06）且整屏 OCR 词很少（≤3）并带左下角「返回」的过场：
+    // 列表页/大厅同样有左下角「返回」但词多，不能被误判成加载。
+    let bottom_left_back = ws
+        .iter()
+        .any(|w| w.x < 0.35 && w.y > 0.72 && w.norm.contains("返回"));
+    let dark_back_hint = probe.mean_luma < 0.06
+        && ws.len() <= 3
+        && bottom_left_back
+        && !dets.center_dialog_panel
+        && !contains_any(
+            &j,
+            &["错误", "失败", "断开", "登录", "维护", "更新"],
+        );
+    if (probe.mean_luma < 0.14 && pairing_related && no_dialog_word)
+        || (dark_back_hint && no_dialog_word)
     {
         return Classified {
             screen: Screen::Loading,
@@ -2295,6 +2321,112 @@ mod tests {
             ClassifyContext::default(),
         );
         assert_ne!(s_bright, Screen::Loading);
+    }
+
+    #[test]
+    fn intl_pairing_spinner_is_loading_not_confirm_popup() {
+        // 2026-12-21 实机回归（abnormal_20261220_133952.png / abnormal_20261221_4450.png）：
+        // 国际服周活动「配对中...」：暗红转圈 + 左下角「返回」，OCR 两词，YOLO 把「返回」
+        // 蓝框误检成 btn_confirm → 旧规则落入 HasConfirm，周活动每秒刷「暂不按键」，
+        // 最后误报「流程循环停机」。现判 Loading（走 300 秒加载宽限）。
+        let p = ProbeInput {
+            mean_luma: 0.11,
+            corner_content_ratio: 0.995,
+            mask_dark_ratio: 0.9,
+            ..Default::default()
+        };
+        let s = classify(
+            &ocr(vec![w("配对中...", 0.50, 0.50), w("返回", 0.12, 0.91)]),
+            &p,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s, Screen::Loading);
+
+        // 实机 185210_dump（新引擎深蓝 V 底，亮度 0.004）：OCR 读到「配对中...」+「返回」
+        let p_blue = ProbeInput {
+            mean_luma: 0.004,
+            corner_content_ratio: 0.0,
+            ..Default::default()
+        };
+        let s_blue = classify(
+            &ocr(vec![w("配对中...", 0.50, 0.50), w("返回", 0.12, 0.91)]),
+            &p_blue,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s_blue, Screen::Loading);
+
+        // 同一深蓝底若 OCR 漏读「配对中」只读出「返回」，仍按极暗+返回兜底判 Loading
+        let s_blue_back_only = classify(
+            &ocr(vec![w("返回", 0.12, 0.91)]),
+            &p_blue,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_eq!(s_blue_back_only, Screen::Loading);
+
+        // 负样本：极暗报错页有「返回」+「错误/失败」不得被兜底吃掉
+        let s_dark_error = classify(
+            &ocr(vec![w("返回", 0.12, 0.91), w("网络连接失败", 0.50, 0.50)]),
+            &p_blue,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_ne!(s_dark_error, Screen::Loading);
+
+        // 负样本：亮色菜单里的「快速配对」不是匹配过场，不得判 Loading
+        let p_bright = ProbeInput {
+            mean_luma: 0.5,
+            ..Default::default()
+        };
+        let s_bright = classify(
+            &ocr(vec![w("快速配对", 0.50, 0.50)]),
+            &p_bright,
+            DetCounts::default(),
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_ne!(s_bright, Screen::Loading);
+
+        // 负样本：暗底真弹窗带「确认/取消」仍按弹窗处理，不被匹配关键词吃掉
+        let s_dialog = classify(
+            &ocr(vec![
+                w("配对中...", 0.50, 0.40),
+                w("确认", 0.55, 0.70),
+                w("取消", 0.40, 0.70),
+            ]),
+            &p,
+            DetCounts {
+                btn_confirm: 1,
+                ..Default::default()
+            },
+            ClassifyContext::default(),
+            Thresholds::default(),
+        )
+        .screen;
+        assert_ne!(s_dialog, Screen::Loading);
     }
 
     #[test]

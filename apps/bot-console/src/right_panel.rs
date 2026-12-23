@@ -361,122 +361,125 @@ fn render_preview(data: &RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl I
 }
 
 
-/// 4 项遥测数据：瑞士工业风一体化 2×2 十字发丝线网格（去 4 枚同质化圆角小卡与装饰彩点）。
+/// 两列直接等分行宽，标签和数字共用一行，避免嵌套容器挤窄左列。
 fn render_stats(data: &RightPanelData<'_>) -> impl IntoElement {
-    let cell = |label: &'static str, value: SharedString, accent: Option<u32>| {
-        v_flex()
+    let cell = |label: &'static str, value: String, color: u32| {
+        h_flex()
             .flex_1()
             .min_w(px(0.))
-            .px(px(12.))
-            .py(px(9.))
-            .gap(px(2.))
+            .px(px(10.))
+            .gap(px(4.))
+            .justify_between()
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(ui::c(ui::TEXT_DIM))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(11.5))
+                    .text_color(ui::c(ui::TEXT_MUTED))
                     .child(label),
             )
-            .child(
-                div()
+            .child({
+                let animate = label != "运行时长" && value != "0";
+                let id = gpui::SharedString::from(format!("counter-{label}-{value}"));
+                let number = div()
+                    .min_w(px(0.))
+                    .truncate()
                     .font_family("Consolas")
-                    .text_size(px(16.))
+                    .text_size(px(14.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(ui::c(accent.unwrap_or(ui::TEXT_STRONG)))
-                    .child(value),
-            )
+                    .text_color(ui::c(color))
+                    .child(value);
+                if animate {
+                    crate::motion::enter(id, number, 0., 3., 400)
+                } else {
+                    number.into_any_element()
+                }
+            })
+    };
+
+    let row = |left: gpui::Div, right: gpui::Div| {
+        h_flex()
+            .w_full()
+            .h(px(30.))
+            .line_height(px(18.))
+            .child(left)
+            .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(ui::c(ui::HAIRLINE)))
+            .child(right)
     };
 
     div()
         .flex_shrink_0()
         .px(px(16.))
-        .pt(px(2.))
+        .pt(px(8.))
         .child(
             v_flex()
                 .w_full()
+                .py(px(4.))
                 .rounded(px(ui::R_MD))
                 .bg(ui::c(ui::BG_CARD))
                 .border_1()
                 .border_color(ui::c(ui::BORDER_CARD))
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .border_b_1()
-                        .border_color(ui::c(ui::HAIRLINE))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .border_r_1()
-                                .border_color(ui::c(ui::HAIRLINE))
-                                .child(cell(
-                                    "完成场次",
-                                    data.matches.to_string().into(),
-                                    if data.matches > 0 { Some(ui::ACCENT) } else { None },
-                                )),
-                        )
-                        .child(cell(
-                            "关键比赛",
-                            data.key_matches.to_string().into(),
-                            if data.key_matches > 0 { Some(ui::WARN) } else { None },
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .border_r_1()
-                                .border_color(ui::c(ui::HAIRLINE))
-                                .child(cell("球员满级", data.leveled.to_string().into(), None)),
-                        )
-                        .child(cell(
-                            "运行时长",
-                            if data.elapsed_s == 0 {
-                                "0:00".to_string().into()
-                            } else {
-                                SharedString::from(format_elapsed(data.elapsed_s))
-                            },
-                            None,
-                        )),
-                )
+                .child(row(
+                    cell(
+                        "完成场次",
+                        data.matches.to_string(),
+                        if data.matches > 0 { ui::ACCENT } else { ui::TEXT_STRONG },
+                    ),
+                    cell(
+                        "关键比赛",
+                        data.key_matches.to_string(),
+                        if data.key_matches > 0 { ui::WARN } else { ui::TEXT_STRONG },
+                    ),
+                ))
+                .child(row(
+                    cell("球员满级", data.leveled.to_string(), ui::TEXT_STRONG),
+                    cell("运行时长", format_elapsed(data.elapsed_s), ui::TEXT_STRONG),
+                ))
                 .when_some(
                     format_eta_summary(data.matches, data.target_matches, data.elapsed_s),
-                    |this, eta| {
+                    |this, (avg, remaining)| {
                         this.child(
-                            div()
-                                .w_full()
-                                .px(px(10.))
-                                .py(px(5.))
+                            h_flex()
+                                .mx(px(10.))
+                                .mt(px(4.))
+                                .pt(px(4.))
+                                .h(px(26.))
                                 .border_t_1()
                                 .border_color(ui::c(ui::HAIRLINE))
+                                .justify_between()
+                                .gap(px(6.))
                                 .text_size(px(11.))
+                                .line_height(px(16.))
                                 .text_color(ui::c(ui::TEXT_MUTED))
-                                .child(eta),
+                                .child(div().flex_shrink_0().whitespace_nowrap().child(avg))
+                                .when_some(remaining, |bar, text| {
+                                    bar.child(div().min_w(px(0.)).truncate().child(text))
+                                }),
                         )
                     },
                 ),
         )
 }
 
-fn format_eta_summary(matches: u64, target_matches: u64, elapsed_s: u64) -> Option<String> {
+fn format_eta_summary(
+    matches: u64,
+    target_matches: u64,
+    elapsed_s: u64,
+) -> Option<(String, Option<String>)> {
     if matches == 0 || elapsed_s == 0 {
         return None;
     }
     let avg_min = (elapsed_s as f64 / matches as f64) / 60.0;
-    let mut s = format!("场均约 {avg_min:.1} 分钟/场");
-    if target_matches > matches {
+    let remaining = (target_matches > matches).then(|| {
         let rem = target_matches - matches;
         let rem_min = (avg_min * rem as f64).round().max(1.0) as u64;
-        if rem_min >= 60 {
-            s.push_str(&format!(" · 预计还剩 {} 小时 {} 分", rem_min / 60, rem_min % 60));
-        } else {
-            s.push_str(&format!(" · 预计还剩约 {rem_min} 分钟"));
+        match (rem_min / 60, rem_min % 60) {
+            (0, m) => format!("预计剩余 {m} 分钟"),
+            (h, 0) => format!("预计剩余 {h} 小时"),
+            (h, m) => format!("预计剩余 {h} 小时 {m} 分"),
         }
-    }
-    Some(s)
+    });
+    Some((format!("场均 {avg_min:.1} 分钟"), remaining))
 }
 
 fn format_elapsed(secs: u64) -> String {
@@ -877,18 +880,23 @@ mod tests {
     #[test]
     fn eta_summary_shows_avg_and_remaining_only_when_target_set() {
         assert_eq!(format_eta_summary(0, 10, 600), None);
+        assert_eq!(format_eta_summary(1, 10, 0), None);
         assert_eq!(
-            format_eta_summary(2, 0, 1200).as_deref(),
-            Some("场均约 10.0 分钟/场")
+            format_eta_summary(4, 0, 3763),
+            Some(("场均 15.7 分钟".into(), None))
         );
-        assert_eq!(
-            format_eta_summary(2, 5, 1200).as_deref(),
-            Some("场均约 10.0 分钟/场 · 预计还剩约 30 分钟")
-        );
-        assert_eq!(
-            format_eta_summary(1, 10, 600).as_deref(),
-            Some("场均约 10.0 分钟/场 · 预计还剩 1 小时 30 分")
-        );
+        let avg = "场均 10.0 分钟".to_owned();
+        for (target, remaining) in [
+            (2, None),
+            (5, Some("预计剩余 30 分钟")),
+            (8, Some("预计剩余 1 小时")),
+            (11, Some("预计剩余 1 小时 30 分")),
+        ] {
+            assert_eq!(
+                format_eta_summary(2, target, 1200),
+                Some((avg.clone(), remaining.map(str::to_owned)))
+            );
+        }
     }
 
     #[test]

@@ -128,6 +128,8 @@ pub struct WeeklyEvent {
     hub_step: u32,
     hub_round: u32,
     slot_index: usize,
+    journey_slot: Option<usize>,
+    reward_seen: bool,
     done_slots: BTreeSet<usize>,
     blacklist_escape: u32,
     launch_nudge: u32,
@@ -213,7 +215,7 @@ fn journey_title(ocr: &bot_vision::OcrResult, left: f64, right: f64, top: f64, b
     for w in &ocr.words {
         if (left..right).contains(&w.x) && (top..bottom).contains(&w.y) {
             title.extend(w.text.chars().filter(|c| !c.is_whitespace()));
-            if title.eq_ignore_ascii_case("LongJourney") { return true; }
+            if title.to_ascii_lowercase().starts_with("longjourney") { return true; }
             if !title.eq_ignore_ascii_case("Long") { title.clear(); }
         }
     }
@@ -238,7 +240,9 @@ fn journey_total(ocr: &bot_vision::OcrResult) -> Option<u32> {
 }
 
 fn event_mark(ctx: &ModuleContext<'_>, slot: usize) -> bool {
-    let Some(&right) = brain::CARD_RIGHT_EDGES.get(slot.min(2)) else { return false };
+    // 第四格需横向滚动，无法仅凭屏幕第三列的标记确定归属。
+    if slot >= 3 { return false; }
+    let Some(&right) = brain::CARD_RIGHT_EDGES.get(slot) else { return false };
     if journey_card(ctx, slot) {
         return ctx.dets.iter().any(|d| d.class == bot_engine::DetClass::LockIcon
             && d.score >= 0.55 && (right as f32 - 0.29..right as f32).contains(&d.cx())
@@ -263,6 +267,8 @@ impl WeeklyEvent {
             hub_step: 0,
             hub_round: 0,
             slot_index: 0,
+            journey_slot: None,
+            reward_seen: false,
             done_slots: BTreeSet::new(),
             blacklist_escape: 0,
             launch_nudge: 0,
@@ -367,6 +373,7 @@ impl WeeklyEvent {
     /// 切阶段（并清零该阶段的尝试计数，照 C# `SetPhase`）。
     fn set_phase(&mut self, phase: WkPhase) {
         self.phase = phase;
+        self.reward_seen = false;
         self.attempts = 0;
         match phase {
             WkPhase::AtHome => {
@@ -932,6 +939,7 @@ impl WeeklyEvent {
             return self.finish_all_events();
         }
         self.slot_index = slot;
+        self.journey_slot = (slot < 3 && journey_card(ctx, slot)).then_some(slot);
         // 页签行 → 卡行 → 饱和最左 → 右移到位 → A。
         let mut seq = vec![ActionKind::Down];
         seq.extend(Self::rep(ActionKind::Left, hub_tile::HUB_LEFT_SAT as u32));
@@ -955,7 +963,7 @@ impl WeeklyEvent {
         let mut marks: Vec<usize> = Vec::new();
         while slot < MAX_ACTIVITY_SLOTS {
             let blacklisted = self.done_slots.contains(&slot);
-            let green = !blacklisted && !journey_card(ctx, slot) && brain::detect_green_check(frame, slot);
+            let green = slot < 3 && !blacklisted && !journey_card(ctx, slot) && brain::detect_green_check(frame, slot);
             let marked = slot < 3 && event_mark(ctx, slot);
             if !blacklisted && !green && !marked {
                 break;
@@ -1106,9 +1114,13 @@ impl WeeklyEvent {
             return Some(self.wait(600));
         }
 
-        let journey = journey_title(ctx.ocr, 0.04, 0.42, 0.02, 0.145);
+        if journey_title(ctx.ocr, 0.04, 0.42, 0.02, 0.145) {
+            self.journey_slot = Some(self.slot_index);
+        }
+        let journey = self.journey_slot == Some(self.slot_index);
         let complete = if journey {
             let Some(score) = journey_total(ctx.ocr) else {
+                self.reward_seen = false;
                 self.attempts += 1;
                 if self.attempts >= 10 {
                     return Some(StepOutcome::Error("Long Journey 总活动积分无法确认，暂停开赛".into()));
@@ -1118,14 +1130,19 @@ impl WeeklyEvent {
             self.info(format!("Long Journey 总活动积分 {score}/15000"));
             score >= 15_000
         } else {
-            brain::is_main_reward_done(ctx.ocr, frame)
+            // 普通巡回活动的奖励图标也会落在绿色探针内，必须有明确文案。
+            brain::is_main_reward_done(ctx.ocr, None)
         };
         if complete {
+            if !self.reward_seen {
+                self.reward_seen = true;
+                return Some(self.wait(900));
+            }
             let slot = self.slot_index;
             self.done_slots.insert(slot);
             self.success(format!(
-                "活动（槽位 {}）已达目标，返回列表换下一个",
-                slot + 1
+                "活动（槽位 {}）连续两次确认{}，返回列表换下一个",
+                slot + 1, if journey { "总活动积分达到 15000" } else { "获得的主要奖励" }
             ));
             self.set_phase(WkPhase::Retreating);
             return Some(self.begin_one(ActionKind::Back, 2200));
@@ -1134,7 +1151,7 @@ impl WeeklyEvent {
         if !journey && !brain::main_reward_pending(ctx.ocr) && !self.probe_note_logged {
             self.probe_note_logged = true;
             self.info(
-                "主要奖励完成态探针未校准（右栏未读出「离获得主要奖励」），按进行中继续刷",
+                "未读到明确的主要奖励完成文案，继续刷当前活动",
             );
         }
 
@@ -2286,6 +2303,11 @@ impl Scenario for WeeklyEvent {
 
         if let Some(action) = self.queue.peek_for(ctx.screen) {
             if action == ActionKind::Confirm && screen == WkScreen::EventsList
+                && self.phase == WkPhase::IntroPopups && journey_card(ctx, self.slot_index)
+            {
+                self.journey_slot = Some(self.slot_index);
+            }
+            if action == ActionKind::Confirm && screen == WkScreen::EventsList
                 && self.phase == WkPhase::IntroPopups && event_mark(ctx, self.slot_index)
             {
                 self.queue.clear();
@@ -2312,6 +2334,7 @@ impl Scenario for WeeklyEvent {
                 self.info(format!("界面：周活动.{}", screen.label()));
             }
             self.streak = 0;
+            self.reward_seen = false;
             self.last_screen = screen;
         }
 
@@ -2332,6 +2355,22 @@ impl Scenario for WeeklyEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn third_card_mark_cannot_skip_fourth_event() {
+        let o = ocr(vec![word("对阵AI", 0.37, 0.057)]);
+        let mut c = ctx(&o, Screen::MainMenu);
+        let dets = [bot_engine::DetBox {
+            class: bot_engine::DetClass::CheckMark, score: 0.95,
+            x: 0.89, y: 0.18, w: 0.02, h: 0.02,
+        }];
+        c.dets = &dets;
+        assert!(event_mark(&c, 2));
+        assert!(!event_mark(&c, 3));
+        let mut w = WeeklyEvent::new();
+        w.slot_index = 3;
+        assert_eq!(w.resolve_next_event_slot(&c, None), 3);
+    }
+
     #[test]
     fn event_list_skips_marked_first_slot() {
         let o = ocr(vec![word("对阵AI", 0.37, 0.057)]);
@@ -2598,6 +2637,35 @@ mod tests {
             assert_eq!(action, StepOutcome::Act(if done { ActionKind::Back } else { ActionKind::X }));
             assert_eq!(w.done_slots.contains(&0), done);
         }
+    }
+
+    #[test]
+    fn fourth_slot_does_not_retire_on_green_reward_icon_or_one_read() {
+        let mut w = WeeklyEvent::new();
+        w.slot_index = 3;
+        w.set_phase(WkPhase::AtHome);
+        let done = texts(&["前往比赛", "总活动积分", "获得的主要奖励"]);
+        let unknown = texts(&["前往比赛", "总活动积分", "主要奖励"]);
+        let pixels = [0u8, 255, 0, 255].repeat(640 * 360);
+        let frame = Some((pixels.as_slice(), 640, 360));
+        assert!(brain::is_main_reward_done(&unknown, frame));
+        assert_eq!(w.phase_at_home(WkScreen::EventHome, &ctx(&done, Screen::MainMenu), frame),
+            Some(StepOutcome::Wait));
+        assert_eq!(w.phase_at_home(WkScreen::EventHome, &ctx(&unknown, Screen::MainMenu), frame),
+            Some(StepOutcome::Act(ActionKind::X)));
+        assert!(!w.done_slots.contains(&3));
+    }
+
+    #[test]
+    fn journey_list_title_survives_missing_home_title() {
+        let mut w = WeeklyEvent::new();
+        let list = ocr(vec![word("Long Journey Further", 0.2, 0.24)]);
+        w.enter_next_event(&ctx(&list, Screen::MainMenu), None);
+        let home = ocr(vec![word("获得的主要奖励", 0.75, 0.60), word("14000", 0.41, 0.25)]);
+        w.set_phase(WkPhase::AtHome);
+        assert_eq!(w.phase_at_home(WkScreen::EventHome, &ctx(&home, Screen::MainMenu), None),
+            Some(StepOutcome::Act(ActionKind::X)));
+        assert!(w.done_slots.is_empty());
     }
 
     #[test]

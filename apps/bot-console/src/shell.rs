@@ -27,7 +27,7 @@ use gpui::{
 };
 
 use bot_core::ServerRegion;
-use crate::nav::{self, NavMode, RailTarget, TopSection};
+use crate::nav::{self, NavMode, RailTarget, RailTool, TopSection};
 use crate::ui;
 use crate::ConsoleApp;
 
@@ -158,10 +158,19 @@ pub fn render_top_bar(
                 ),
         )
         .child(tabs)
-        // 中间空白：主要拖动区（页签右侧一直到状态胶囊左侧）
+        // 居中搜索框：仿 Windows 11 设置顶栏（两侧独立 Drag 弹性空白夹住非拖拽输入框）。
         .child(
             div()
                 .flex_1()
+                .min_w(px(12.))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child(render_top_search(app, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(12.))
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
@@ -253,6 +262,135 @@ pub fn render_top_bar(
         .child(window_button(WindowButton::Close))
 }
 
+/// 顶栏居中搜索框（仿 Windows 11 设置）：非拖拽、可直接输入、实时联想下拉定位测量。
+fn render_top_search(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoElement {
+    let open = app.runs.search_open;
+    let query = app.ui_text_of("Search", "");
+    let has_text = !query.is_empty();
+    let weak = cx.weak_entity();
+    let weak_measure = cx.weak_entity();
+    let measured = app.runs.search_bounds;
+    let show_hint = !has_text && measured.is_none_or(|(_, w)| w >= px(215.));
+
+    let inner = h_flex()
+        .id("topbar-search-box")
+        .w_full()
+        .h(px(30.))
+        .px(px(11.))
+        .gap(px(8.))
+        .rounded(px(ui::R_FULL))
+        .bg(ui::c(if open { ui::BG_CARD } else { ui::BG_CODE }))
+        .border_1()
+        .border_color(ui::c(if open {
+            ui::ACCENT
+        } else {
+            ui::BORDER_CARD
+        }))
+        .hover(|s| {
+            s.border_color(ui::c(if open {
+                ui::ACCENT
+            } else {
+                ui::BTN_BORDER_HOVER
+            }))
+        })
+        .items_center()
+        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = weak.update(cx, |me, cx| me.open_search_bar(cx));
+        })
+        .child(
+            Icon::new(IconName::Search)
+                .with_size(px(13.5))
+                .flex_shrink_0()
+                .text_color(ui::c(if open { ui::ACCENT } else { ui::TEXT_MUTED })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(match app.texts.get("Search") {
+                    Some(state) => gpui::component::input::Input::new(state)
+                        .appearance(false)
+                        .bordered(false)
+                        .cleanable(false)
+                        .with_size(px(26.))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(ui::c(ui::TEXT_STRONG))
+                        .w_full()
+                        .into_any_element(),
+                    None => div()
+                        .text_size(px(12.))
+                        .text_color(ui::c(ui::TEXT_DIM))
+                        .child("搜索模块、功能和设置")
+                        .into_any_element(),
+                }),
+        )
+        .when(has_text, |d| {
+            d.child(ui::clickable(
+                div()
+                    .size(px(18.))
+                    .rounded(px(ui::R_FULL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(ui::ca(ui::WASH_STRONG)))
+                    .child(
+                        Icon::new(IconName::X)
+                            .with_size(px(11.5))
+                            .text_color(ui::c(ui::TEXT_MUTED)),
+                    ),
+                "topbar-search-clear",
+                cx,
+                |me, cx| me.clear_search(cx),
+            ))
+        })
+        .when(show_hint, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(18.))
+                    .px(px(6.))
+                    .rounded(px(ui::R_XS))
+                    .bg(ui::c(ui::BG_TILE))
+                    .border_1()
+                    .border_color(ui::c(ui::BORDER_INNER))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.))
+                    .text_color(ui::c(ui::TEXT_DIM))
+                    .child("Ctrl K"),
+            )
+        });
+
+    // 外层容器仅测量子元素（搜索框）自身位置，仅在变化超过 0.5px 时更新，避免空闲重绘。
+    h_flex()
+        .flex_1()
+        .min_w(px(150.))
+        .max_w(px(340.))
+        .h(px(30.))
+        .items_center()
+        .child(inner)
+        .on_children_prepainted(move |bounds, window, _| {
+            let Some(b) = bounds.first() else { return };
+            let pos = (b.origin.x, b.size.width);
+            let changed = measured.is_none_or(|(ox, ow)| {
+                (ox - pos.0).abs() > px(0.5) || (ow - pos.1).abs() > px(0.5)
+            });
+            if changed {
+                let weak = weak_measure.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |me, cx| {
+                        me.runs.search_bounds = Some(pos);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+}
+
 #[derive(Clone, Copy)]
 enum WindowButton {
     Min,
@@ -308,19 +446,42 @@ pub fn render_rail(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoEleme
     let mode = app.mode();
     let rail = nav::rail_for(mode);
 
-    let mut nav_items = v_flex().w_full().gap(px(2.));
+    let mut nav_items = v_flex().relative().w_full().gap(px(2.));
+    let mut marker = None;
+    let mut offset = 0.;
     for item in rail.items {
         let weak = cx.weak_entity();
         let target = item.target;
         let active = match target {
             RailTarget::Mode(m) => m == mode,
             RailTarget::Region(r) => mode.section() == TopSection::Game && app.region() == r,
+            RailTarget::Tool(t) => app.runs.panel == Some(match t {
+                RailTool::Plan => crate::runs::Panel::Plan,
+                RailTool::History => crate::runs::Panel::History,
+                RailTool::Check => crate::runs::Panel::Check,
+            }),
             RailTarget::ParkTool => false,
         };
+        let queue_sub = if target == RailTarget::Tool(RailTool::Plan) && app.runs.queued {
+            let b = &app.runs.book;
+            b.plan.get(b.cursor).map(|id| {
+                let name = bot_core::catalog::find(id).map_or(id.as_str(), |m| m.name);
+                format!("队列 {}/{} · {}", b.cursor + 1, b.plan.len(), name)
+            })
+        } else {
+            None
+        };
+        let sub_text = queue_sub.as_deref().or(item.sub);
+        let height = if sub_text.is_some() { 44. } else { 34.4 };
+        if active && !matches!(target, RailTarget::Tool(_)) {
+            marker = Some((offset + 7., height - 14.));
+        }
+        offset += height + 2.;
         nav_items = nav_items.child(
             div()
                 .id(SharedString::from(format!("rail-{}", item.label)))
-                .h(px(if item.sub.is_some() { 44. } else { 34.4 }))
+                .transitions(|t| t.bg(std::time::Duration::from_millis(160)))
+                .h(px(height))
                 .w_full()
                 .px(px(12.))
                 .rounded(px(ui::R_MD))
@@ -337,18 +498,7 @@ pub fn render_rail(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoEleme
                     d.hover(|s| s.bg(ui::ca(ui::WASH)))
                         .active(|s| s.bg(ui::ca(ui::WASH_STRONG)))
                 })
-                .when(active, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(7.))
-                            .bottom(px(7.))
-                            .w(px(3.2))
-                            .rounded(px(ui::R_FULL))
-                            .bg(ui::c(ui::ACCENT)),
-                    )
-                })
+                // 选中条由外层统一定位，切换时沿侧栏滑动。
                 .child(match target {
                     RailTarget::Region(ServerRegion::Cn) => div()
                         .size(px(24.))
@@ -398,12 +548,17 @@ pub fn render_rail(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoEleme
                                 .text_color(ui::c(if active { ui::TEXT_STRONG } else { ui::TEXT }))
                                 .child(item.label),
                         )
-                        .when_some(item.sub, |this, sub| {
+                        .when_some(sub_text, |this, sub| {
                             this.child(
                                 div()
                                     .text_size(px(9.5))
-                                    .text_color(ui::c(ui::TEXT_DIM))
-                                    .child(sub),
+                                    .text_color(ui::c(if queue_sub.is_some() {
+                                        ui::BLUE_ICON
+                                    } else {
+                                        ui::TEXT_DIM
+                                    }))
+                                    .truncate()
+                                    .child(sub.to_owned()),
                             )
                         }),
                 )
@@ -413,6 +568,13 @@ pub fn render_rail(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> impl IntoEleme
         );
     }
 
+    if let Some((y, h)) = marker {
+        nav_items = nav_items.child(
+            div().id("rail-marker").absolute().left(px(0.)).top(px(y)).h(px(h)).w(px(3.2))
+                .rounded(px(ui::R_FULL)).bg(ui::c(ui::ACCENT))
+                .transitions(|t| t.top(std::time::Duration::from_millis(180)).h(std::time::Duration::from_millis(180))),
+        );
+    }
     v_flex()
         .w(px(ui::RAIL_W))
         .h_full()
@@ -740,9 +902,10 @@ pub fn render_subtabs(
     mode: NavMode,
     region: crate::ServerRegion,
     active: usize,
+    marker: Option<(gpui::Pixels, gpui::Pixels)>,
     cx: &Context<ConsoleApp>,
 ) -> impl IntoElement {
-    let mut bar = h_flex().gap(px(4.)).items_center();
+    let mut bar = h_flex().relative().gap(px(4.)).items_center();
     for (ix, label) in mode.subtabs_for(region).iter().enumerate() {
         let weak = cx.weak_entity();
         let on = ix == active;
@@ -751,6 +914,7 @@ pub fn render_subtabs(
             // 内层自己插 hitbox，把点击全吃掉 —— 见 `moments::leaf_tab` 的注释。
             crate::moments::leaf_tab_with_icon(subtab_icon(label), *label, on)
                 .id(SharedString::from(format!("subtab-{ix}")))
+                .transitions(|t| t.bg(std::time::Duration::from_millis(180)))
                 .cursor_pointer()
                 .when(!on, |d| {
                     d.hover(|s| {
@@ -764,7 +928,30 @@ pub fn render_subtabs(
                 }),
         );
     }
-    bar
+    // 用实际排版宽度定位，兼容中文长标签、图标与 DPI 缩放。
+    let weak = cx.weak_entity();
+    if let Some((x, width)) = marker {
+        bar = bar.child(
+            div().id("tab-marker").absolute().bottom(px(-5.)).left(x).w(width)
+                .h(px(2.)).rounded(px(1.)).bg(ui::c(ui::ACCENT))
+                .transitions(|t| t.left(std::time::Duration::from_millis(180)).w(std::time::Duration::from_millis(180))),
+        );
+    }
+    bar.on_children_prepainted(move |bounds, window, _| {
+        let Some(tab) = bounds.get(active) else { return };
+        let pos = (tab.origin.x - bounds[0].origin.x + px(10.), tab.size.width - px(20.));
+        if marker != Some(pos) {
+            let weak = weak.clone();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |me, cx| {
+                    if me.mode == mode && me.region == region && me.subtab(mode) == active {
+                        me.runs.tab_marker = Some(pos);
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    })
 }
 
 /// 中栏骨架：三级页签条（可选）+ 可滚动内容区。

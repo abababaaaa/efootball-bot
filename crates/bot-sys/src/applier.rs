@@ -17,8 +17,7 @@
 //!
 //! ## 备份的处置
 //!
-//! 旧 exe 保留为 `.old`，新实例稳定跑满 10 秒后才删 —— 新版本若启动即崩，
-//! 备份还在，手动改回原名就能救回来。
+//! 旧实例释放单例锁后观察新实例首次界面心跳。过早退出则还原，超时保留备份。
 
 use std::path::{Path, PathBuf};
 
@@ -71,7 +70,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// 第二步失败会把 `*.old` 移回原位（本进程在内存里跑着，磁盘状态复原，用户无感）。
 /// 连回滚都失败时返回错误并说明「原路径已缺失」—— 那种情况只能靠下次启动的
 /// `RestoreOld` 分支救命。
-pub fn swap_exe(exe_path: &Path, new_exe: &Path) -> Result<(), String> {
+pub fn swap_exe(exe_path: &Path, new_exe: &Path) -> Result<PathBuf, String> {
     let default_old = old_path_for(exe_path);
     // 上一轮的备份若还在（新版本启动即崩没删掉、或正被旧进程/杀软短暂占用），先尝试清理；
     // 若默认 `.old` 无法删除，则顺延使用带 PID 的备份名，避免 `rename` 因目标被占而报 os error 5。
@@ -85,38 +84,169 @@ pub fn swap_exe(exe_path: &Path, new_exe: &Path) -> Result<(), String> {
         default_old
     };
 
-    std::fs::rename(exe_path, &old)
-        .map_err(|e| format!("把当前版本改名为备份失败：{e}"))?;
+    rename_retry(exe_path, &old).map_err(|e| format!("把当前版本改名为备份失败：{e}"))?;
 
-    if let Err(e) = std::fs::rename(new_exe, exe_path) {
+    if let Err(e) = rename_retry(new_exe, exe_path) {
         // 回滚
-        return match std::fs::rename(&old, exe_path) {
-            Ok(()) => Err(format!("新版本移入原路径失败（{e}），已回滚，当前版本继续运行")),
+        return match rename_retry(&old, exe_path) {
+            Ok(()) => Err(format!(
+                "新版本移入原路径失败（{e}），已回滚，当前版本继续运行"
+            )),
             Err(re) => Err(format!(
-                "新版本移入原路径失败（{e}），回滚也失败（{re}）：原路径已缺失，下次启动会从备份还原"
+                "新版本移入原路径失败（{e}），回滚也失败（{re}），请从 {} 还原",
+                old.display()
             )),
         };
     }
-    Ok(())
+    Ok(old)
 }
 
-/// 新版等待旧进程退出，不能跟随旧实例的作业一起退出。
-pub fn launch_new_version(exe_path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    if crate::shell::is_elevated() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let mut command = std::process::Command::new(exe_path);
-        if let Some(dir) = exe_path.parent() {
-            command.current_dir(dir);
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..8 {
+        match std::fs::rename(from, to) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            r => return r,
         }
-        return command.arg(UPDATED_ARG)
-            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string());
     }
-    crate::shell::run_exe_elevated(exe_path, UPDATED_ARG)
+    std::fs::rename(from, to)
+}
+
+pub fn update_log(exe: &Path, message: &str) {
+    use std::io::Write;
+    let path = exe.with_file_name("data-beta").join("last-update.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{:?} {message}", std::time::SystemTime::now());
+    }
+}
+
+fn restore(exe: &Path, old: &Path) -> Result<(), String> {
+    // 只还原本次交换返回的备份，避免误拿上一轮的 .old。
+    if !old.is_file() {
+        return Err("本次更新的备份已不存在".into());
+    }
+    rename_retry(old, exe).map_err(|e| format!("恢复失败：{e}，备份在 {}", old.display()))
+}
+
+struct Pending {
+    child: std::process::Child,
+    exe: PathBuf,
+    old: PathBuf,
+    ready: PathBuf,
+    expected: String,
+    backup_hash: String,
+}
+
+static PENDING: std::sync::Mutex<Option<Pending>> = std::sync::Mutex::new(None);
+
+fn ready_path(exe: &Path, pid: u32) -> PathBuf {
+    exe.with_file_name("data-beta")
+        .join(format!("update-ready-{pid}"))
+}
+
+pub fn launch_new_version(exe: &Path, old: PathBuf, expected: &str) -> Result<(), String> {
+    let digest = sha256_file(&old);
+    if digest.is_err() || sha256_file(exe).as_deref() != Ok(expected) {
+        restore(exe, &old)?;
+        return Err("启动前复核失败，已还原旧版".into());
+    }
+    let ready = ready_path(exe, std::process::id());
+    let _ = std::fs::remove_file(&ready);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(UPDATED_ARG)
+        .env("EBOT_UPDATE_PARENT", std::process::id().to_string());
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    // GUI 已经完成提权，使用子进程句柄监测早退。主程序使用分离式 Job。
+    match cmd.spawn() {
+        Ok(child) => {
+            *PENDING.lock().unwrap() = Some(Pending {
+                child,
+                old,
+                ready,
+                exe: exe.to_owned(),
+                expected: expected.to_owned(),
+                backup_hash: digest?,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            restore(exe, &old)?;
+            Err(format!("新版本启动失败，已恢复旧版：{e}"))
+        }
+    }
+}
+
+pub fn monitoring() -> bool {
+    PENDING.lock().unwrap().is_some()
+}
+
+pub fn acknowledge_startup() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(pid) = std::env::var("EBOT_UPDATE_PARENT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        let _ = std::fs::write(ready_path(&exe, pid), std::process::id().to_string());
+    } else {
+        // 兼容没有启动监测的旧版本。
+        let _ = finalize_after_update(&exe);
+    }
+}
+
+/// GPUI 事件循环结束且单例锁释放后调用。只处理已退出子进程，超时不杀进程。
+pub fn finish_handoff() {
+    let Some(p) = PENDING.lock().unwrap().take() else {
+        return;
+    };
+    watch(p, |exe| std::process::Command::new(exe).spawn().map(|_| ()));
+}
+
+fn watch(mut p: Pending, relaunch: impl FnOnce(&Path) -> std::io::Result<()>) {
+    let child_id = p.child.id().to_string();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(35);
+    while std::time::Instant::now() < until {
+        let exited = p.child.try_wait();
+        if std::fs::read_to_string(&p.ready).ok().as_ref() == Some(&child_id) {
+            let _ = std::fs::remove_file(&p.ready);
+            update_log(&p.exe, "新版界面已就绪");
+            return;
+        }
+        match exited {
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(150)),
+            Ok(Some(_)) => {
+                if sha256_file(&p.exe).as_deref() != Ok(p.expected.as_str())
+                    || sha256_file(&p.old).as_deref() != Ok(p.backup_hash.as_str())
+                {
+                    update_log(&p.exe, "程序文件已变化，停止自动回滚");
+                    return;
+                }
+                match restore(&p.exe, &p.old) {
+                    Ok(()) => {
+                        update_log(&p.exe, "新版启动早退，已还原并尝试重启旧版");
+                        if let Err(e) = relaunch(&p.exe) {
+                            update_log(&p.exe, &format!("旧版重启失败：{e}"));
+                        }
+                    }
+                    Err(e) => update_log(&p.exe, &e),
+                }
+                return;
+            }
+            Err(_) => break,
+        }
+    }
+    update_log(&p.exe, "未取得新版启动确认，保留备份");
 }
 
 /// 新实例启动收尾：按四象限处理 `.old`，删备份延迟 10 秒。
@@ -245,6 +375,47 @@ mod tests {
         assert_eq!(std::fs::read(old_path_for(&exe)).unwrap(), b"old");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_exit_before_ack_restores_exact_backup() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("handoff-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("demo.exe");
+        let old = dir.join("demo.exe.123.old");
+        let ready = dir.join("ack");
+        for ack in [false, true] {
+            fs::write(&exe, b"new").unwrap();
+            fs::write(&old, b"old").unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            if ack {
+                fs::write(&ready, child.id().to_string()).unwrap();
+            }
+            let mut restarted = false;
+            watch(
+                Pending {
+                    child,
+                    exe: exe.clone(),
+                    old: old.clone(),
+                    ready: ready.clone(),
+                    expected: sha256_file(&exe).unwrap(),
+                    backup_hash: sha256_file(&old).unwrap(),
+                },
+                |_| {
+                    restarted = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(restarted, !ack);
+            assert_eq!(fs::read(&exe).unwrap(), if ack { b"new" } else { b"old" });
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

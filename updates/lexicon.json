@@ -1,0 +1,8 @@
+{
+  "revision": 1,
+  "regions": {
+    "cn": { "version": 1, "phrase_aliases": {}, "never_rewrite": [] },
+    "intl": { "version": 1, "phrase_aliases": {}, "never_rewrite": [] }
+  },
+  "retired_list": []
+}

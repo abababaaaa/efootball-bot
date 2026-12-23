@@ -1804,26 +1804,34 @@ impl EngineIo for RealIo {
         self.click_norm_mode(x, y, hold_ms, false)
     }
 
-    /// 带模式选择的点击实现（统一走后台 `PostMessage`，不抢前台窗口与真光标）。
+    /// 带模式选择的点击实现（默认后台 `PostMessage`，仅在调用方显式指定 `foreground: true` 时走前台真点击）。
     fn click_norm_mode(
         &mut self,
         x: f64,
         y: f64,
         hold_ms: u32,
-        _foreground: bool,
+        foreground: bool,
     ) -> anyhow::Result<()> {
         self.arm_action_watch();
         let Some(mouse) = self.mouse.as_mut() else {
             anyhow::bail!("没有游戏窗口句柄，无法点击（演练模式只支持手柄动作）");
         };
         let hold = if hold_ms == 0 {
-            DEFAULT_CLICK_HOLD_MS
+            if foreground {
+                FOREGROUND_CLICK_HOLD_MS
+            } else {
+                DEFAULT_CLICK_HOLD_MS
+            }
         } else {
             hold_ms
         };
-        // 统一走后台消息，绝不抢前台窗口或移动用户的物理鼠标指针。
+        let mode = if foreground {
+            bot_input::MouseMode::Foreground
+        } else {
+            bot_input::MouseMode::Background
+        };
         mouse
-            .click_norm_with(x, y, hold, bot_input::MouseMode::Background)
+            .click_norm_with(x, y, hold, mode)
             .map_err(|e| anyhow::anyhow!("发鼠标失败：{e}"))?;
 
         // 不逐次打点：正式版 `BackgroundMouse.ClickAsync` 也是零日志。

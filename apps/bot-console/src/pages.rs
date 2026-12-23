@@ -675,13 +675,15 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         _ => "自动识别当前画面并按所选模块流程推进比赛与结算。",
     };
 
-    let (state_dot, state_text) = match state {
+    let (state_dot, state_text) = if app.runs.pending.is_some() {
+        (ui::INFO, "准备中")
+    } else { match state {
         bot_core::RunState::Running => (ui::GREEN, "运行中"),
         bot_core::RunState::Starting => (ui::INFO, "启动中"),
         bot_core::RunState::Paused => (ui::WARN, "已暂停"),
         bot_core::RunState::Stopping => (ui::WARN, "停止中"),
         bot_core::RunState::Idle => (ui::DOT_OFF, "待命"),
-    };
+    }};
 
     let compact_hotkey = {
         let raw = app.hotkey_label(cx);
@@ -759,15 +761,18 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 .flex_wrap()
                 .items_center()
                 .child(ui::clickable(
-                    if state.can_stop() {
-                        ui::btn_danger("停止挂机")
-                    } else {
-                        ui::btn_primary("开始挂机")
-                    },
+                    crate::motion::enter(if app.runs.pending.is_some() { "preparing" } else if state.can_stop() { "running" } else { "ready" },
+                        if app.runs.pending.is_some() {
+                            ui::btn_outline("取消启动")
+                        } else if state.can_stop() {
+                            ui::btn_danger("停止挂机")
+                        } else {
+                            ui::btn_primary("开始挂机")
+                        }, 0., 2., 160),
                     "game-start",
                     cx,
                     move |me, cx| {
-                        if state.can_stop() {
+                        if me.runs.pending.is_some() || state.can_stop() {
                             me.stop(cx);
                         } else {
                             me.start(cx);
@@ -791,7 +796,7 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     let league = if is_cn { &cfg.CnMyLeague } else { &cfg.MyLeague };
     let mut mod_summary = app.module_summary_line(cx);
     if is_league {
-        if is_cn && league.OnlyKeyMatches { mod_summary.push_str(" · 只打关键场"); }
+        if league.OnlyKeyMatches { mod_summary.push_str(" · 只打关键场"); }
         if league.BuyExpBoost { mod_summary.push_str(&format!(" · 经验 {}", league.ExpBoostLevel)); }
         if league.BuyConditionBoost { mod_summary.push_str(&format!(" · 状态 {}", league.ConditionLevel)); }
         if league.BuyCoachBoost { mod_summary.push_str(" · 教练强化"); }
@@ -822,7 +827,9 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .min_w_0()
         .gap(px(8.))
         .child(head)
-        .child(checkpoint_card(app, state, cx))
+        .when(state.can_start() && app.runs.pending.is_none() && app.checkpoint.is_some(), |body| {
+            body.child(checkpoint_card(app, state, cx))
+        })
         .child(module_settings_card);
 
     if is_league {
@@ -902,81 +909,51 @@ fn checkpoint_card(
     let now = crate::checkpoint::now_unix();
     let fresh = crate::checkpoint::is_fresh(cp, now);
     let same_module = cp.module_id == module_id;
-    let safe = crate::checkpoint::is_safe_module(module_id);
+    let safe = crate::checkpoint::is_safe_module(&cp.module_id);
     let confirmed = app.checkpoint_account_confirmed;
-    let can_resume = state.can_start() && fresh && same_module && safe && confirmed;
-
-    let module_name = bot_core::catalog::find(&cp.module_id)
-        .map(|m| m.name)
-        .unwrap_or(cp.module_id.as_str());
+    let can_resume = state.can_start() && fresh && safe && same_module && confirmed;
+    let name = bot_core::catalog::find(&cp.module_id)
+        .map(|m| m.name).unwrap_or(cp.module_id.as_str());
     let age_min = now.saturating_sub(cp.saved_at_unix) / 60;
-
-    let mut card = ui::card()
-        .gap(px(8.))
-        .child(ui::card_title("断点续挂（可选）"))
-        .child(ui::tip_row(
-            "存档",
-            ui::Tone::Info,
-            format!(
-                "{module_name} · 已完成 {} 场（关键 {}）· 保存于 {age_min} 分钟前",
-                cp.matches_done, cp.key_matches
-            ),
-        ))
-        .child(ui::tip_row(
-            "边界",
-            ui::Tone::Accent,
-            "只接续已完成场次，不恢复导航状态、不重放任何按键队列；存档 24 小时后失效。",
-        ));
-
-    if !fresh {
-        card = card.child(ui::warn("存档已超过 24 小时，已失效；请丢弃后按新会话启动。"));
-    } else if !safe {
-        card = card.child(ui::warn("当前模块不在安全场次白名单内，不支持断点续挂。"));
-    } else if !same_module {
-        card = card.child(ui::warn(format!(
-            "存档属于「{module_name}」，与当前模块不一致，不能续挂。"
+    let mut card = v_flex().w_full().gap(px(6.)).py(px(6.))
+        .child(ui::note(format!(
+            "断点  ·  {name}  ·  {} 场（关键 {}）  ·  {age_min} 分钟前保存",
+            cp.matches_done, cp.key_matches
         )));
+    if let Some(record) = app.runs.book.records.iter().find(|r| {
+        r.module == cp.module_id && r.at <= cp.saved_at_unix && r.step.is_empty()
+            && r.base.saturating_add(r.matches) == cp.matches_done && !r.reason.is_empty()
+    }) {
+        card = card.child(ui::note(format!("上次停止原因  {}", record.reason)));
     }
-
-    card = card.child(
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.))
-            .flex_wrap()
-            .items_center()
-            .child(ui::clickable(
-                ui::btn_outline(if confirmed {
-                    "已确认账号一致（点击取消）"
-                } else {
-                    "我确认当前账号与保存时一致"
-                }),
-                "ckpt-confirm",
-                cx,
-                |me, cx| me.toggle_checkpoint_confirm(cx),
-            ))
-            .child(if can_resume {
-                ui::clickable(ui::btn_primary_sm("按断点续挂"), "ckpt-resume", cx, |me, cx| {
-                    let mid = me.selected_module.to_string();
-                    me.resume_module(&mid, cx);
-                })
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .child(ui::btn_outline_dim("按断点续挂"))
-                    .into_any_element()
+    let mut actions = h_flex().w_full().gap(px(6.)).flex_wrap();
+    if !fresh || !safe {
+        card = card.child(ui::warn("断点已过期或模块不支持续挂，请重新启动任务。"));
+    } else if !same_module {
+        let id = cp.module_id.clone();
+        actions = actions.child(ui::clickable(ui::btn_sm_outline("切至存档模块"),
+            "ckpt-module", cx, move |me, cx| {
+                me.checkpoint_account_confirmed = false;
+                me.select_module(&id);
+                cx.notify();
+            }));
+    } else {
+        card = card.child(ui::note("24 小时内可接续场次，继续前请确认账号。"));
+        actions = actions.child(ui::clickable(
+            ui::btn_sm_outline(if confirmed { "✓ 已确认同一账号" } else { "确认当前为上次账号" }),
+            "ckpt-confirm", cx, |me, cx| me.toggle_checkpoint_confirm(cx),
+        )).child(if can_resume {
+            ui::clickable(ui::btn_primary_sm("按断点续挂"), "ckpt-resume", cx, |me, cx| {
+                let mid = me.selected_module.to_string();
+                me.resume_module(&mid, cx);
             })
-            .child(ui::clickable(
-                ui::btn_outline("丢弃存档"),
-                "ckpt-discard",
-                cx,
-                |me, cx| me.discard_checkpoint(cx),
-            )),
-    );
-
-    if !confirmed {
-        card = card.child(ui::note("未手动确认账号前，「按断点续挂」不可点击。"));
+        } else {
+            ui::btn_outline_dim("按断点续挂").into_any_element()
+        });
     }
+    card = card.child(actions.child(ui::clickable(
+        ui::btn_sm_outline("丢弃存档"), "ckpt-discard", cx, |me, cx| me.discard_checkpoint(cx),
+    )));
 
     card.into_any_element()
 }
@@ -1515,7 +1492,8 @@ pub fn update(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 )
                 .child(div().mt(px(11.2)).child(app.switch_row_with("启动时自动检查更新", "Update.CheckOnStartup", cx)))
                 .child(div().mt(px(10.)).child(app.switch_row_with("包含测试版（pre-release）", "Update.IncludePrerelease", cx)))
-                .child(div().mt(px(4.8)).child(app.switch_row_with("发现更新后自动下载安装", "Update.AutoDownloadInstall", cx)))
+                .child(div().mt(px(8.)).child(ui::note("程序更新需手动确认，检查更新时自动同步 OCR 词表。")))
+                .child(div().mt(px(4.)).child(ui::note(app.hotfix_status.clone())))
                 .child(
                     div().mt(px(16.)).child(
                         h_flex()

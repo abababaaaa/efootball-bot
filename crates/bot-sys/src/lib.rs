@@ -39,6 +39,7 @@ pub mod power;
 pub mod proxy;
 pub mod servers;
 pub mod shell;
+pub mod signed;
 pub mod single_instance;
 pub mod ultrawide;
 pub mod update;

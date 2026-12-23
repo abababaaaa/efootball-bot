@@ -130,7 +130,20 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
             mc.stop_after_key_matches = 0;
             mc.auto_swap_every_matches = 0;
             mc.only_key_matches = false;
-            mc.gift_codes = cfg.CnGiftCode.SelectedCodes.clone();
+            // 已经被用过的礼包码即使仍然勾选，下次也不再输入游戏。
+            let redeemed: std::collections::HashSet<String> = cfg
+                .CnGiftCode
+                .RedeemedCodes
+                .iter()
+                .map(|x| x.trim().to_ascii_uppercase())
+                .collect();
+            mc.gift_codes = cfg
+                .CnGiftCode
+                .SelectedCodes
+                .iter()
+                .filter(|c| !redeemed.contains(&c.trim().to_ascii_uppercase()))
+                .cloned()
+                .collect();
         }
         ids::INTL_STUD_BUY | ids::INTL_STUD_TRAIN => {
             mc.stop_after_matches = 0;
@@ -351,5 +364,14 @@ mod tests {
         let snap = OcrSnapshot::default();
         let r = snapshot_to_ocr(&snap);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn gift_code_skips_redeemed_codes_even_if_selected() {
+        let mut cfg = AppConfig::default();
+        cfg.CnGiftCode.SelectedCodes = vec!["USED1".into(), "fresh2".into(), "USED3".into()];
+        cfg.CnGiftCode.RedeemedCodes = vec!["used1".into(), "USED3".into()];
+        let mc = module_config(&cfg, bot_core::catalog::ids::CN_GIFT_CODE);
+        assert_eq!(mc.gift_codes, vec!["fresh2".to_string()]);
     }
 }

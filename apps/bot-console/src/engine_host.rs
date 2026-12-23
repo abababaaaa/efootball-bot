@@ -118,6 +118,10 @@ impl LocalEngine {
         self.state == HostState::Connected
     }
 
+    pub fn worker_finished(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.is_finished())
+    }
+
     pub fn is_alive(&self) -> bool {
         self.alive.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -141,6 +145,8 @@ impl LocalEngine {
                 .push("上一轮引擎线程仍在收尾，暂时无法重新启动，请稍后再试".into());
             return false;
         }
+        // 上轮已 join。隔离其尾部的 STOPPED / STATS，避免污染新会话。
+        (self.tx_evt, self.rx_evt) = channel();
         self.state = HostState::Launching;
 
         let (tx_cmd, rx_cmd) = channel::<Msg>();
@@ -367,7 +373,14 @@ impl LocalEngine {
                 // 真鼠标只在模块卡住多轮后由 `cn_ladder` 升级使用；那种情况下
                 // 窗口被停靠到屏幕外确实点不到，但升级本身就意味着后台模式已经
                 // 打不动，此时少一次点击不影响结论。
-                let wants_park = io.park;
+                let is_giftcode = module_id == bot_core::catalog::ids::CN_GIFT_CODE;
+                let wants_park = io.park && !is_giftcode;
+                if io.park && is_giftcode {
+                    let _ = tx_evt.send(Msg::ev_log(
+                        "Info",
+                        "[停靠] 国服礼包码需弹窗粘贴交互，本次会话跳过后台停靠",
+                    ));
+                }
                 // 先建好但不启动：会话真正跑起来时才把窗口移走（见主循环里的状态比对）。
                 let mut parker = if wants_park && io.hwnd != 0 {
                     let tx = tx_evt.clone();
@@ -395,7 +408,7 @@ impl LocalEngine {
             Some(scenario) => {
                 let brain = crate::brain_adapter::BrainAdapter::new(
                     scenario,
-                    AppConfig::load(&data_dir_for_cleanup).0,
+                    io.module_config.clone(),
                 );
                 let _ = tx_evt.send(Msg::ev_log(
                     "Debug",
@@ -414,10 +427,9 @@ impl LocalEngine {
         // 接力工厂：刷完周活动要换模块继续跑，那一刻需要新建下一台状态机。
         //
         // 引擎自己不认识任何具体场景（`ARCH-ENGINE-KNOWLEDGE`），所以工厂只能
-        // 在这里注入。配置在这里重读一次：用户在设置页改了接力目标后直接开跑，
-        // 不该还拿着上次启动时的旧配置。
+        // 在这里注入。使用本次启动快照，防止从磁盘重新读回已被队列覆盖的接力设置。
         {
-            let factory_cfg = AppConfig::load(&data_dir_for_cleanup).0;
+            let factory_cfg = io.module_config.clone();
             engine.set_brain_factory(Box::new(move |id: &str| {
                 bot_modules::create(id).map(|scenario| {
                     Box::new(crate::brain_adapter::BrainAdapter::new(
@@ -493,6 +505,7 @@ impl LocalEngine {
                         }
                     }
 
+                    let mut terminal = None;
                     // 检测到游戏窗口已关闭时立刻停机并退出循环（交由尾部逻辑释放手柄/音频/停靠资源）
                     if !should_exit && io.real_capture && io.hwnd != 0 && !is_window_alive(io.hwnd) {
                         let reason = "检测到游戏窗口已关闭，已自动停止挂机";
@@ -516,7 +529,7 @@ impl LocalEngine {
                             *slot = Some(report);
                         }
                         let _ = engine.stop();
-                        let _ = tx_evt.send(Msg::ev_exited(reason));
+                        terminal = Some(Msg::ev_exited(reason));
                         alive.store(false, std::sync::atomic::Ordering::SeqCst);
                         should_exit = true;
                     }
@@ -547,10 +560,12 @@ impl LocalEngine {
                                     if let Ok(mut slot) = abnormal_stop_slot.lock() {
                                         *slot = Some(report);
                                     }
-                                    let _ = tx_evt.send(Msg::ev_exited(reason));
+                                    terminal = Some(Msg::ev_exited(reason));
                                 } else {
                                     let _ = tx_evt.send(Msg::ev_log("Info", reason.clone()));
-                                    let _ = tx_evt.send(Msg::ev_exited(reason));
+                                    let mut done = Msg::ev_exited(reason);
+                                    done.Level = Some("Success".into());
+                                    terminal = Some(done);
                                 }
                                 // 自然结束/异常停机同样直接走尾部确定性清理（先 drop WGC/手柄，再还原窗口），
                                 // 避免在循环内 WGC 仍活跃时提前调用 parker.stop() 引发游戏闪退。
@@ -578,7 +593,7 @@ impl LocalEngine {
                                 if let Ok(mut slot) = abnormal_stop_slot.lock() {
                                     *slot = Some(report);
                                 }
-                                let _ = tx_evt.send(Msg::ev_exited(reason));
+                                terminal = Some(Msg::ev_exited(reason));
                                 alive.store(false, std::sync::atomic::Ordering::SeqCst);
                                 should_exit = true;
                             }
@@ -605,7 +620,7 @@ impl LocalEngine {
                         || stats.key_matches != last_pushed_key
                         || stats.players_maxed != last_pushed_maxed
                         || stats.skipped != last_pushed_skipped;
-                    if changed || last_stats_push.map_or(true, |t| t.elapsed().as_secs() >= 5) {
+                    if terminal.is_some() || changed || last_stats_push.map_or(true, |t| t.elapsed().as_secs() >= 5) {
                         last_pushed_matches = stats.matches_done;
                         last_pushed_key = stats.key_matches;
                         last_pushed_maxed = stats.players_maxed;
@@ -618,6 +633,11 @@ impl LocalEngine {
                         msg.PlayersMaxed = Some(stats.players_maxed as i32);
                         msg.Skipped = Some(stats.skipped as i32);
                         msg.Perf = Some(format!("用时 {}s", stats.elapsed_seconds));
+                        let _ = tx_evt.send(msg);
+                    }
+
+                    // 结算必须先收到最终场次。只有正常完成的事件才能推进任务队列。
+                    if let Some(msg) = terminal {
                         let _ = tx_evt.send(msg);
                     }
 
@@ -942,6 +962,7 @@ impl Drop for LocalEngine {
 
 /// 启动选项。
 pub struct StartOptions {
+    module_config: AppConfig,
     pub real_capture: bool,
     pub capture_backend: String,
     pub hwnd: isize,
@@ -1008,6 +1029,7 @@ pub struct StartOptions {
 impl StartOptions {
     pub fn from_config(cfg: &AppConfig, real_capture: bool, hwnd: isize) -> Self {
         Self {
+            module_config: cfg.clone(),
             real_capture,
             capture_backend: "wgc".into(),
             hwnd,
@@ -1091,6 +1113,21 @@ impl StartOptions {
         self
     }
 
+    /// 队列只调度独立任务，不继承周活动接力，也不改写本机设置。
+    pub fn for_queue(mut self) -> Self {
+        self.module_config.Weekly.AfterCompleteModule.clear();
+        self.module_config.CnWeekly.AfterCompleteModule.clear();
+        self.after_complete_intl.clear();
+        self.after_complete_cn.clear();
+        self.handoff_target = None;
+        if self.stop_after_matches == 0 && self.stop_after_key_matches == 0
+            && crate::checkpoint::is_safe_module(&self.module_id)
+        {
+            self.stop_after_matches = 1;
+        }
+        self
+    }
+
     /// 断点续挂基线：把「已恢复的完成场次」从本次上限里扣掉。
     ///
     /// 只改上限，**不恢复任何导航状态、不重放任何按键队列** —— 引擎照常从
@@ -1140,6 +1177,38 @@ impl StartOptions {
             Some(raw.to_string())
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use bot_core::catalog::ids;
+
+    #[test]
+    fn plan_excludes_nested_handoff_and_preserves_user_settings() {
+        let mut cfg = AppConfig::default();
+        cfg.CnWeekly.AfterCompleteModule = ids::CN_MY_LEAGUE.to_owned();
+        cfg.CnWeekly.StopAfterMatches = 0;
+        let opts = StartOptions::from_config(&cfg, false, 0)
+            .with_module_cfg(ids::CN_WEEKLY, &cfg).for_queue();
+        assert!(opts.module_config.CnWeekly.AfterCompleteModule.is_empty());
+        assert!(opts.handoff_target.is_none());
+        assert_eq!(opts.stop_after_matches, 0);
+        assert_eq!(cfg.CnWeekly.AfterCompleteModule, ids::CN_MY_LEAGUE);
+    }
+
+    #[test]
+    fn only_unlimited_match_tasks_get_a_default_cap() {
+        let mut cfg = AppConfig::default();
+        cfg.MyLeague.StopAfterKeyMatches = 0;
+        for (limit, expected) in [(0, 1), (3, 3)] {
+            cfg.MyLeague.StopAfterMatches = limit;
+            let opts = StartOptions::from_config(&cfg, false, 0)
+                .with_module_cfg(ids::INTL_LEAGUE, &cfg);
+            assert_eq!(opts.stop_after_matches, limit as u64);
+            assert_eq!(opts.for_queue().stop_after_matches, expected);
         }
     }
 }

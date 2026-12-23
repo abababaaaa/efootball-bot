@@ -1,0 +1,34 @@
+name: Signed OCR lexicon
+on:
+  push:
+    branches: [main]
+    paths: ['updates/lexicon.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: lexicon-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign snapshot
+        shell: pwsh
+        env:
+          EBOT_UPDATE_KEY: ${{ secrets.EBOT_UPDATE_KEY }}
+        run: ./tools/sign-update.ps1 lexicon updates/lexicon.json lexicon.signed.json
+      - name: Publish signed snapshot
+        shell: pwsh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          aws s3 cp lexicon.signed.json "s3://$env:R2_BUCKET/lexicon.signed.json" `
+            --endpoint-url $env:R2_ENDPOINT --region auto --content-type application/json --cache-control no-cache
+          if ($LASTEXITCODE -ne 0) { throw 'OCR 词表上传失败' }

@@ -20,3 +20,7 @@
 - **强制使用 Windows x64 MSVC + LLVM LLD（rust-lld.exe）+ Rust 增量编译**，适用于本地开发、测试和正式发布。禁止切回 GNU、link.exe 或关闭增量编译。配置见 rust-toolchain.toml、.cargo/config.toml 和 Cargo.toml。
 - 在仓库根目录执行 ` .\build.bat ` 构建并部署，离线时先设置 `$env:CARGO_NET_OFFLINE="true"`。保留 target-msvc 缓存。
 - 测试执行 ` .\build.bat test `。
+
+## 工作目录约定
+- 默认直接在主仓库 `B:\Efootball挂机软件` 修改、构建和部署，产物统一放在主仓库的 `dist\Ebot-r.exe`。
+- 默认不创建独立工作树或副仓库。如确需拆分，仅在主仓库目录下划分子目录。

@@ -142,19 +142,29 @@ pub fn request(
 /// 所以调用方能拿到真实进度。`on_progress(已写入, 标称总长)`，标称长度未知时传 0。
 ///
 /// 文件在开始前会被清空；中途失败会留下半截文件，调用方负责删。
-#[cfg(not(windows))]
 pub fn download_to(
+    url: &str,
+    target: &std::path::Path,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, HttpError> {
+    download_exact(url, target, 0, on_progress)
+}
+
+#[cfg(not(windows))]
+pub fn download_exact(
     _url: &str,
     _target: &std::path::Path,
+    _expected: u64,
     _on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64, HttpError> {
     Err(HttpError::Unsupported)
 }
 
 #[cfg(windows)]
-pub fn download_to(
+pub fn download_exact(
     url: &str,
     target: &std::path::Path,
+    expected: u64,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64, HttpError> {
     use std::io::Write;
@@ -182,6 +192,9 @@ pub fn download_to(
 
     let mut written: u64 = 0;
     let total = req.pump(|chunk| {
+        if expected > 0 && written + chunk.len() as u64 > expected {
+            return Err(HttpError::Io("下载超过清单大小".into()));
+        }
         file.write_all(chunk).map_err(|e| HttpError::Io(e.to_string()))?;
         written += chunk.len() as u64;
         on_progress(written, declared.unwrap_or(0));
@@ -189,6 +202,9 @@ pub fn download_to(
     })?;
     file.flush().map_err(|e| HttpError::Io(e.to_string()))?;
 
+    if expected > 0 && total != expected {
+        return Err(HttpError::Incomplete { got: total, want: expected });
+    }
     if let Some(d) = declared {
         if total != d {
             return Err(HttpError::Incomplete {

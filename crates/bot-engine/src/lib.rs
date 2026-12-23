@@ -1331,12 +1331,20 @@ impl<I: EngineIo> Engine<I> {
         // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
         let signature = self.io.liveness_signature();
         self.note_popup_identity(observation.screen, signature.as_deref());
-        let (loop_msg, loop_recovery, in_page_progress) = self.flow_diag.observe_page_recovery(
-            observation.screen,
-            signature.as_deref(),
-            &observation.evidence,
-            now,
-        );
+        // 国服礼包码是按码批量循环「设置 ↔ 输入弹窗 ↔ 成功弹窗」的工具流程，
+        // 每兑换一个码就会合法地往返一次 `确认/弹窗`；通用跨页循环停机会在第 6~10 个码误杀，
+        // 且 `cn_giftcode` 内部已有独立的重试与退出上限保护，故跳过 `observe_page_recovery`。
+        let is_giftcode = self.session.module_id() == Some(bot_core::catalog::ids::CN_GIFT_CODE);
+        let (loop_msg, loop_recovery, in_page_progress) = if is_giftcode {
+            (None, LoopRecovery::None, false)
+        } else {
+            self.flow_diag.observe_page_recovery(
+                observation.screen,
+                signature.as_deref(),
+                &observation.evidence,
+                now,
+            )
+        };
         if in_page_progress {
             self.session.note_in_page_progress(now);
         }
@@ -1464,7 +1472,14 @@ impl<I: EngineIo> Engine<I> {
             || (page == Screen::InMatch && observation.evidence.contains("角区兜底"))
             || (page == Screen::LeaguePage && observation.evidence.contains("btn_back 兜底"));
         let location = self.flow.observe_structured(page, weak, now);
-        if location.suppressed && module != bot_core::catalog::ids::INTL_TRAIN_FRAMES {
+        // `CN_GIFT_CODE` 自带独立 OCR 分类器且需逐帧捕捉 1~2 秒浮动结果提示，
+        // 不能在全局分类短暂抖动时被 `location.suppressed` 吞掉帧导致漏判「已使用」。
+        if location.suppressed
+            && !matches!(
+                module,
+                bot_core::catalog::ids::INTL_TRAIN_FRAMES | bot_core::catalog::ids::CN_GIFT_CODE
+            )
+        {
             // 不用旧位置代替新画面发键，也不把未经确认的菜单送进比赛记账。
             let since = *self.navigation.uncertain_since.get_or_insert(now);
             if now.saturating_sub(since) >= 15_000 {
@@ -2682,6 +2697,12 @@ impl<I: EngineIo> EngineIo for Box<I> {
     fn key_press(&mut self, vk: i32, hold_ms: u32) -> anyhow::Result<()> {
         (**self).key_press(vk, hold_ms)
     }
+    fn scroll_norm(&mut self, x: f64, y: f64, delta: i32) -> anyhow::Result<()> {
+        (**self).scroll_norm(x, y, delta)
+    }
+    fn set_clipboard(&mut self, text: &str) -> anyhow::Result<()> {
+        (**self).set_clipboard(text)
+    }
     fn restart_game(&mut self) -> anyhow::Result<bool> {
         (**self).restart_game()
     }
@@ -2775,6 +2796,12 @@ impl EngineIo for Box<dyn EngineIo> {
     }
     fn key_press(&mut self, vk: i32, hold_ms: u32) -> anyhow::Result<()> {
         (**self).key_press(vk, hold_ms)
+    }
+    fn scroll_norm(&mut self, x: f64, y: f64, delta: i32) -> anyhow::Result<()> {
+        (**self).scroll_norm(x, y, delta)
+    }
+    fn set_clipboard(&mut self, text: &str) -> anyhow::Result<()> {
+        (**self).set_clipboard(text)
     }
     fn restart_game(&mut self) -> anyhow::Result<bool> {
         (**self).restart_game()
@@ -4794,5 +4821,45 @@ mod tests {
             matches!(e.step(), LoopOutcome::Completed(ref m) if m.contains("45 秒未能复核")),
             "交替切换 hold 原因不能绕过 45 秒连续阻塞保护"
         );
+    }
+
+    #[test]
+    fn boxed_io_forwards_scroll_and_clipboard() {
+        #[derive(Default)]
+        struct CaptureIo {
+            scrolls: Vec<(f64, f64, i32)>,
+            clips: Vec<String>,
+        }
+        impl EngineIo for CaptureIo {
+            fn observe(&mut self) -> anyhow::Result<Observation> {
+                Ok(obs(Screen::MainMenu))
+            }
+            fn tap(&mut self, _action: ActionKind, _hold_ms: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn log(&mut self, _level: &str, _text: &str) {}
+            fn report_stats(&mut self, _stats: &EngineStats) {}
+            fn now_ms(&mut self) -> u64 {
+                0
+            }
+            fn scroll_norm(&mut self, x: f64, y: f64, delta: i32) -> anyhow::Result<()> {
+                self.scrolls.push((x, y, delta));
+                Ok(())
+            }
+            fn set_clipboard(&mut self, text: &str) -> anyhow::Result<()> {
+                self.clips.push(text.to_string());
+                Ok(())
+            }
+        }
+
+        let mut b: Box<CaptureIo> = Box::new(CaptureIo::default());
+        b.scroll_norm(0.28, 0.55, -3).unwrap();
+        b.set_clipboard("2H961T48S0R").unwrap();
+        assert_eq!(b.scrolls, vec![(0.28, 0.55, -3)]);
+        assert_eq!(b.clips, vec!["2H961T48S0R"]);
+
+        let mut d: Box<dyn EngineIo> = Box::new(CaptureIo::default());
+        d.scroll_norm(0.1, 0.2, 4).unwrap();
+        d.set_clipboard("EFB2026").unwrap();
     }
 }

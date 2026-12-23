@@ -1,19 +1,5 @@
-//! 版本检查：主源清单优先、GitHub Release 兜底。
-//!
-//! 与正式版 `src/EfootballBot/Core/System/Updater.cs` 同源同策略：
-//!
-//! 1. 先读主源桶里的 `latest.json`（正式版）/ `latest-pre.json`（含测试版）。
-//!    清单是匿名静态文件，没有 API 限流、不用翻墙，正常发版只走这条路。
-//! 2. 主源「未配置 / 不可达 / 清单损坏」才回退 GitHub Releases API。
-//! 3. 两条路都失败才报错。
-//!
-//! 关键设计：**主源只要能给出结论（含「已是最新」）就不再问 GitHub**。
-//! 否则配了主源的机器在 GitHub 连不上时依旧会看到「无法连接更新源」，
-//! 等于主源白配——正式版里也是这个坑（`Updater.cs:160` 的注释）。
-//!
-//! 只做「检查」，不做下载替换：换掉正在运行的 exe 需要独立更新器进程，
-//! 那是另一次改动。这里把「有没有新版本、从哪下、校验值是什么」全查清楚，
-//! 结果写进日志，用户点「立即更新」时才有真实信息可依据。
+//! R2 与 GitHub 只提供传输，两个源共用同一份签名清单。
+//! 仅在用户确认后由界面启动安装。签名失败不能降级到 Release 正文中的哈希。
 
 use crate::http;
 
@@ -551,36 +537,50 @@ fn same_version(a: &str, b: &str) -> bool {
     }
 }
 
-/// 主源检查：能给出结论就返回 `Some`（含「已是最新」）。
-///
-/// 返回 `None` 只有三种情况：主源未配置、不可达（如尚未部署 Rust 专属清单）、清单损坏——
-/// 这三种才该去问 GitHub。
+/// 主源未配置或不可达时允许切换到 GitHub。收到错误签名则中止。
 fn check_primary(options: &CheckOptions, current: &str) -> PrimaryOutcome {
     let base = options.primary_base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return PrimaryOutcome::Unavailable;
     }
-    // Rust 测试版独立清单名，避免读到 C# 正式版的 `latest.json` 后跨技术栈覆盖本体。
     let name = if options.include_prerelease {
-        "latest-rust-pre.json"
+        "latest-rust-pre.signed.json"
     } else {
-        "latest-rust.json"
+        "latest-rust.signed.json"
     };
-    let url = format!("{base}/{name}");
-    let Ok(resp) = http::get(&url, "") else {
+    let Ok(resp) = http::get(&format!("{base}/{name}"), "Cache-Control: no-cache\r\n") else {
         return PrimaryOutcome::Unavailable;
     };
-    let text = resp.body;
-    let Some(manifest) = parse_manifest(&text) else {
-        return PrimaryOutcome::Unavailable;
-    };
-    if parse_version(&manifest.version).is_none() {
+    if !resp.ok() {
         return PrimaryOutcome::Unavailable;
     }
-    if let Some(raw_file) = manifest.file.as_deref() {
-        if !is_rust_channel_asset(raw_file) {
-            return PrimaryOutcome::Unavailable;
-        }
+    resolve_signed(options, current, &resp.body, None)
+}
+
+fn resolve_signed(options: &CheckOptions, current: &str, raw: &str, github_tag: Option<&str>) -> PrimaryOutcome {
+    let payload = match crate::signed::open("app", raw) {
+        Ok(data) => data,
+        Err(reason) => return PrimaryOutcome::Resolved(Check::Error(reason)),
+    };
+    let Some(manifest) = parse_manifest(&payload) else {
+        return PrimaryOutcome::Resolved(Check::Error("已签名版本清单格式不正确".into()));
+    };
+    resolve_manifest(options, current, manifest, github_tag)
+}
+
+fn resolve_manifest(options: &CheckOptions, current: &str, manifest: Manifest, github_tag: Option<&str>) -> PrimaryOutcome {
+    let base = options.primary_base_url.trim().trim_end_matches('/');
+    let version = &manifest.version;
+    if parse_version(version).is_none()
+        || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        || version.contains("..")
+        || github_tag.is_some_and(|tag| tag != version)
+        || (manifest.prerelease != Some(false) && !options.include_prerelease)
+        || manifest.sha256.is_none()
+        || !(1..=512 * 1024 * 1024).contains(&manifest.size)
+        || manifest.file != Some(format!("Ebot-r-{version}.exe"))
+    {
+        return PrimaryOutcome::Resolved(Check::Error("清单版本、通道、文件或 SHA256 不符合要求".into()));
     }
     if !is_newer(&manifest.version, current) {
         let msg = format!("已是最新版本 {}", format_version(current));
@@ -593,7 +593,12 @@ fn check_primary(options: &CheckOptions, current: &str) -> PrimaryOutcome {
     let matched_delta = manifest
         .deltas
         .iter()
-        .find(|d| same_version(&d.from_version, current));
+        .find(|d| {
+            same_version(&d.from_version, current) && d.sha256.is_some()
+                && d.from_sha256.is_some() && d.size > 0 && d.size < manifest.size
+                && d.file == format!("Ebot-r-{}-to-{}.ebdp", d.from_version, manifest.version)
+                && d.from_version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        });
     let (delta_urls, delta_bytes, delta_sha256, delta_from_sha256) = match matched_delta {
         Some(d) => (
             build_download_urls(
@@ -611,19 +616,22 @@ fn check_primary(options: &CheckOptions, current: &str) -> PrimaryOutcome {
     };
     PrimaryOutcome::Resolved(Check::Available(UpdateInfo {
         name: format!("v{}", manifest.version),
-        urls: build_download_urls(
-            &options.repository,
-            base,
-            &manifest.version,
-            &file,
-            options.default_mirror.as_deref(),
-        ),
+        urls: {
+            // GitHub 使用固定资产名，R2 使用带版本号的不可变对象名。
+            let mut urls = build_download_urls(
+                &options.repository, "", &manifest.version, "Ebot-r.exe", options.default_mirror.as_deref(),
+            );
+            if !base.is_empty() {
+                urls.insert(0, format!("{base}/{file}"));
+            }
+            urls
+        },
         total_bytes: manifest.size,
         body: release_range(&manifest.version, current, manifest.body, manifest.history),
         published_at: manifest.published_at,
         prerelease: manifest.prerelease,
-        from_github: false,
-        single_executable: file.to_ascii_lowercase().ends_with(".exe"),
+        from_github: github_tag.is_some(),
+        single_executable: true,
         expected_sha256: manifest.sha256,
         delta_urls,
         delta_bytes,
@@ -709,100 +717,50 @@ fn check_github(options: &CheckOptions, current: &str) -> Check {
         return Check::UpToDate(format!("已是最新版本 {}", format_version(current)));
     }
 
-    // 只挑选属于 Rust 测试版通道的资产（PitchConsole*.exe / *rust*.exe），
-    // 绝不误取同仓库 Release 下的 C# 正式版 `EfootballBot.exe` 覆盖自身。
-    let assets = rel
-        .get("assets")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let pick = |want_exe: bool| -> Option<&serde_json::Value> {
-        let suffix = if want_exe { ".exe" } else { ".zip" };
-        assets.iter().find(|a| {
-            a.get("name")
-                .and_then(|x| x.as_str())
-                .map(|n| n.to_ascii_lowercase().ends_with(suffix) && is_rust_channel_asset(n))
-                .unwrap_or(false)
-        })
+    let version = tag.trim_start_matches(['v', 'V']);
+    if !version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)) {
+        return Check::Error("GitHub 版本号格式错误".into());
+    }
+    let url = format!("https://github.com/{repo}/releases/download/v{version}/latest-rust.signed.json");
+    let resp = match http::get(&url, "User-Agent: Ebot-r") {
+        Ok(r) if r.ok() => r,
+        _ => return Check::Error("未取得 GitHub 签名清单，已停止更新".into()),
     };
-    let Some(asset) = pick(true).or_else(|| pick(false)) else {
-        return Check::UpToDate(format!(
-            "已是最新 Rust 测试版 {}（远端 v{} 未发布 Rust 通道安装包）",
-            format_version(current),
-            tag.trim_start_matches(['v', 'V'])
-        ));
-    };
-    let asset_name = asset
-        .get("name")
-        .and_then(|x| x.as_str())
-        .unwrap_or("PitchConsole.exe");
-    let size = asset.get("size").and_then(|x| x.as_i64()).unwrap_or(0);
-    let body = rel.get("body").and_then(|x| x.as_str());
-    let name = rel
-        .get("name")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(tag);
-
-    let cur_clean = current.trim().trim_start_matches(['v', 'V']);
-    let tag_clean = tag.trim_start_matches(['v', 'V']);
-    // 查找匹配当前版本的 `.ebdp` 差量补丁资产（如 `Ebot-r-7.5.6-to-7.5.7.ebdp`）
-    let delta_asset = assets.iter().find(|a| {
-        let Some(n) = a.get("name").and_then(|x| x.as_str()) else {
-            return false;
-        };
-        let lower = n.to_ascii_lowercase();
-        lower.ends_with(".ebdp")
-            && (lower.contains(&format!("{cur_clean}-to-"))
-                || lower.contains(&format!("v{cur_clean}-to-"))
-                || lower.contains(&format!("from-{cur_clean}")))
-    });
-    let (delta_urls, delta_bytes, delta_sha256) = match delta_asset {
-        Some(da) => {
-            let dname = da.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let dsize = da.get("size").and_then(|x| x.as_i64()).unwrap_or(0);
-            (
-                build_download_urls(
-                    repo,
-                    options.primary_base_url.trim(),
-                    tag_clean,
-                    dname,
-                    options.default_mirror.as_deref(),
-                ),
-                dsize,
-                body.and_then(|b| parse_expected_sha256(b, dname)),
-            )
-        }
-        None => (Vec::new(), 0, None),
-    };
-
-    Check::Available(UpdateInfo {
-        published_at: Some(best_at),
-        prerelease: rel.get("prerelease").and_then(|x| x.as_bool()),
-        from_github: true,
-        version: tag_clean.to_string(),
-        name: name.to_string(),
-        urls: build_download_urls(
-            repo,
-            options.primary_base_url.trim(),
-            tag_clean,
-            asset_name,
-            options.default_mirror.as_deref(),
-        ),
-        total_bytes: size,
-        body: body.map(|s| s.to_string()),
-        single_executable: asset_name.to_ascii_lowercase().ends_with(".exe"),
-        expected_sha256: body.and_then(|b| parse_expected_sha256(b, asset_name)),
-        delta_urls,
-        delta_bytes,
-        delta_sha256,
-        delta_from_sha256: None,
-    })
+    match resolve_signed(options, current, &resp.body, Some(version)) {
+        PrimaryOutcome::Resolved(check) => check,
+        _ => Check::Error("GitHub 签名清单版本不匹配".into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_source_checks_and_delta_rules() {
+        let opts = CheckOptions::default();
+        assert!(matches!(resolve_signed(&opts, "1.0", "{}", None), PrimaryOutcome::Resolved(Check::Error(_))));
+        let mut manifest = Manifest {
+            version: "2.0".into(), size: 100, file: Some("Ebot-r-2.0.exe".into()),
+            prerelease: Some(false), ..Manifest::default()
+        };
+        let resolve = |m| resolve_manifest(&opts, "1.0", m, Some("2.0"));
+        assert!(matches!(resolve(manifest.clone()), PrimaryOutcome::Resolved(Check::Error(_))));
+        manifest.sha256 = Some("a".repeat(64));
+        manifest.deltas.push(DeltaEntry {
+            from_version: "1.0".into(), file: "Ebot-r-1.0-to-2.0.ebdp".into(),
+            size: 10, sha256: Some("b".repeat(64)), from_sha256: None,
+        });
+        for baseline in [None, Some("c".repeat(64))] {
+            manifest.deltas[0].from_sha256 = baseline.clone();
+            let PrimaryOutcome::Resolved(Check::Available(info)) = resolve(manifest.clone()) else { panic!() };
+            assert_eq!(info.delta_urls.is_empty(), baseline.is_none());
+            assert!(info.urls[0].ends_with("/Ebot-r-2.0.exe"));
+            assert!(info.urls[1..].iter().all(|u| u.ends_with("/v2.0/Ebot-r.exe")));
+        }
+        manifest.prerelease = Some(true);
+        assert!(matches!(resolve(manifest), PrimaryOutcome::Resolved(Check::Error(_))));
+    }
 
     #[test]
     fn four_part_versions_compare_correctly() {

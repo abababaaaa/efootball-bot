@@ -47,6 +47,17 @@ const MAX_HOME_NAV_STEPS: u32 = 10;
 /// 已滚到底排最右端（看到「退出游戏」）却未读出「设置」时，最多原地纯 OCR 复查拍数。
 const MAX_QUIT_EDGE_WAITS: u32 = 2;
 
+/// 居中「退出实况足球在线？」弹窗蓝色「取消」按钮兜底坐标。
+const FALLBACK_EXIT_CANCEL: (f64, f64) = (0.500, 0.646);
+/// 推荐页点击「设置」或取消退出弹窗后的冷却拍数（防止过渡动画期间重复点击）。
+const HOME_CLICK_COOLDOWN_TICKS: u32 = 2;
+/// 推荐页「设置」卡片连续两帧坐标稳定阈值（过滤横向滚动动画中的漂移坐标）。
+const SETTINGS_STABLE_EPS: f64 = 0.025;
+/// 推荐页「设置」坐标持续抖动时的最大等待拍数（防止无限等待）。
+const MAX_SETTINGS_SETTLE_WAITS: u32 = 8;
+/// 居中「退出实况足球在线？」弹窗蓝色「取消」按钮最大重试次数。
+const MAX_EXIT_CANCEL_RETRIES: u32 = 4;
+
 /// 礼包码流程涉及的画面分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcScreen {
@@ -54,6 +65,8 @@ pub enum GcScreen {
     GiftDialog,
     /// 提交后的兑换结果弹窗（成功 / 已使用 / 无效 / 过期）。
     ResultPopup,
+    /// 误触「退出游戏」弹出的确认框（「退出实况足球在线？」）。
+    ExitConfirm,
     /// 设置页（左侧功能列表）。
     SettingsPage,
     /// 主界面「推荐」页签（含下排活动中心/球队阵容/设置等大图标）。
@@ -95,7 +108,7 @@ impl RedeemStatus {
 enum DialogPhase {
     PrepareClipboard,
     PressY,
-    VerifyAndConfirm,
+    VerifyAndConfirm { waited: u32 },
     WaitResult { ticks: u32 },
     /// 已判定当前码结果，正在关闭弹窗（成功弹窗点「确认」/ 错误或超时留在输入弹窗点「取消」），
     /// 待确认退回 `SettingsPage` 后再统一调用 `record_current` 推进下一码。
@@ -113,6 +126,9 @@ pub fn classify(ocr: &OcrResult) -> GcScreen {
     }
     if is_result_popup(ocr) {
         return GcScreen::ResultPopup;
+    }
+    if is_exit_confirm(ocr) {
+        return GcScreen::ExitConfirm;
     }
     if is_settings_page(ocr) {
         return GcScreen::SettingsPage;
@@ -172,15 +188,26 @@ fn classify_result_with_reason(ocr: &OcrResult) -> Option<(RedeemStatus, String)
     if let Some(reason) = find_matching_snippet(ocr, &SUCCESS_KW) {
         return Some((RedeemStatus::Success, reason));
     }
-    const USED_KW: [&str; 8] = [
+    const USED_KW: [&str; 19] = [
         "已使用",
         "已被使用",
+        "已经使用",
+        "使用过",
         "已领取",
         "已領取",
+        "已经领取",
+        "您已领取",
+        "领取过",
         "重复使用",
         "重複使用",
+        "重复领取",
+        "重复兑换",
+        "不可重复",
+        "无法重复",
         "已兑换",
         "已经兑换",
+        "兑换过",
+        "仅限使用一次",
     ];
     if let Some(reason) = find_matching_snippet(ocr, &USED_KW) {
         return Some((RedeemStatus::AlreadyUsed, reason));
@@ -251,6 +278,16 @@ fn is_result_popup(ocr: &OcrResult) -> bool {
             "礼包码使用成功", "禮包碼使用成功", "请前往收件箱",
             "請前往收件箱",
         ]))
+}
+
+fn is_exit_confirm(ocr: &OcrResult) -> bool {
+    if ocr.joined_contains_any(&["退出实况足球在线", "退出實況足球在線"]) {
+        return true;
+    }
+    let has_prompt = ocr.joined_contains_any(&["想继续游玩", "想繼續遊玩"]);
+    let has_center_cancel =
+        find_word_in_band(ocr, &["取消"], 0.35..=0.65, 0.56..=0.72).is_some();
+    has_prompt && has_center_cancel
 }
 
 fn is_settings_page(ocr: &OcrResult) -> bool {
@@ -385,6 +422,10 @@ pub struct CnGiftCode {
     scroll_attempts: u32,
     home_nav_steps: u32,
     home_quit_edge_waits: u32,
+    last_settings_xy: Option<(f64, f64)>,
+    settings_settle_waits: u32,
+    exit_cancel_retries: u32,
+    home_click_cooldown: u32,
     results: Vec<(String, RedeemStatus)>,
     pending: Vec<SideEffect>,
     done: bool,
@@ -407,6 +448,10 @@ impl CnGiftCode {
             scroll_attempts: 0,
             home_nav_steps: 0,
             home_quit_edge_waits: 0,
+            last_settings_xy: None,
+            settings_settle_waits: 0,
+            exit_cancel_retries: 0,
+            home_click_cooldown: 0,
             results: Vec::new(),
             pending: Vec::new(),
             done: false,
@@ -427,6 +472,15 @@ impl CnGiftCode {
             y,
             hold_ms: CLICK_HOLD_MS,
             foreground: false,
+        });
+    }
+
+    fn click_foreground(&mut self, x: f64, y: f64) {
+        self.pending.push(SideEffect::Click {
+            x,
+            y,
+            hold_ms: 0,
+            foreground: true,
         });
     }
 
@@ -510,6 +564,10 @@ impl Scenario for CnGiftCode {
         self.scroll_attempts = 0;
         self.home_nav_steps = 0;
         self.home_quit_edge_waits = 0;
+        self.last_settings_xy = None;
+        self.settings_settle_waits = 0;
+        self.exit_cancel_retries = 0;
+        self.home_click_cooldown = 0;
         self.results.clear();
         self.done = false;
         self.empty_warned = false;
@@ -524,7 +582,7 @@ impl Scenario for CnGiftCode {
                 self.empty_warned = true;
                 self.log(
                     "Warn",
-                    "国服礼包码：未勾选任何礼包码，请先在礼包码库中勾选需要兑换的礼包码",
+                    "国服礼包码：没有待兑换的礼包码（未勾选，或所选礼包码均已使用并自动跳过）",
                 );
             }
             self.done = true;
@@ -534,13 +592,42 @@ impl Scenario for CnGiftCode {
         let screen = classify(ctx.ocr);
 
         match screen {
+            GcScreen::ExitConfirm => {
+                self.last_settings_xy = None;
+                self.settings_settle_waits = 0;
+                self.home_nav_steps = 0;
+                self.home_quit_edge_waits = 0;
+                if self.home_click_cooldown > 0 {
+                    self.home_click_cooldown -= 1;
+                    return StepOutcome::Wait;
+                }
+                if self.exit_cancel_retries >= MAX_EXIT_CANCEL_RETRIES {
+                    let msg = "关闭「退出实况足球在线？」确认弹窗失败（多次点击取消未生效），已停止".to_string();
+                    self.log("Error", msg.clone());
+                    return StepOutcome::Error(msg);
+                }
+                self.exit_cancel_retries += 1;
+                self.home_click_cooldown = HOME_CLICK_COOLDOWN_TICKS;
+                let (cx, cy) =
+                    find_word_in_band(ctx.ocr, &["取消"], 0.35..=0.65, 0.56..=0.72)
+                        .unwrap_or(FALLBACK_EXIT_CANCEL);
+                self.click(cx, cy);
+                self.log(
+                    "Warn",
+                    format!(
+                        "国服礼包码：检测到「退出实况足球在线？」确认弹窗，点击「取消」({cx:.3},{cy:.3})返回主菜单"
+                    ),
+                );
+                StepOutcome::Wait
+            }
+
             GcScreen::ResultPopup => {
                 let (detected_status, reason) = classify_result_with_reason(ctx.ocr)
                     .map(|(st, r)| (st, Some(r)))
                     .unwrap_or((RedeemStatus::Submitted, None));
 
                 match self.dialog_phase.clone() {
-                    DialogPhase::WaitResult { .. } | DialogPhase::VerifyAndConfirm => {
+                    DialogPhase::WaitResult { .. } | DialogPhase::VerifyAndConfirm { .. } => {
                         if let Some(ref r) = reason {
                             if self.current_idx < self.codes.len() {
                                 let code = &self.codes[self.current_idx];
@@ -612,6 +699,10 @@ impl Scenario for CnGiftCode {
                 self.scroll_attempts = 0;
                 self.home_nav_steps = 0;
                 self.home_quit_edge_waits = 0;
+                self.last_settings_xy = None;
+                self.settings_settle_waits = 0;
+                self.exit_cancel_retries = 0;
+                self.home_click_cooldown = 0;
                 if self.current_idx >= self.codes.len() {
                     self.done = true;
                     let summary = self.summary();
@@ -637,35 +728,53 @@ impl Scenario for CnGiftCode {
                     }
                     DialogPhase::PressY => {
                         // 再次写入剪贴板避免期间被外部覆盖。
-                        // 偶次（首次、第 2 次重试）发手柄 Y 粘贴；奇次（第 1、3 次重试）直接鼠标点击底部「粘贴」按钮。
+                        // 4 轮策略：第 0 轮手柄 Y（无焦点打扰）→ 第 1 轮后台点击「[Y] 粘贴」
+                        // → 第 2 轮前台真点击「[Y] 粘贴」（实机录像验证不点输入框直接可粘贴）
+                        // → 第 3 轮手柄 Y（借助前台激活焦点）。
                         self.pending.push(SideEffect::SetClipboard(code.clone()));
-                        self.dialog_phase = DialogPhase::VerifyAndConfirm;
-                        if self.paste_retries % 2 == 0 {
-                            self.log(
-                                "Info",
-                                format!("国服礼包码：[{idx_display}/{total}] 按手柄 Y 粘贴 {code}"),
-                            );
-                            StepOutcome::Act(ActionKind::Y)
-                        } else {
-                            let (px, py) = find_word_in_band(
-                                ctx.ocr,
-                                &["粘贴", "粘貼", "贴上", "貼上"],
-                                0.35..=0.65,
-                                0.68..=0.80,
-                            )
-                            .unwrap_or(FALLBACK_DIALOG_PASTE);
-                            self.click(px, py);
-                            self.log(
-                                "Info",
-                                format!(
-                                    "国服礼包码：[{idx_display}/{total}] 点击弹窗底部「粘贴」({px:.3},{py:.3}) → {code}"
-                                ),
-                            );
-                            StepOutcome::Wait
+                        self.dialog_phase = DialogPhase::VerifyAndConfirm { waited: 0 };
+                        match self.paste_retries {
+                            0 | 3 => {
+                                self.log(
+                                    "Info",
+                                    format!("国服礼包码：[{idx_display}/{total}] 按手柄 Y 粘贴 {code}"),
+                                );
+                                StepOutcome::Act(ActionKind::Y)
+                            }
+                            _ => {
+                                let (px, py) = find_word_in_band(
+                                    ctx.ocr,
+                                    &["粘贴", "粘貼", "贴上", "貼上"],
+                                    0.35..=0.65,
+                                    0.68..=0.80,
+                                )
+                                .unwrap_or(FALLBACK_DIALOG_PASTE);
+                                // OCR「粘贴」字样偏右，左移 0.012 落在「[Y] 粘贴」整块视觉中心。
+                                let click_x = (px - 0.012).clamp(0.475, 0.515);
+                                let use_fg = self.paste_retries == 2;
+                                if use_fg {
+                                    self.click_foreground(click_x, py);
+                                } else {
+                                    self.click(click_x, py);
+                                }
+                                self.log(
+                                    "Info",
+                                    format!(
+                                        "国服礼包码：[{idx_display}/{total}] {}弹窗底部「粘贴」({click_x:.3},{py:.3}) → {code}",
+                                        if use_fg { "前台点击" } else { "后台点击" }
+                                    ),
+                                );
+                                StepOutcome::Wait
+                            }
                         }
                     }
-                    DialogPhase::VerifyAndConfirm => {
+                    DialogPhase::VerifyAndConfirm { waited } => {
                         if input_box_is_placeholder(ctx.ocr) {
+                            // 实机 264ms 即复检可能赶在 UE Slate 渲染粘贴结果之前，先等待 1 拍复核。
+                            if waited == 0 {
+                                self.dialog_phase = DialogPhase::VerifyAndConfirm { waited: 1 };
+                                return StepOutcome::Wait;
+                            }
                             if self.paste_retries < MAX_PASTE_RETRIES {
                                 self.paste_retries += 1;
                                 self.log(
@@ -679,7 +788,37 @@ impl Scenario for CnGiftCode {
                                 return StepOutcome::Wait;
                             }
                             let msg = format!(
-                                "礼包码 {code} 粘贴失败（手柄 Y 与点击「粘贴」均未填入输入框），已停止以免空提交"
+                                "礼包码 {code} 粘贴失败（手柄 Y、后台及前台点击「粘贴」均未填入输入框），已停止以免空提交"
+                            );
+                            self.log("Error", msg.clone());
+                            return StepOutcome::Error(msg);
+                        }
+                        // 防止 OCR 偶发漏字把空框误判成非占位：要求输入框区域确有内容文字。
+                        let has_input_text = ctx.ocr.words.iter().any(|w| {
+                            let cy = w.center_y();
+                            (0.37..=0.51).contains(&cy)
+                                && (0.24..=0.76).contains(&w.x)
+                                && !w.norm().is_empty()
+                        });
+                        if !has_input_text {
+                            if waited == 0 {
+                                self.dialog_phase = DialogPhase::VerifyAndConfirm { waited: 1 };
+                                return StepOutcome::Wait;
+                            }
+                            if self.paste_retries < MAX_PASTE_RETRIES {
+                                self.paste_retries += 1;
+                                self.log(
+                                    "Warn",
+                                    format!(
+                                        "国服礼包码：未识别到输入框内容，切换粘贴方式重试（{}/{}）",
+                                        self.paste_retries, MAX_PASTE_RETRIES
+                                    ),
+                                );
+                                self.dialog_phase = DialogPhase::PressY;
+                                return StepOutcome::Wait;
+                            }
+                            let msg = format!(
+                                "礼包码 {code} 粘贴后未识别到有效输入内容，已停止以免空提交"
                             );
                             self.log("Error", msg.clone());
                             return StepOutcome::Error(msg);
@@ -827,6 +966,8 @@ impl Scenario for CnGiftCode {
             GcScreen::SettingsPage => {
                 self.home_nav_steps = 0;
                 self.home_quit_edge_waits = 0;
+                self.last_settings_xy = None;
+                self.home_click_cooldown = 0;
                 // 弹窗已确认关闭退回设置页：在此统一结算当前码并推进索引，
                 // 确保上一码的输入框已彻底清空，且最后一码不会在弹窗未关闭前提前结束。
                 match self.dialog_phase.clone() {
@@ -891,18 +1032,49 @@ impl Scenario for CnGiftCode {
                     self.log("Success", summary.clone());
                     return StepOutcome::Done(summary);
                 }
+                if self.home_click_cooldown > 0 {
+                    self.home_click_cooldown -= 1;
+                    return StepOutcome::Wait;
+                }
+                self.exit_cancel_retries = 0;
                 // 优先判定：若底排「设置」卡片已完整可见（如 21:9 宽屏或已滚动到位），
-                // 直接点击 OCR 实时坐标，零手柄操作且绝不误点相邻的「我的战队 / 退出游戏」。
+                // 必须连续两帧坐标差 <= SETTINGS_STABLE_EPS 确认滚动动画停稳后再点击，
+                // 杜绝在横向滚动途中误点随后滑入该位置的「退出游戏」。
                 if let Some((sx, sy)) = find_home_settings_card(ctx.ocr) {
-                    self.home_nav_steps = 0;
                     self.home_quit_edge_waits = 0;
-                    self.click(sx, sy);
+                    if let Some((px, py)) = self.last_settings_xy {
+                        if (sx - px).abs() <= SETTINGS_STABLE_EPS
+                            && (sy - py).abs() <= SETTINGS_STABLE_EPS
+                        {
+                            self.last_settings_xy = None;
+                            self.settings_settle_waits = 0;
+                            self.home_nav_steps = 0;
+                            self.home_click_cooldown = HOME_CLICK_COOLDOWN_TICKS;
+                            self.click(sx, sy);
+                            self.log(
+                                "Info",
+                                format!("国服礼包码：推荐页已确认「设置」卡片稳定，点击 ({sx:.3},{sy:.3})"),
+                            );
+                            return StepOutcome::Wait;
+                        }
+                    }
+                    self.settings_settle_waits += 1;
+                    if self.settings_settle_waits >= MAX_SETTINGS_SETTLE_WAITS {
+                        self.last_settings_xy = None;
+                        self.settings_settle_waits = 0;
+                        let msg = "推荐页「设置」卡片位置持续变化未能稳定，为防误触已停止".to_string();
+                        self.log("Error", msg.clone());
+                        return StepOutcome::Error(msg);
+                    }
+                    self.last_settings_xy = Some((sx, sy));
                     self.log(
                         "Info",
-                        format!("国服礼包码：推荐页已识别「设置」卡片，点击 ({sx:.3},{sy:.3})"),
+                        format!("国服礼包码：推荐页检测到「设置」({sx:.3},{sy:.3})，等待滚动停稳后再点击"),
                     );
                     return StepOutcome::Wait;
                 }
+                self.last_settings_xy = None;
+                self.settings_settle_waits = 0;
 
                 // 安全红线：已看到底排最右端的「退出游戏」却未识别到「设置」，
                 // 说明已到列表右边界，停止继续右移（防焦点停在退出游戏），仅原地复查 OCR。
@@ -960,6 +1132,8 @@ impl Scenario for CnGiftCode {
             GcScreen::HomeOtherTab => {
                 self.home_nav_steps = 0;
                 self.home_quit_edge_waits = 0;
+                self.last_settings_xy = None;
+                self.home_click_cooldown = 0;
                 let (rx, ry) = find_word_in_band(ctx.ocr, &["推荐", "推薦"], 0.15..=0.45, 0.02..=0.18)
                     .unwrap_or(FALLBACK_TAB_RECOMMEND);
                 self.click(rx, ry);
@@ -979,7 +1153,50 @@ impl Scenario for CnGiftCode {
                 StepOutcome::Wait
             }
 
-            GcScreen::Unknown => StepOutcome::Wait,
+            GcScreen::Unknown => {
+                // 浮动提示偶发遮住弹窗关键文字导致 classify 落到 Unknown 时，
+                // 在等待/关闭结果阶段仍继续检测结果文案，避免漏抓 1~2 秒的「已使用」提示。
+                match self.dialog_phase.clone() {
+                    DialogPhase::WaitResult { ticks } => {
+                        if let Some((status, reason)) = classify_result_with_reason(ctx.ocr) {
+                            self.log(
+                                if status == RedeemStatus::Invalid {
+                                    "Warn"
+                                } else {
+                                    "Info"
+                                },
+                                format!("国服礼包码：捕获结果提示「{reason}」，等待返回设置页/弹窗"),
+                            );
+                            self.dialog_phase = DialogPhase::CloseDialog {
+                                status,
+                                from_timeout: false,
+                                retries: 1,
+                            };
+                        } else if ticks + 1 < MAX_WAIT_RESULT_TICKS {
+                            self.dialog_phase = DialogPhase::WaitResult { ticks: ticks + 1 };
+                        }
+                    }
+                    DialogPhase::CloseDialog { from_timeout: true, .. } => {
+                        if let Some((detected, reason)) = classify_result_with_reason(ctx.ocr) {
+                            self.log(
+                                if detected == RedeemStatus::Invalid {
+                                    "Warn"
+                                } else {
+                                    "Info"
+                                },
+                                format!("国服礼包码：补捕获结果提示「{reason}」"),
+                            );
+                            self.dialog_phase = DialogPhase::CloseDialog {
+                                status: detected,
+                                from_timeout: false,
+                                retries: 1,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+                StepOutcome::Wait
+            }
         }
     }
 
@@ -994,6 +1211,10 @@ impl Scenario for CnGiftCode {
         self.scroll_attempts = 0;
         self.home_nav_steps = 0;
         self.home_quit_edge_waits = 0;
+        self.last_settings_xy = None;
+        self.settings_settle_waits = 0;
+        self.exit_cancel_retries = 0;
+        self.home_click_cooldown = 0;
         self.results.clear();
         self.pending.clear();
         self.done = false;
@@ -1047,7 +1268,7 @@ mod tests {
         cfg.gift_codes = vec!["EFB2026".to_string()];
         s.apply_config(&cfg);
 
-        // 1. 推荐页：点击下排设置图标
+        // 1. 推荐页：首帧检测「设置」等待稳定，次帧确认稳定后点击下排设置图标
         let home = ocr_words(&[
             ("推荐", 0.275, 0.075),
             ("比赛", 0.390, 0.075),
@@ -1058,6 +1279,8 @@ mod tests {
             ("设置", 0.800, 0.835),
         ]);
         assert_eq!(classify(&home), GcScreen::HomeRecommend);
+        assert_eq!(s.step(&make_ctx(&home)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })), "首帧应等待稳定");
         assert_eq!(s.step(&make_ctx(&home)), StepOutcome::Wait);
         let eff = s.take_effects();
         assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { x, y, .. } if (*x - 0.800).abs() < 0.02 && *y < 0.78)));
@@ -1159,7 +1382,7 @@ mod tests {
         assert_eq!(s.step(&make_ctx(&home_default)), StepOutcome::Act(ActionKind::Right));
         assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
 
-        // 滚动后「设置」和「退出游戏」出现 → 立刻精准鼠标点击「设置」，绝不按 A
+        // 滚动后「设置」和「退出游戏」出现 → 首帧等待稳定，连续两帧稳定后精准鼠标点击「设置」，绝不按 A
         let home_scrolled = ocr_words(&[
             ("推荐", 0.275, 0.075),
             ("比赛", 0.390, 0.075),
@@ -1171,6 +1394,8 @@ mod tests {
             ("设置", 0.680, 0.820),
             ("退出游戏", 0.860, 0.820),
         ]);
+        assert_eq!(s.step(&make_ctx(&home_scrolled)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
         assert_eq!(s.step(&make_ctx(&home_scrolled)), StepOutcome::Wait);
         let eff = s.take_effects();
         assert!(eff.iter().any(|e| matches!(
@@ -1233,27 +1458,44 @@ mod tests {
         // 写剪贴板（不点输入框）
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
         let _ = s.take_effects();
-        // 第 0 次：手柄 Y
+        // 第 0 轮：手柄 Y → 等待 1 拍复核 → 重试 1/3
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
         let _ = s.take_effects();
-        // 仍占位 → 重试 1/3
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        assert!(s.take_effects().is_empty(), "首拍占位仅等待复核，不消耗重试");
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
         let _ = s.take_effects();
-        // 第 1 次重试：点击底部「粘贴」按钮
+        // 第 1 轮重试：后台点击底部「[Y] 粘贴」视觉中心 (0.498, 0.734)
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
         let eff = s.take_effects();
-        assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { x, y, .. } if (*x - 0.510).abs() < 0.02 && (*y - 0.734).abs() < 0.02)));
-        // 仍占位 → 重试 2/3 → 手柄 Y
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, foreground: false, .. }
+                if (*x - 0.498).abs() < 0.01 && (*y - 0.734).abs() < 0.02
+        )));
+        // 仍占位 → 等待 1 拍复核 → 重试 2/3
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
+        // 第 2 轮重试：前台真点击底部「[Y] 粘贴」视觉中心
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, foreground: true, .. }
+                if (*x - 0.498).abs() < 0.01 && (*y - 0.734).abs() < 0.02
+        )));
+        // 仍占位 → 等待 1 拍复核 → 重试 3/3 → 手柄 Y
+        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
+        let _ = s.take_effects();
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
         let _ = s.take_effects();
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Act(ActionKind::Y));
         let _ = s.take_effects();
-        // 仍占位 → 重试 3/3 → 点击底部「粘贴」按钮
+        // 等待 1 拍复核 → 重试耗尽仍为空 → Error 停止，绝不空提交
         assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
         let _ = s.take_effects();
-        assert_eq!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Wait);
-        let _ = s.take_effects();
-        // 重试耗尽仍为空 → 必须 Error 停止，绝不点「确认」空提交
         assert!(matches!(s.step(&make_ctx(&dialog_empty)), StepOutcome::Error(_)));
         assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
     }
@@ -1503,5 +1745,152 @@ mod tests {
             ("该礼包码已使用，请重新输入！", 0.500, 0.500),
         ]);
         assert_eq!(classify_result_keywords(&toast), Some(RedeemStatus::AlreadyUsed));
+    }
+
+    #[test]
+    fn home_recommend_waits_for_settings_stability_during_carousel_slide() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["EFB2026".to_string()];
+        s.apply_config(&cfg);
+
+        // 复现 2026-12-24 00:09:56 实机日志：动画未停稳时 OCR 在 0.853 读到「设置」
+        let sliding = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("签约", 0.610, 0.075),
+            ("商店", 0.720, 0.075),
+            ("设置", 0.853, 0.833),
+        ]);
+        // 动画停稳后「设置」左移至 0.677，「退出游戏」滑入 0.853
+        let settled = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("签约", 0.610, 0.075),
+            ("商店", 0.720, 0.075),
+            ("设置", 0.677, 0.817),
+            ("退出游戏", 0.853, 0.833),
+        ]);
+
+        // 第 1 帧（0.853）：只记录，绝不点击
+        assert_eq!(s.step(&make_ctx(&sliding)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+
+        // 第 2 帧（位置漂移到 0.677）：刷新记录，仍不点击
+        assert_eq!(s.step(&make_ctx(&settled)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+
+        // 第 3 帧（稳定在 0.677）：精准点击「设置」0.677
+        assert_eq!(s.step(&make_ctx(&settled)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, .. } if (*x - 0.677).abs() < 0.01 && (*y - 0.697).abs() < 0.02
+        )));
+
+        // 点击后冷却 2 拍，即使仍看到旧主页也不得重复点击
+        for _ in 0..HOME_CLICK_COOLDOWN_TICKS {
+            assert_eq!(s.step(&make_ctx(&settled)), StepOutcome::Wait);
+            assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        }
+    }
+
+    #[test]
+    fn home_recommend_resets_stability_when_settings_disappears() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["EFB2026".to_string()];
+        s.apply_config(&cfg);
+
+        let with_settings = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("设置", 0.677, 0.817),
+            ("退出游戏", 0.853, 0.833),
+        ]);
+        let without_settings = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("退出游戏", 0.853, 0.833),
+        ]);
+
+        // 出现 1 帧 → 消失 1 帧 → 原坐标重新出现：必须重新累计两帧稳定
+        assert_eq!(s.step(&make_ctx(&with_settings)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        assert_eq!(s.step(&make_ctx(&without_settings)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        assert_eq!(s.step(&make_ctx(&with_settings)), StepOutcome::Wait);
+        assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })), "消失后重现不得立刻点击");
+        assert_eq!(s.step(&make_ctx(&with_settings)), StepOutcome::Wait);
+        assert!(s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+    }
+
+    #[test]
+    fn exit_confirm_popup_clicks_cancel_even_when_settings_visible() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["EFB2026".to_string()];
+        s.apply_config(&cfg);
+
+        // 实机弹窗背后仍可 OCR 读出顶栏和「设置」
+        let exit_modal = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("签约", 0.610, 0.075),
+            ("商店", 0.720, 0.075),
+            ("退出实况足球在线？", 0.500, 0.350),
+            ("想继续游玩的话请选择\"取消\"。", 0.500, 0.440),
+            ("退出", 0.500, 0.545),
+            ("取消", 0.500, 0.646),
+            ("设置", 0.677, 0.817),
+            ("退出游戏", 0.853, 0.833),
+        ]);
+
+        assert_eq!(classify(&exit_modal), GcScreen::ExitConfirm);
+        assert_eq!(s.step(&make_ctx(&exit_modal)), StepOutcome::Wait);
+        let eff = s.take_effects();
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, .. } if (*x - 0.500).abs() < 0.02 && (*y - 0.646).abs() < 0.02
+        )));
+        // 点击取消后冷却期间不得重复穿透点击
+        for _ in 0..HOME_CLICK_COOLDOWN_TICKS {
+            assert_eq!(s.step(&make_ctx(&exit_modal)), StepOutcome::Wait);
+            assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        }
+    }
+
+    #[test]
+    fn home_recommend_errors_if_settings_keeps_jittering() {
+        let mut s = CnGiftCode::new();
+        let mut cfg = ModuleConfig::default();
+        cfg.gift_codes = vec!["EFB2026".to_string()];
+        s.apply_config(&cfg);
+
+        let left = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("设置", 0.520, 0.820),
+        ]);
+        let right = ocr_words(&[
+            ("推荐", 0.275, 0.075),
+            ("比赛", 0.390, 0.075),
+            ("俱乐部", 0.500, 0.075),
+            ("设置", 0.720, 0.820),
+        ]);
+
+        for i in 0..(MAX_SETTINGS_SETTLE_WAITS - 1) {
+            let f = if i % 2 == 0 { &left } else { &right };
+            assert_eq!(s.step(&make_ctx(f)), StepOutcome::Wait);
+            assert!(!s.take_effects().iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        }
+        let last = if (MAX_SETTINGS_SETTLE_WAITS - 1) % 2 == 0 { &left } else { &right };
+        assert!(matches!(s.step(&make_ctx(last)), StepOutcome::Error(_)));
     }
 }

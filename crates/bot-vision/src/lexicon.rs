@@ -39,6 +39,22 @@ pub fn reset_to_default() {
     *ACTIVE.write().unwrap() = None;
 }
 
+/// 后台验证不改动当前会话。只有开始新会话时才激活已验签的数据。
+pub fn parse_managed(data: &str) -> Result<LexiconOverrides, String> {
+    let rules = parse(data)?;
+    if rules.phrase_aliases.len() + rules.never_rewrite.len() > 1024
+        || rules.phrase_aliases.iter().any(|(a,b)| a.len() > 256 || b.is_empty() || b.len() > 256)
+        || rules.never_rewrite.iter().any(|word| word.len() > 256)
+    {
+        return Err("托管词表超过规则数量或长度限制".into());
+    }
+    Ok(rules)
+}
+
+pub fn activate_managed(rules: LexiconOverrides) {
+    *ACTIVE.write().unwrap() = Some((PathBuf::new(), rules));
+}
+
 /// Count alias entries. A failed edit keeps the last good rules only for the same path.
 pub fn reload_from_file(path: &Path) -> Result<usize, String> {
     let result = match fs::read_to_string(path) {

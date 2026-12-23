@@ -3,6 +3,7 @@ name: Build & Release
 on:
   push:
     branches: [main]
+    paths-ignore: ['updates/lexicon.json']
     tags: ['v*']
   workflow_dispatch:
 
@@ -58,7 +59,7 @@ jobs:
         id: meta
         shell: pwsh
         run: |
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
           $pre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
           "prerelease=$(if ($pre) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
 
@@ -66,13 +67,21 @@ jobs:
         id: changelog
         shell: pwsh
         run: |
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
           $text = if (Test-Path CHANGELOG.md) { Get-Content CHANGELOG.md -Raw -Encoding utf8 } else { '' }
           $pattern = '(?ms)^## ' + [regex]::Escape($tag) + '\s*?(.*?)(?=^## v|\z)'
           $m = [regex]::Match($text, $pattern)
           $body = if ($m.Success) { $m.Groups[1].Value.Trim() } else { '' }
           if (-not $body) { Write-Host "WARNING: CHANGELOG.md 里没有 $tag 段落" }
           "body<<CHANGELOG_EOF`n$body`nCHANGELOG_EOF" >> $env:GITHUB_OUTPUT
+
+      - name: Check signing configuration before release
+        shell: pwsh
+        env:
+          EBOT_UPDATE_KEY: ${{ secrets.EBOT_UPDATE_KEY }}
+        run: |
+          if (-not $env:EBOT_UPDATE_KEY) { throw 'Missing EBOT_UPDATE_KEY' }
+          ./tools/sign-update.ps1 lexicon updates/lexicon.json "$env:RUNNER_TEMP/sign-check.json"
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -93,11 +102,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $cur = '${{ github.ref_name }}'.TrimStart('v')
+          $cur = $env:GITHUB_REF_NAME.TrimStart('v')
           $prevTag = $null
           try {
             $rels = gh release list --limit 20 --json tagName | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object { $_.tagName -ne '${{ github.ref_name }}' } | Select-Object -First 1).tagName
+            $prevTag = ($rels | Where-Object { $_.tagName -ne $env:GITHUB_REF_NAME } | Select-Object -First 1).tagName
           } catch { Write-Host "list releases failed: $_" }
           if (-not $prevTag) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
           $prev = $prevTag.TrimStart('v')
@@ -120,7 +129,7 @@ jobs:
           if ($proc.ExitCode -ne 0 -or -not (Test-Path $outPath)) {
             throw "make-delta failed: exit=$($proc.ExitCode) exists=$(Test-Path $outPath)"
           }
-          gh release upload '${{ github.ref_name }}' "release-artifact/$name" --clobber
+          gh release upload $env:GITHUB_REF_NAME "release-artifact/$name" --clobber
           Write-Host "delta patch uploaded: $name"
 
       - name: Append SHA256 to release notes
@@ -134,44 +143,28 @@ jobs:
             "SHA256 $(Split-Path -Leaf $f): $((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower())"
           }
           $hdr = @{ Authorization = "Bearer $env:GH_TOKEN" }
-          $api = "$env:GITHUB_API_URL/repos/${{ github.repository }}/releases"
-          $rel = Invoke-RestMethod -TimeoutSec 40 -Headers $hdr "$api/tags/${{ github.ref_name }}"
+          $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases"
+          $rel = Invoke-RestMethod -TimeoutSec 40 -Headers $hdr "$api/tags/$env:GITHUB_REF_NAME"
           $kept = (($rel.body -split "`r?`n") | Where-Object { $_ -notmatch '^SHA256 ' }) -join "`n"
           $body = $kept.TrimEnd() + "`n`n" + ($lines -join "`n")
           Invoke-RestMethod -TimeoutSec 40 -Method Patch -Headers $hdr -Uri "$api/$($rel.id)" `
             -Body (@{ body = $body } | ConvertTo-Json) -ContentType 'application/json'
 
-      - name: Publish to Cloudflare R2
+      - name: Prepare version manifest
         env:
           RELEASE_NOTES: ${{ steps.changelog.outputs.body }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:AWS_ACCESS_KEY_ID) {
-            Write-Host 'R2 secrets not configured, skipping publish.'
-            exit 0
-          }
-          $tag = '${{ github.ref_name }}'
-          $ver = $tag.TrimStart('v')
-          $isPre = $tag -like '*-*' -or $tag -match '^v\d+\.\d+\.\d+\.\d+$'
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $isPre = '${{ steps.meta.outputs.prerelease }}' -eq 'true'
           $exe = 'release-artifact/Ebot-r.exe'
           $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
           $size = (Get-Item $exe).Length
           $file = "Ebot-r-$ver.exe"
-          $bucket = "s3://$env:R2_BUCKET"
-          function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache) {
-            & aws s3 cp $src "$bucket/$key" --endpoint-url $env:R2_ENDPOINT --region auto --content-type $ctype --cache-control $cache
-            if ($LASTEXITCODE -ne 0) { throw "R2 upload failed: $key" }
-          }
-          Push-Object $exe $file 'application/octet-stream' 'public, max-age=31536000, immutable'
           $deltas = @()
           $prevSha = if (Test-Path 'prev/Ebot-r.exe') { (Get-FileHash -Algorithm SHA256 'prev/Ebot-r.exe').Hash.ToLower() } else { $null }
           foreach ($p in (Get-ChildItem 'release-artifact/Ebot-r-*.ebdp' -ErrorAction SilentlyContinue)) {
-            Push-Object $p.FullName $p.Name 'application/octet-stream' 'public, max-age=31536000, immutable'
+            # R2 和 GitHub 使用相同差量文件名。
             if ($p.Name -match '^Ebot-r-(.+)-to-.+\.ebdp$') {
               $entry = [ordered]@{
                 fromVersion = $Matches[1]
@@ -196,10 +189,50 @@ jobs:
           $manifestObj.prerelease = $isPre
           if ($deltas.Count -gt 0) { $manifestObj.deltas = $deltas }
           $manifest = $manifestObj | ConvertTo-Json -Depth 4 -Compress
-          Set-Content -Path latest-rust-pre.json -Value $manifest -Encoding utf8NoBOM
-          Push-Object 'latest-rust-pre.json' 'latest-rust-pre.json' 'application/json' 'no-cache'
-          if (-not $isPre) {
-            Set-Content -Path latest-rust.json -Value $manifest -Encoding utf8NoBOM
-            Push-Object 'latest-rust.json' 'latest-rust.json' 'application/json' 'no-cache'
+          Set-Content -Path latest-rust.json -Value $manifest -Encoding utf8NoBOM
+
+      - name: Sign update manifest
+        shell: pwsh
+        env:
+          EBOT_UPDATE_KEY: ${{ secrets.EBOT_UPDATE_KEY }}
+        run: ./tools/sign-update.ps1 app latest-rust.json latest-rust.signed.json
+
+      - name: Attach signed manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload $env:GITHUB_REF_NAME latest-rust.signed.json --clobber
+
+      - name: Publish to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:AWS_ACCESS_KEY_ID) {
+            Write-Host 'R2 secrets not configured, skipping publish.'
+            exit 0
+          }
+          $tag = $env:GITHUB_REF_NAME
+          $meta = Get-Content -Raw latest-rust.json | ConvertFrom-Json
+          $file = $meta.file
+          $bucket = "s3://$env:R2_BUCKET"
+          function Push-Object([string]$src, [string]$key, [string]$ctype, [string]$cache) {
+            & aws s3 cp $src "$bucket/$key" --endpoint-url $env:R2_ENDPOINT --region auto --content-type $ctype --cache-control $cache
+            if ($LASTEXITCODE -ne 0) { throw "R2 upload failed: $key" }
+          }
+          Push-Object 'release-artifact/Ebot-r.exe' $file 'application/octet-stream' 'public, max-age=31536000, immutable'
+          foreach ($delta in $meta.deltas) {
+            Push-Object "release-artifact/$($delta.file)" $delta.file 'application/octet-stream' 'public, max-age=31536000, immutable'
+          }
+          $channels = @('latest-rust-pre')
+          if (-not $meta.prerelease) { $channels += 'latest-rust' }
+          foreach ($channel in $channels) {
+            Push-Object 'latest-rust.signed.json' "$channel.signed.json" 'application/json' 'no-cache'
+            # 旧客户端仍可升级到首个内置公钥版本。
+            Push-Object 'latest-rust.json' "$channel.json" 'application/json' 'no-cache'
           }
           Write-Host "R2 published: $tag ($file)"

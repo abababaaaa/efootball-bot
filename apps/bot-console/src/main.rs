@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 mod right_panel;
+mod hotfix;
 mod preview;
 mod dwm_preview;
 mod ort_ocr;
@@ -33,6 +34,9 @@ mod text_fields;
 mod logview;
 mod abnormal_stop;
 mod checkpoint;
+mod runs;
+mod run_panel;
+mod motion;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -57,9 +61,9 @@ use gpui::{
     Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
-use crate::nav::{NavMode, RailTarget, TopSection};
+use crate::nav::{NavMode, RailTarget, RailTool, TopSection};
 
-gpui::actions!(bot_console, [Quit]);
+gpui::actions!(bot_console, [Quit, QuickSearch]);
 
 const APP_TITLE: &str = "Ebot-r";
 const APP_SUBTITLE: &str = "自动化控制台";
@@ -267,6 +271,7 @@ struct ConsoleApp {
     engine_elapsed: u64,
     /// 盘上待恢复的断点存档（启动时读一次；被消费或主动丢弃后清空）。
     checkpoint: Option<checkpoint::Checkpoint>,
+    runs: runs::Runs,
     /// 本次会话已恢复的场次基线（只用于展示与存档；引擎自己仍从 0 记账）。
     checkpoint_base_matches: u64,
     checkpoint_base_key_matches: u64,
@@ -443,6 +448,8 @@ struct ConsoleApp {
     release_folds: std::collections::HashSet<usize>,
     startup_check: bool,
     check_rx: Option<std::sync::mpsc::Receiver<bot_sys::update::Check>>,
+    hotfix_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    hotfix_status: String,
     /// 更新下载/应用是否进行中（守卫连点）。
     update_busy: bool,
     update_progress: u8,
@@ -814,6 +821,8 @@ impl ConsoleApp {
             release_folds: Default::default(),
             startup_check: true,
             check_rx: None,
+            hotfix_rx: None,
+            hotfix_status: "签名词表在下次挂机时加载，本机词表优先".into(),
             update_busy: false,
             update_progress: 0,
             update_status: String::new(),
@@ -861,6 +870,7 @@ impl ConsoleApp {
             engine_key_matches: 0,
             engine_elapsed: 0,
             checkpoint: checkpoint::load(&exe_dir),
+            runs: runs::Runs::load(&exe_dir),
             checkpoint_base_matches: 0,
             checkpoint_base_key_matches: 0,
             checkpoint_account_confirmed: false,
@@ -977,14 +987,14 @@ impl ConsoleApp {
     ///
     /// 这条路**永远不恢复断点**：新会话从 0 开始记账。
     pub(crate) fn start_module(&mut self, target_id: &str, cx: &mut Context<Self>) {
-        self.start_module_inner(target_id, false, cx)
+        self.schedule(target_id, false, cx)
     }
 
     /// 断点续挂：只在用户显式点「按断点续挂」且已手动确认账号时走这条路。
     ///
     /// 不自动操作：没有点击就没有恢复；恢复前先消费存档，消费失败直接放弃本次启动。
     pub(crate) fn resume_module(&mut self, target_id: &str, cx: &mut Context<Self>) {
-        self.start_module_inner(target_id, true, cx)
+        self.schedule(target_id, true, cx)
     }
 
     /// 手动确认/取消确认「当前账号与保存时一致」。
@@ -1070,29 +1080,10 @@ impl ConsoleApp {
             }
         }
 
-        let cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
-        let mut found_hwnd = find_game_window_for(Some(module_region));
-        let mut wrong_region_running = false;
-        if found_hwnd.is_none() {
-            let other = if module_region == ServerRegion::Cn {
-                ServerRegion::Intl
-            } else {
-                ServerRegion::Cn
-            };
-            if find_game_window_for(Some(other)).is_some() {
-                wrong_region_running = true;
-            } else if cfg.AutoLaunchGame {
-                self.log("[Info] 未检测到运行中的游戏窗口，正在按配置自动拉起游戏…");
-                self.prematch_launch_game(cx);
-                for _ in 0..20 {
-                    std::thread::sleep(Duration::from_millis(500));
-                    found_hwnd = find_game_window_for(Some(module_region));
-                    if found_hwnd.is_some() {
-                        break;
-                    }
-                }
-            }
-        }
+        let cfg = pre_cfg;
+        let found_hwnd = find_game_window_for(Some(module_region));
+        let other = if module_region == ServerRegion::Cn { ServerRegion::Intl } else { ServerRegion::Cn };
+        let wrong_region_running = found_hwnd.is_none() && find_game_window_for(Some(other)).is_some();
 
         if found_hwnd.is_none() {
             let want_srv = if module_region == ServerRegion::Cn {
@@ -1134,32 +1125,10 @@ impl ConsoleApp {
             return;
         }
 
-        // 按区服自动热加载本地纠错词表（data-beta/lexicon-overrides-{cn|intl}.json 或通用 lexicon-overrides.json）
-        {
-            let data_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("data-beta")))
-                .unwrap_or_else(|| std::path::PathBuf::from("data-beta"));
-            let regional_name = if module_region == ServerRegion::Cn {
-                "lexicon-overrides-cn.json"
-            } else {
-                "lexicon-overrides-intl.json"
-            };
-            let regional_path = data_dir.join(regional_name);
-            let lex_path = if regional_path.is_file() {
-                regional_path
-            } else {
-                data_dir.join("lexicon-overrides.json")
-            };
-            match bot_vision::lexicon::reload_from_file(&lex_path) {
-                Ok(n) if n > 0 => self.log(format!(
-                    "[Info] 已加载本地纠错词表 {}（{} 条规则）",
-                    lex_path.file_name().and_then(|s| s.to_str()).unwrap_or("lexicon-overrides.json"),
-                    n
-                )),
-                Ok(_) => {}
-                Err(e) => self.log(format!("[Warn] 本地纠错词表加载失败（已忽略）：{e}")),
-            }
+        let region = if module_region == ServerRegion::Cn { "cn" } else { "intl" };
+        match hotfix::activate(&self.data_dir(), region) {
+            Ok(note) => self.log(format!("[Info] {note}")),
+            Err(e) => self.log(format!("[Warn] 本地纠错词表加载失败：{e}")),
         }
 
         if let Some(h) = found_hwnd {
@@ -1184,7 +1153,10 @@ impl ConsoleApp {
         let mut opts = StartOptions::from_config(&cfg, real, hwnd)
             .with_module_cfg(target_meta.id, &cfg);
         // 接力目标由 `with_module_cfg` 按模块挑好；配了接力就不允许断点续挂。
-        let handoff_cfg = opts.handoff_target.is_some();
+        if self.runs.queued {
+            opts = opts.for_queue();
+        }
+        let handoff_cfg = opts.handoff_target.is_some() || self.runs.queued;
 
         // 续挂校验失败时取消启动，避免意外从零开始。
         //
@@ -1235,6 +1207,7 @@ impl ConsoleApp {
         if let Some((base_m, base_k)) = resume_base {
             opts = opts.with_resume_baseline(base_m, base_k);
         }
+        let target_matches = opts.stop_after_matches;
         let ok = self.engine.start(opts);
         for line in self.engine.drain_log() {
             self.log(line);
@@ -1294,6 +1267,10 @@ impl ConsoleApp {
             self.session_handoff = handoff_cfg;
             self.checkpoint_base_matches = base_matches;
             self.checkpoint_base_key_matches = base_key;
+            self.engine_elapsed = 0;
+            self.runs.target_matches = target_matches;
+            self.feed_last_matches = 0;
+            self.begin_record();
             if resume { self.persist_checkpoint(); }
             self.log(format!("已下发启动：{module_name}（{module_id}）"));
             // 开始挂机就自动开实时画面（对齐正式版 `MainWindow.xaml.cs:445`
@@ -1397,6 +1374,13 @@ impl ConsoleApp {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.runs.pending.take().is_some() {
+            self.runs.queued = false;
+            self.log("[Info] 已取消启动");
+            cx.notify();
+            return;
+        }
+        self.finish_record(runs::End::Manual, "用户手动停止");
         self.persist_config(cx);
         // 手动停止也是一次中断：先把当前进度落盘，再收尾。
         self.persist_checkpoint();
@@ -1507,6 +1491,16 @@ impl ConsoleApp {
         if std::mem::take(&mut self.startup_check) && self.cfg(cx).Update.CheckOnStartup {
             self.check_update(cx);
         }
+        if let Some(result) = self.hotfix_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err("同步线程已退出".into())),
+        }) {
+            self.hotfix_rx = None;
+            self.hotfix_status = result.unwrap_or_else(|e| format!("词表未更新，沿用本机版本（{e}）"));
+            self.log(format!("[Info] {}", self.hotfix_status));
+            changed = true;
+        }
         if let Some(result) = self.check_rx.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(check) => Some(check),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -1515,7 +1509,7 @@ impl ConsoleApp {
             self.check_rx = None;
             self.update_status = match result {
                 bot_sys::update::Check::Available(info) => {
-                    let message = format!("发现新版本 v{}", info.version);
+                    let message = format!("发现新版本 v{}，清单已验签", info.version);
                     self.pending_update = Some(info);
                     message
                 }
@@ -1720,6 +1714,7 @@ impl ConsoleApp {
             let _ = c.take();
         }
 
+        let worker_finished = self.engine.worker_finished();
         while let Some(msg) = self.engine.try_recv() {
             changed = true;
             if msg.is_ev(ev::LOG) {
@@ -1728,11 +1723,17 @@ impl ConsoleApp {
                 // 级别**不再拼进正文**：以前是 `self.log(format!("[{level}] {text}"))`，
                 // 于是 log() 一律按 Info 落盘，文件里永远没有 WARN/ERROR。
                 // 现在级别原样传给 log_at，正文保持干净，右栏按级别上色。
+                if let Some(code) = extract_redeemed_gift_code(text) {
+                    self.mark_gift_code_redeemed(&code, cx);
+                }
                 self.log_at(bot_sys::filelog::level_from_tag(level), text);
                 // 警告 / 错误转发到推送层。**必须排除推送自身产生的日志**，
                 // 否则「推送失败 → 记 Warn → 又触发推送」会自己喂自己。
                 if !text.starts_with("推送") {
                     let is_error = level.eq_ignore_ascii_case("Error");
+                    if is_error && self.runs.live() {
+                        self.runs.book.records[0].errors += 1;
+                    }
                     let is_warn = level.eq_ignore_ascii_case("Warn");
                     if is_error || is_warn {
                         let moment = self.feed_moment();
@@ -1742,6 +1743,9 @@ impl ConsoleApp {
                     }
                 }
             } else if msg.is_ev(ev::STATS) {
+                if !self.runs.live() { continue; }
+                self.runs.maxed = msg.PlayersMaxed.unwrap_or_default().max(0) as u64;
+                self.runs.skipped = msg.Skipped.unwrap_or_default().max(0) as u64;
                 let prev_matches = self.engine_matches;
                 let prev_key = self.engine_key_matches;
                 self.engine_matches = msg.Matches.unwrap_or(0).max(0) as u64;
@@ -1755,7 +1759,7 @@ impl ConsoleApp {
                 // stats 是周期上报，一次心跳里可能涨了 2 场（合并窗口会收住）。
                 if self.engine_matches > self.feed_last_matches {
                     self.feed_last_matches = self.engine_matches;
-                    let module = self.selected().name;
+                    let module = catalog::find(&self.session_module_id).unwrap_or_else(|| self.selected()).name;
                     let moment = self.feed_moment();
                     let total = self.engine_matches;
                     let key_total = self.engine_key_matches;
@@ -1775,6 +1779,7 @@ impl ConsoleApp {
                         .parse()
                         .unwrap_or(self.engine_elapsed);
                 }
+                self.record_stats();
                 // 喂给迷你折线图：场次与用时各一条曲线
                 self.spark_matches.push(self.engine_matches as f64);
                 self.spark_elapsed.push(self.engine_elapsed as f64);
@@ -1787,6 +1792,11 @@ impl ConsoleApp {
             } else if msg.is_ev(ev::PONG) {
                 self.log("引擎心跳正常");
             } else if msg.is_ev(ev::STOPPED) {
+                if !self.runs.live() { continue; }
+                if self.session_module_id == bot_core::catalog::ids::CN_GIFT_CODE {
+                    self.prune_redeemed_gift_codes(cx);
+                }
+                self.finish_record(runs::End::Interrupted, "引擎停止会话");
                 self.close_preview(None);
                 let _ = self.runtime.stop();
                 // 停止即中断：先把当前实际完成场次落盘，再收尾。
@@ -1794,6 +1804,7 @@ impl ConsoleApp {
                 self.log("引擎已停止会话");
                 self.engine.shutdown();
             } else if msg.is_ev(ev::EXITED) {
+                if !self.runs.live() { continue; }
                 self.close_preview(None);
                 let reason = msg.Text.clone().unwrap_or_else(|| "未知原因".into());
                 let abnormal_report = self.engine.take_abnormal_stop();
@@ -1805,11 +1816,14 @@ impl ConsoleApp {
                     self.game_hwnd = 0;
                 }
                 let is_abnormal = abnormal_report.is_some();
+                if self.session_module_id == bot_core::catalog::ids::CN_GIFT_CODE {
+                    self.prune_redeemed_gift_codes(cx);
+                }
                 if let Some(report) = abnormal_report {
                     self.show_abnormal_stop_modal(report);
                 }
                 let cfg_done = self.cfg(cx);
-                let clean_finish = !is_abnormal
+                let clean_finish = msg.Level.as_deref() == Some("Success") && !is_abnormal
                     && !reason.contains("失败")
                     && !reason.contains("PAD_TAKEOVER_BLOCKED")
                     && !reason.contains("游戏窗口已关闭")
@@ -1821,8 +1835,14 @@ impl ConsoleApp {
                 } else {
                     self.persist_checkpoint();
                 }
+                let end = if clean_finish { runs::End::Complete } else { runs::End::Interrupted };
+                self.feed.session_stop();
+                if self.finish_record(end, &reason) {
+                    self.next_task(cx);
+                    continue;
+                }
                 if clean_finish && cfg_done.CloseGameOnComplete {
-                    let exe_name = if self.selected().server == ServerRegion::Cn {
+                    let exe_name = if catalog::find(&self.session_module_id).is_some_and(|m| m.server == ServerRegion::Cn) {
                         "eFootballOnline.exe"
                     } else {
                         "eFootball.exe"
@@ -1853,6 +1873,20 @@ impl ConsoleApp {
                 }
             }
         }
+
+        if worker_finished && self.runs.live() {
+            self.persist_checkpoint();
+            self.finish_record(runs::End::Interrupted, "引擎线程意外退出");
+            self.close_preview(None);
+            self.engine.shutdown();
+            let _ = self.runtime.stop();
+            changed = true;
+        }
+        if self.runs.toast.as_ref().is_some_and(|(t, _)| t.elapsed().as_secs() >= 6) {
+            self.runs.toast = None;
+            changed = true;
+        }
+        self.poll_start(cx);
 
         // 兜底消费：防止异常报告在事件之外到达而漏弹
         if let Some(report) = self.engine.take_abnormal_stop() {
@@ -2719,11 +2753,24 @@ impl ConsoleApp {
         self.goto(NavMode::section_entry(section), cx);
     }
 
-    /// 点左栏一条：Mode → 切页；Region → 切服并同步模块与二级页签；ParkTool → 窗口防卡死。
+    /// 点左栏一条：Mode → 切页；Region → 切服并同步模块与二级页签；Tool → 打开工具弹窗；ParkTool → 窗口防卡死。
     pub fn rail_click(&mut self, target: RailTarget, cx: &mut Context<Self>) {
+        self.close_search();
         match target {
             RailTarget::Mode(m) => self.goto(m, cx),
             RailTarget::Region(region) => {
+                if region != self.region
+                    && (self.runs.pending.is_some() || !self.runtime.snapshot().state.can_start())
+                {
+                    let msg = format!(
+                        "当前正在启动或运行中，暂不可切换至{}，请先停止当前会话。",
+                        if region == ServerRegion::Cn { "国服" } else { "国际服" }
+                    );
+                    self.log(format!("[Warn] {msg}"));
+                    self.runs.toast = Some((Instant::now(), msg));
+                    cx.notify();
+                    return;
+                }
                 let region_changed = self.region != region || self.selected().server != region;
                 if self.region != region {
                     self.game_hwnd = 0;
@@ -2742,6 +2789,14 @@ impl ConsoleApp {
                     "已切到国际服（Steam PC 版）"
                 });
                 cx.notify();
+            }
+            RailTarget::Tool(tool) => {
+                let panel = match tool {
+                    RailTool::Plan => runs::Panel::Plan,
+                    RailTool::History => runs::Panel::History,
+                    RailTool::Check => runs::Panel::Check,
+                };
+                self.open_tool(panel, cx);
             }
             RailTarget::ParkTool => {
                 // 正式版这里是「窗口防卡死」工具。这里做真事：把游戏窗口拉回屏幕内。
@@ -2779,6 +2834,9 @@ impl ConsoleApp {
     /// 选模块（首页卡片 / 挂机页都走这里，无条件同步挂机页二级页签下标）。
     pub fn select_module(&mut self, id: &str) {
         if let Some(module) = catalog::find(id) {
+            if self.selected_module.as_ref() != module.id {
+                self.checkpoint_account_confirmed = false;
+            }
             self.selected_module = module.id.into();
             if self.region != module.server {
                 self.game_hwnd = 0;
@@ -3006,6 +3064,17 @@ impl ConsoleApp {
         let current = APP_VERSION.trim_start_matches('v').to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.check_rx = Some(rx);
+        self.pending_update = None;
+        if self.hotfix_rx.is_none() {
+            let base = opts.primary_base_url.clone();
+            let data = self.data_dir();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.hotfix_rx = Some(receiver);
+            self.hotfix_status = "正在检查签名词表…".into();
+            std::thread::spawn(move || {
+                let _ = sender.send(hotfix::refresh(&data, &base));
+            });
+        }
         self.update_status = "正在检查更新…".into();
         cx.notify();
         std::thread::spawn(move || {
@@ -3060,7 +3129,9 @@ impl ConsoleApp {
         cx.notify();
 
         std::thread::spawn(move || {
+            bot_sys::applier::update_log(&exe, &format!("开始安装已验签版本 {}", info.version));
             let result = download_and_apply(&info, &exe, &temp, &tx, true);
+            bot_sys::applier::update_log(&exe, result.as_ref().unwrap_or_else(|e| e));
             // 结论只走 tx：pct 100 记「失败」、255 记「就位并退出」。
             // 再往 bg 发一份就会在运行日志里出现两条一模一样的结论。
             let (code, text) = match result {
@@ -3127,6 +3198,10 @@ impl ConsoleApp {
             return false;
         }
         self.exiting = true;
+        if self.runs.live() {
+            self.persist_checkpoint();
+            self.finish_record(runs::End::Manual, "程序退出");
+        }
         self.persist_config(cx);
         self.close_preview(None);
         // 即使 preview_on 为 false，也无条件确保 DWM 缩略图与预览抓帧线程彻底释放。
@@ -3152,6 +3227,9 @@ impl ConsoleApp {
         }
         cx.notify();
         cx.quit();
+        if bot_sys::applier::monitoring() {
+            return;
+        }
         // 兜底：若 gpui 事件循环异常未能在 2 秒内结束，因 `prepare_for_exit` 已完成清理，
         // 此时再退出不会撕裂引擎线程。
         std::thread::spawn(|| {
@@ -3554,6 +3632,37 @@ impl ConsoleApp {
             cx.notify();
         });
         self.persist_config(cx);
+        cx.notify();
+    }
+
+    /// 本次礼包码会话结束后，自动取消勾选所有已使用/已领取的礼包码并落盘。
+    fn prune_redeemed_gift_codes(&mut self, cx: &mut Context<Self>) {
+        let mut removed = 0usize;
+        self.settings.update(cx, |s, cx| {
+            let redeemed: std::collections::HashSet<String> = s
+                .cfg
+                .CnGiftCode
+                .RedeemedCodes
+                .iter()
+                .map(|x| x.trim().to_ascii_uppercase())
+                .collect();
+            let before = s.cfg.CnGiftCode.SelectedCodes.len();
+            s.cfg
+                .CnGiftCode
+                .SelectedCodes
+                .retain(|x| !redeemed.contains(&x.trim().to_ascii_uppercase()));
+            removed = before.saturating_sub(s.cfg.CnGiftCode.SelectedCodes.len());
+            if removed > 0 {
+                s.dirty = true;
+                cx.notify();
+            }
+        });
+        if removed > 0 {
+            self.persist_config(cx);
+            self.log(format!(
+                "[Info] 国服礼包码：已自动取消勾选 {removed} 个已使用礼包码"
+            ));
+        }
     }
 
     /// 点表格某行：选中（正式版同一行为）。
@@ -4708,7 +4817,7 @@ pub fn default_on(key: &str) -> bool {
     pub fn league_extras(&self, cn: bool, cx: &Context<Self>) -> AnyElement {
         let cfg = self.cfg(cx);
         let league = if cn { &cfg.CnMyLeague } else { &cfg.MyLeague };
-        let row = || h_flex().w_full().min_w_0().items_center().flex_wrap().gap_x(px(8.)).gap_y(px(8.));
+        let row = || h_flex().w_full().min_w_0().items_center().flex_wrap().gap_x(px(14.)).gap_y(px(8.));
         let group = || h_flex().items_center().flex_shrink_0().gap(px(7.));
         let mut extras = v_flex().w_full().min_w_0().gap(px(8.));
         {
@@ -4726,15 +4835,17 @@ pub fn default_on(key: &str) -> bool {
             .child(ui::card_subtitle("自动购买道具").text_color(ui::c(ui::WARN)))
             .child(row()
             .child(ui::switch_group()
-            .child(self.switch_pill("经验加成", if cn { "CnMyLeague.BuyExpBoost" } else { "MyLeague.BuyExpBoost" }, cx))
-            .child(self.picker_str("pick-league-expboost", league.ExpBoostLevel.clone(),
-                &bot_core::config::EXP_BOOST_LEVELS, &league.ExpBoostLevel, 82., cx,
-                if cn { |c, v| c.CnMyLeague.ExpBoostLevel = v } else { |c, v| c.MyLeague.ExpBoostLevel = v })))
+                .child(self.switch_pill("经验加成", if cn { "CnMyLeague.BuyExpBoost" } else { "MyLeague.BuyExpBoost" }, cx))
+                .child(self.picker_str("pick-league-expboost", league.ExpBoostLevel.clone(),
+                    &bot_core::config::EXP_BOOST_LEVELS, &league.ExpBoostLevel, 82., cx,
+                    if cn { |c, v| c.CnMyLeague.ExpBoostLevel = v } else { |c, v| c.MyLeague.ExpBoostLevel = v })))
+            .child(ui::switch_sep())
             .child(ui::switch_group()
                 .child(self.switch_pill("状态加成", if cn { "CnMyLeague.BuyConditionBoost" } else { "MyLeague.BuyConditionBoost" }, cx))
                 .child(self.picker_str("pick-league-condition", league.ConditionLevel.clone(),
                     &bot_core::config::CONDITION_LEVELS, &league.ConditionLevel, 82., cx,
                     if cn { |c, v| c.CnMyLeague.ConditionLevel = v } else { |c, v| c.MyLeague.ConditionLevel = v })))
+            .child(ui::switch_sep())
             .child(ui::switch_group().child(self.switch_pill("教练强化", if cn { "CnMyLeague.BuyCoachBoost" } else { "MyLeague.BuyCoachBoost" }, cx))))
             .into_any_element()
     }
@@ -5249,15 +5360,22 @@ pub fn default_on(key: &str) -> bool {
                             .cursor_pointer()
                             .border_1()
                             .border_color(if is_selected {
-                                ui::c(ui::ACCENT)
+                                if is_redeemed {
+                                    ui::c(ui::WARN)
+                                } else {
+                                    ui::c(ui::ACCENT)
+                                }
                             } else {
                                 ui::c(ui::BORDER_CARD)
                             })
-                            .bg(if is_selected {
+                            .bg(if is_redeemed {
+                                ui::c(ui::BG_TILE)
+                            } else if is_selected {
                                 ui::c(ui::BG_APP)
                             } else {
                                 ui::c(ui::BG_CARD)
                             })
+                            .when(is_redeemed, |d| d.opacity(0.75))
                             .on_click(cx.listener(move |me, _, _, cx| {
                                 me.toggle_gift_code(code_for_click.clone(), cx);
                             }))
@@ -5272,12 +5390,20 @@ pub fn default_on(key: &str) -> bool {
                                     .rounded(px(4.0))
                                     .border_1()
                                     .border_color(if is_selected {
-                                        ui::c(ui::ACCENT)
+                                        if is_redeemed {
+                                            ui::c(ui::WARN)
+                                        } else {
+                                            ui::c(ui::ACCENT)
+                                        }
                                     } else {
                                         ui::c(ui::BORDER_CARD)
                                     })
                                     .bg(if is_selected {
-                                        ui::c(ui::ACCENT)
+                                        if is_redeemed {
+                                            ui::c(ui::WARN)
+                                        } else {
+                                            ui::c(ui::ACCENT)
+                                        }
                                     } else {
                                         ui::c(ui::FIELD_BG)
                                     })
@@ -5300,7 +5426,11 @@ pub fn default_on(key: &str) -> bool {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ui::c(ui::TEXT))
+                                    .text_color(ui::c(if is_redeemed {
+                                        ui::TEXT_MUTED
+                                    } else {
+                                        ui::TEXT
+                                    }))
                                     .flex_shrink_0()
                                     .child(entry.code.clone()),
                             )
@@ -5313,19 +5443,40 @@ pub fn default_on(key: &str) -> bool {
                                     .truncate()
                                     .child(entry.note.clone()),
                             )
-                            .when(is_redeemed, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(ui::c(ui::FIELD_BG))
-                                        .text_xs()
-                                        .text_color(ui::c(ui::GREEN))
-                                        .flex_shrink_0()
-                                        .child("已领"),
-                                )
-                            });
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(ui::R_FULL))
+                                    .border_1()
+                                    .border_color(if is_redeemed {
+                                        gpui::rgb(0x1f7360)
+                                    } else {
+                                        ui::c(ui::BORDER_CARD)
+                                    })
+                                    .bg(if is_redeemed {
+                                        gpui::rgb(0x0c2d27)
+                                    } else {
+                                        ui::c(ui::FIELD_BG)
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_redeemed {
+                                        gpui::rgb(0x5eead4)
+                                    } else {
+                                        ui::c(ui::TEXT_DIM)
+                                    })
+                                    .flex_shrink_0()
+                                    .child(if is_redeemed {
+                                        if is_selected {
+                                            "已使用 · 跳过"
+                                        } else {
+                                            "已使用"
+                                        }
+                                    } else {
+                                        "未使用"
+                                    }),
+                            );
                         list_box = list_box.child(row);
                     }
                 }
@@ -5374,8 +5525,9 @@ pub fn default_on(key: &str) -> bool {
                                     .text_xs()
                                     .text_color(ui::c(ui::TEXT_MUTED))
                                     .child(format!(
-                                        "已选 {} / 共 {} · {}",
-                                        cfg.CnGiftCode.SelectedCodes.len(),
+                                        "待兑 {} · 已使用 {} / 共 {} · {}",
+                                        selected_set.difference(&redeemed_set).count(),
+                                        redeemed_set.len(),
                                         entries.len(),
                                         self.gift_codes_status
                                     )),
@@ -5632,11 +5784,13 @@ pub fn default_on(key: &str) -> bool {
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .gap(px(12.))
+                    .gap(px(14.))
                     .flex_wrap()
                     .items_center()
                     .child(ui::switch_group().child(self.switch_pill_link("拟人节奏", "Timing.HumanPacingEnabled", 0, cx)))
+                    .child(ui::switch_sep())
                     .child(ui::switch_group().child(self.switch_pill_link("后台停靠", "BackgroundParking.Enabled", 3, cx)))
+                    .child(ui::switch_sep())
                     .child(ui::switch_group().flex_wrap().child(self.switch_pill_link("全局热键", "Hotkey.Enabled", 0, cx))
                     .child(ui::clickable(
                         ui::btn_sm_outline(if recording == Some(false) {
@@ -6041,8 +6195,7 @@ fn set_cfg_bool(cfg: &mut AppConfig, key: &str, value: bool) -> bool {
 ///
 /// ## SHA256 什么时候一定校验
 ///
-/// 清单给了哈希就必须对上，否则换上一个来源不明的 exe 是不可接受的。清单没给
-/// （老版本发版）时只靠「体积 + 是 PE 文件」兜底，这种情况下日志会明确写出来。
+/// 正式安装必须有签名清单登记的哈希和体积。只有隔离的 --apply-test 可用无摘要样本。
 fn download_and_apply(
     info: &bot_sys::update::UpdateInfo,
     exe_path: &std::path::Path,
@@ -6050,25 +6203,30 @@ fn download_and_apply(
     tx: &std::sync::mpsc::Sender<(u8, String)>,
     launch: bool,
 ) -> Result<String, String> {
-    let stamp = format!("{}", std::process::id());
-    let work = temp_root.join(format!("v{}-{stamp}", info.version));
-    std::fs::create_dir_all(&work).map_err(|e| format!("建临时目录失败：{e}"))?;
+    std::fs::create_dir_all(temp_root).map_err(|e| format!("建临时目录失败：{e}"))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let work = temp_root.join(format!("staging-{}-{}", std::process::id(), stamp.as_nanos()));
+    std::fs::create_dir(&work).map_err(|e| format!("建暂存目录失败：{e}"))?;
+    struct Staging(std::path::PathBuf);
+    impl Drop for Staging {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _cleanup = Staging(work.clone());
     let bin = work.join("download.bin");
 
     let expected = info
         .expected_sha256
         .as_ref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 64);
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if launch && (expected.is_none() || !info.single_executable || info.total_bytes <= 0) {
+        return Err("缺少已验证的程序摘要或大小".into());
+    }
 
-    // 优先走差量补丁通道（免下整包 94 MB exe）：任何一步校验失败自动无缝回退整包下载。
+    // 差量失败只回退到同一份签名清单的整包。
     if info.single_executable && !info.delta_urls.is_empty() {
-        if let Some(note) = try_delta_update(info, exe_path, &work, expected.as_deref(), tx, launch)
-        {
-            // 交换已完成，启动失败也不能再对新版文件做一次全包替换。
-            if launch {
-                launch_installed_update(exe_path, info)?;
-            }
+        if let Some(note) = try_delta_update(info, exe_path, &work, expected.as_deref(), tx, launch) {
+            install_verified(exe_path, &work.join("patched.exe"), info, launch)?;
             return Ok(note);
         }
     }
@@ -6083,7 +6241,7 @@ fn download_and_apply(
         ));
         // 每个候选都从零写：File::create 会截断，这就是「回卷」。
         let mut last_report = 0u64;
-        let r = bot_sys::http::download_to(url, &bin, &mut |written, _total| {
+        let r = bot_sys::http::download_exact(url, &bin, info.total_bytes.max(0) as u64, &mut |written, _total| {
             // 每 2 MB 报一次：100 MB 的包不会把界面刷成刷屏，而进度条仍然在动。
             if written - last_report >= 2 * 1024 * 1024 {
                 last_report = written;
@@ -6103,12 +6261,13 @@ fn download_and_apply(
             }
         });
         match r {
-            Ok(n) => {
-                // Content-Length 与实际不符时上面的 download_to 不报错（分块传输没有长度），
-                // 这里用清单登记的体积兜一次。
-                if info.total_bytes > 0 && n != info.total_bytes as u64 {
-                    last_err = format!("{host} 体积不符：收到 {n} 字节，清单登记 {}", info.total_bytes);
-                    continue;
+            Ok(_) => {
+                let _ = tx.send((99, "校验完整性…".to_string()));
+                if let Some(want) = &expected {
+                    if bot_sys::applier::sha256_file(&bin)? != *want {
+                        last_err = format!("{host} SHA256 不符，已拒绝");
+                        continue;
+                    }
                 }
                 ok = true;
                 break;
@@ -6121,19 +6280,6 @@ fn download_and_apply(
     }
     if !ok {
         return Err(format!("所有下载通道均失败（最后一条：{last_err}）"));
-    }
-
-    let _ = tx.send((99, "校验完整性…".to_string()));
-    let got = bot_sys::applier::sha256_file(&bin)?;
-    if let Some(want) = &expected {
-        if &got != want {
-            let _ = std::fs::remove_file(&bin);
-            return Err(format!(
-                "SHA256 不符（实际 {}…，期望 {}…），已丢弃下载内容",
-                &got[..12],
-                &want[..12]
-            ));
-        }
     }
 
     // 取出新版 exe：裸 exe 直接用；zip 解压后找第一层（或根级）的 exe。
@@ -6151,12 +6297,7 @@ fn download_and_apply(
     };
 
     let _ = tx.send((99, "交换文件…".to_string()));
-    bot_sys::applier::swap_exe(exe_path, &new_exe)?;
-    if launch {
-        launch_installed_update(exe_path, info)?;
-    }
-    let _ = std::fs::remove_dir_all(&work);
-
+    install_verified(exe_path, &new_exe, info, launch)?;
     let hash_note = if expected.is_some() {
         "SHA256 已校验"
     } else {
@@ -6187,19 +6328,12 @@ fn try_delta_update(
     tx: &std::sync::mpsc::Sender<(u8, String)>,
     launch: bool,
 ) -> Option<String> {
-    // 若清单给出了源 exe 期望哈希，先本地比对：不匹配说明本机 exe 被改过，直接跳过下载省流量。
-    if let Some(want_old) = info
-        .delta_from_sha256
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 64)
-    {
-        if let Ok(cur_sha) = bot_sys::applier::sha256_file(exe_path) {
-            if cur_sha != want_old {
-                let _ = tx.send((0, "本机版本哈希与差量基线不符，回退整包下载…".to_string()));
-                return None;
-            }
-        }
+    let want_old = info.delta_from_sha256.as_deref()?;
+    let want_patch = info.delta_sha256.as_deref()?;
+    let want_new = expected_new_sha?;
+    if info.delta_bytes <= 0 || bot_sys::applier::sha256_file(exe_path).ok()?.as_str() != want_old {
+        let _ = tx.send((0, "差量基线不符，回退整包下载…".to_string()));
+        return None;
     }
 
     let patch_file = work.join("update.ebdp");
@@ -6214,7 +6348,7 @@ fn try_delta_update(
             format!("差量补丁下载中（{}/{}) {host}…", i + 1, info.delta_urls.len()),
         ));
         let mut last_report = 0u64;
-        let r = bot_sys::http::download_to(url, &patch_file, &mut |written, _total| {
+        let r = bot_sys::http::download_exact(url, &patch_file, info.delta_bytes as u64, &mut |written, _total| {
             if written - last_report >= 512 * 1024 {
                 last_report = written;
                 let pct = if info.delta_bytes > 0 {
@@ -6248,18 +6382,10 @@ fn try_delta_update(
         return None;
     }
 
-    if let Some(want_patch_sha) = info
-        .delta_sha256
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 64)
-    {
-        if bot_sys::applier::sha256_file(&patch_file).ok().as_deref() != Some(want_patch_sha.as_str())
-        {
-            let _ = std::fs::remove_file(&patch_file);
-            let _ = tx.send((0, "差量补丁校验不通过，自动回退整包下载…".to_string()));
-            return None;
-        }
+    if bot_sys::applier::sha256_file(&patch_file).ok().as_deref() != Some(want_patch) {
+        let _ = std::fs::remove_file(&patch_file);
+        let _ = tx.send((0, "差量补丁校验不通过，自动回退整包下载…".to_string()));
+        return None;
     }
 
     let _ = tx.send((94, "正在本地合成新版程序（差量应用）…".to_string()));
@@ -6270,24 +6396,15 @@ fn try_delta_update(
         return None;
     }
 
-    if let Some(want_new) = expected_new_sha {
-        if bot_sys::applier::sha256_file(&patched_exe).ok().as_deref() != Some(want_new) {
-            let _ = std::fs::remove_file(&patched_exe);
-            let _ = tx.send((0, "差量合成后 SHA256 不符，自动回退整包下载…".to_string()));
-            return None;
-        }
-    }
-    let head = std::fs::read(&patched_exe).ok()?;
-    if !head.starts_with(b"MZ") {
+    if std::fs::metadata(&patched_exe).ok()?.len() != info.total_bytes as u64
+        || bot_sys::applier::sha256_file(&patched_exe).ok().as_deref() != Some(want_new)
+        || !std::fs::read(&patched_exe).ok()?.starts_with(b"MZ")
+    {
         let _ = std::fs::remove_file(&patched_exe);
+        let _ = tx.send((0, "差量合成后校验失败，自动回退整包下载…".to_string()));
         return None;
     }
-
     let _ = tx.send((99, "交换文件…".to_string()));
-    if bot_sys::applier::swap_exe(exe_path, &patched_exe).is_err() {
-        return None;
-    }
-    let _ = std::fs::remove_dir_all(work);
 
     let delta_mb = patch_written as f64 / 1_048_576.0;
     let full_mb = info.total_bytes as f64 / 1_048_576.0;
@@ -6333,10 +6450,13 @@ fn unzip_to(zip: &std::path::Path, out: &std::path::Path) -> Result<(), String> 
     Ok(())
 }
 
-fn launch_installed_update(exe: &std::path::Path, info: &bot_sys::update::UpdateInfo) -> Result<(), String> {
-    release_notes::record(exe, info);
-    bot_sys::applier::launch_new_version(exe)
-        .map_err(|e| format!("新版已安装，自动启动失败，请手动重启：{e}"))
+fn install_verified(exe: &std::path::Path, staged: &std::path::Path, info: &bot_sys::update::UpdateInfo, launch: bool) -> Result<(), String> {
+    let old = bot_sys::applier::swap_exe(exe, staged)?;
+    if launch {
+        bot_sys::applier::launch_new_version(exe, old, info.expected_sha256.as_deref().unwrap_or_default())?;
+        release_notes::record(exe, info);
+    }
+    Ok(())
 }
 
 /// 在解包目录里找一个 exe：先根级，再一层子目录（老发版包的内层目录不固定）。
@@ -6377,6 +6497,17 @@ impl Render for ConsoleApp {
         // `preview_image_stale` 里，到这里统一 `drop_image`。少这一步，
         // atlas 里每帧留一份整帧纹理 —— 挂机越久显存越满、整机越卡。
         self.flush_stale_preview_images(window);
+        if std::mem::take(&mut self.runs.clear_search_input) {
+            self.texts.set("Search", "", window, cx);
+        }
+        if std::mem::take(&mut self.runs.blur_search) && self.search_input_focused(window, cx) {
+            window.blur(cx);
+        }
+        if std::mem::take(&mut self.runs.focus_search) {
+            if let Some(input) = self.texts.get("Search") {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }
+        }
         if self.pending_activate_window {
             self.pending_activate_window = false;
             window.activate();
@@ -6407,7 +6538,7 @@ impl Render for ConsoleApp {
             None
         } else {
             Some(
-                shell::render_subtabs(mode, self.region, self.subtab(mode), cx).into_any_element(),
+                shell::render_subtabs(mode, self.region, self.subtab(mode), self.runs.tab_marker, cx).into_any_element(),
             )
         };
 
@@ -6434,18 +6565,22 @@ impl Render for ConsoleApp {
                         dwm_active: self.dwm_active,
                         screen_label: self.last_screen_label(),
                         state_label: self.runtime.snapshot().state.label(),
-                        module_name: self.selected().name,
+                        module_name: catalog::find(&self.session_module_id).unwrap_or_else(|| self.selected()).name,
                         matches: self.engine_matches,
-                        target_matches: {
-                            let cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
-                            match self.selected().id {
-                                bot_core::catalog::ids::INTL_WEEKLY => cfg.Weekly.StopAfterMatches.max(0) as u64,
-                                bot_core::catalog::ids::CN_WEEKLY => cfg.CnWeekly.StopAfterMatches.max(0) as u64,
-                                bot_core::catalog::ids::INTL_LADDER => cfg.AiLadder.StopAfterMatches.max(0) as u64,
-                                bot_core::catalog::ids::CN_MY_LEAGUE => cfg.CnMyLeague.StopAfterMatches.max(0) as u64,
-                                bot_core::catalog::ids::INTL_LEAGUE => cfg.MyLeague.StopAfterMatches.max(0) as u64,
-                                _ => 0,
-                            }
+                        target_matches: if self.session_module_id.is_empty() {
+                            self.settings.read_with(cx, |s, _| {
+                                let cfg = &s.cfg;
+                                match self.selected().id {
+                                    ids::INTL_WEEKLY => cfg.Weekly.StopAfterMatches,
+                                    ids::CN_WEEKLY => cfg.CnWeekly.StopAfterMatches,
+                                    ids::INTL_LADDER => cfg.AiLadder.StopAfterMatches,
+                                    ids::CN_MY_LEAGUE => cfg.CnMyLeague.StopAfterMatches,
+                                    ids::INTL_LEAGUE => cfg.MyLeague.StopAfterMatches,
+                                    _ => 0,
+                                }.max(0) as u64
+                            })
+                        } else {
+                            self.runs.target_matches
                         },
                         key_matches: self.engine_key_matches,
                         leveled: self.leveled_count(),
@@ -7258,10 +7393,37 @@ impl Render for ConsoleApp {
                 )
         });
 
+        let body = self.page(body);
         div()
             .relative()
             .w_full()
             .h_full()
+            .capture_key_down(cx.listener(|me, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    if !me.has_blocking_modal() && me.runs.search_open {
+                        me.close_search();
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if me.runs.panel.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                } else if me.runs.search_open
+                    && !me.has_blocking_modal()
+                    && me.search_input_focused(window, cx)
+                    && ev.keystroke.key == "down"
+                {
+                    me.search_move(1, cx);
+                    cx.stop_propagation();
+                } else if me.runs.search_open
+                    && !me.has_blocking_modal()
+                    && me.search_input_focused(window, cx)
+                    && ev.keystroke.key == "up"
+                {
+                    me.search_move(-1, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 v_flex()
                     .w_full()
@@ -7307,13 +7469,15 @@ impl Render for ConsoleApp {
                             .when_some(right, |this, panel| this.child(panel)),
                     ),
             )
-            .when_some(modal, |this, m| this.child(m))
-            .when_some(proxy_deployed_overlay, |this, m| this.child(m))
-            .when_some(start_blocked_overlay, |this, m| this.child(m))
-            .when_some(log_detail_overlay, |this, m| this.child(m))
-            .when_some(abnormal_stop_overlay, |this, m| this.child(m))
-            .when_some(log_ctx_overlay, |this, m| this.child(m))
-            .when(self.update_dialog, |root| root.child(shell::update_dialog(self, cx)))
+            .when_some(self.search_overlay(window, cx), |this, m| this.child(m))
+            .when_some(self.tools_overlay(cx), |this, m| this.child(motion::overlay("run-tools", m)))
+            .when_some(modal, |this, m| this.child(motion::overlay("show-modal", m)))
+            .when_some(proxy_deployed_overlay, |this, m| this.child(motion::overlay("show-proxy_deployed_overlay", m)))
+            .when_some(start_blocked_overlay, |this, m| this.child(motion::overlay("show-start_blocked_overlay", m)))
+            .when_some(log_detail_overlay, |this, m| this.child(motion::overlay("show-log_detail_overlay", m)))
+            .when_some(abnormal_stop_overlay, |this, m| this.child(motion::overlay("show-abnormal_stop_overlay", m)))
+            .when_some(log_ctx_overlay, |this, m| this.child(motion::overlay("show-log_ctx_overlay", m)))
+            .when(self.update_dialog, |root| root.child(motion::overlay("show-update", shell::update_dialog(self, cx))))
     }
 }
 
@@ -7323,10 +7487,8 @@ impl ConsoleApp {
         self.last_screen.as_deref().unwrap_or("—")
     }
 
-    /// 球员满级数（Rust 引擎侧尚未单独上报，先取关键比赛数之外的 0。
-    /// 为什么不用假数字：宁可显示 0 也不编造战绩）。
     fn leveled_count(&self) -> u64 {
-        0
+        self.runs.maxed
     }
 }
 
@@ -7470,7 +7632,7 @@ fn find_game_window_for(_region: Option<ServerRegion>) -> Option<isize> {
     None
 }
 
-fn spawn_ticker(cx: &mut App, entity: gpui::Entity<ConsoleApp>) {
+fn spawn_ticker(cx: &mut App, entity: gpui::Entity<ConsoleApp>, mut updated: bool) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor()
@@ -7481,7 +7643,17 @@ fn spawn_ticker(cx: &mut App, entity: gpui::Entity<ConsoleApp>) {
                 app.pump_events(cx);
                 app.pump_notify(cx);
                 app.runtime.tick();
-                cx.notify();
+                if std::mem::take(&mut updated) {
+                    bot_sys::applier::acknowledge_startup();
+                }
+                // GPUI 动画会自行请求下一帧；没有新事件时不重复重绘闲置窗口。
+                if app.qq_copied_until.is_some_and(|until| Instant::now() >= until) {
+                    app.qq_copied_until = None;
+                    cx.notify();
+                }
+                if app.runtime.snapshot().state == RunState::Running {
+                    cx.notify();
+                }
             });
         }
     })
@@ -8035,7 +8207,13 @@ fn main() {
                 delta_from_sha256: None,
             }
         } else {
-            match bot_sys::update::check(&bot_sys::update::CheckOptions::default(), "3.0.0") {
+            let mut opts = bot_sys::update::CheckOptions::default();
+            // 本地签名验收使用隔离目录，不启动下载的程序，也不查询线上仓库。
+            if let Ok(base) = std::env::var("PITCH_APPLY_BASE") {
+                opts.primary_base_url = base;
+                opts.repository.clear();
+            }
+            match bot_sys::update::check(&opts, "3.0.0") {
                 bot_sys::update::Check::Available(i) => i,
                 bot_sys::update::Check::UpToDate(w) => {
                     println!("[SKIP] 已是最新，无可更新：{w}");
@@ -8056,13 +8234,16 @@ fn main() {
         );
         // 只印体积与哈希，不印完整 URL（里面可能带签名令牌）
         // 保留前两个候选：多候选回卷这件事只有两个以上候选才测得到。
-        let info = bot_sys::update::UpdateInfo {
-            published_at: None, prerelease: None, from_github: false,
-            urls: info.urls.iter().take(2).cloned().collect(),
-            ..info
-        };
+        let mut info = info;
+        if std::env::var_os("PITCH_APPLY_BASE").is_some() {
+            info.urls.truncate(1);
+            info.delta_urls.truncate(1);
+        } else {
+            info.urls.truncate(2);
+        }
         let t0 = std::time::Instant::now();
         let r = download_and_apply(&info, &fake_exe, &dir, &tx, false);
+        let exit_code = i32::from(r.is_err());
         let secs = t0.elapsed().as_secs_f64();
         drop(tx);
         let _ = printer.join();
@@ -8079,7 +8260,7 @@ fn main() {
             Err(e) => println!("[FAIL] {e}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
-        std::process::exit(0);
+        std::process::exit(exit_code);
     }
     // `--kernel-test`：走完整条内核安装链（下载 → 校验 → 解包 → 落地），但用 PITCH_KERNEL_URL
     // 指向的桩包，不下 38 MB。装到临时 data 目录，不碰用户真实内核。
@@ -8341,11 +8522,7 @@ fn main() {
             }
         }
     };
-    if updated {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = bot_sys::applier::finalize_after_update(&exe);
-        }
-    }
+
 
     // ---- 启动清理：上一版留下的孤儿 + 残留手柄接管状态 ----
     //
@@ -8418,11 +8595,18 @@ fn main() {
                 cx,
             );
             let entity = cx.new(|cx| ConsoleApp::new(window, cx));
-            spawn_ticker(cx, entity.clone());
+            let weak = entity.downgrade();
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-k", QuickSearch, None)]);
+            cx.on_action(move |_: &QuickSearch, cx: &mut App| {
+                let _ = weak.update(cx, |me, cx| me.open_search_bar(cx));
+            });
+            spawn_ticker(cx, entity.clone(), updated);
             entity
         })
         .expect("Failed to open console window");
     });
+    drop(_instance);
+    bot_sys::applier::finish_handoff();
 }
 
 /// 主动把当前 exe 内嵌的 1 号图标资源（`app.ico`）通过 `WM_SETICON` 应用到窗口大/小图标，

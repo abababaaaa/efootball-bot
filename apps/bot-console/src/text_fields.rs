@@ -27,6 +27,7 @@ use crate::ConsoleApp;
 ///
 /// 键名尽量与 `AppConfig` 的 JSON 路径一致，方便对照配置文件和正式版。
 const SPECS: &[(&str, &str)] = &[
+    ("Search", "搜索模块、功能和设置 (Ctrl+K)"),
     // 我的联赛：只打关键比赛时，跳过一场后等多久再重启游戏（秒）
     ("CnMyLeague.SkipNormalMatchDelaySeconds", ""),
     ("MyLeague.SkipNormalMatchDelaySeconds", ""),
@@ -51,7 +52,7 @@ const SPECS: &[(&str, &str)] = &[
 
 /// 纯 UI 状态（不落配置）的键。
 fn is_ui_only(key: &str) -> bool {
-    key.starts_with("Net.") || key.starts_with("Feedback.") || key == "CnGiftCode.ManualCode"
+    key == "Search" || key.starts_with("Net.") || key.starts_with("Feedback.") || key == "CnGiftCode.ManualCode"
 }
 
 /// 初始文案：能从配置读就读配置，读不到用这里的默认值。
@@ -216,11 +217,22 @@ impl TextFields {
                     InputEvent::Change => {
                         let text = state.read(cx).value().to_string();
                         if is_ui_only(k) {
+                            let has_text = !text.is_empty();
                             me.set_ui_text(k, text, cx);
+                            if k == "Search" {
+                                if has_text {
+                                    me.runs.search_open = true;
+                                }
+                                me.runs.search_index = 0;
+                                me.runs.search_scroll.scroll_to_item(0);
+                                cx.notify();
+                            }
                         } else if me.apply_text_field(k, &text, cx) {
                             // 改动过就算脏，但先不落盘（等失焦/回车）
                         }
                     }
+                    InputEvent::PressEnter { .. } if k == "Search" => me.search_enter(cx),
+                    InputEvent::Blur if k == "Search" => {}
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
                         me.persist_config(cx);
                     }

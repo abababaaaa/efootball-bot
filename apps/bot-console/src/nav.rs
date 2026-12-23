@@ -181,6 +181,14 @@ impl NavMode {
     }
 }
 
+/// 左栏内置工具入口（与国服/国际服同级显示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailTool {
+    Plan,
+    History,
+    Check,
+}
+
 /// 左栏一个按钮点了之后干什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RailTarget {
@@ -188,6 +196,8 @@ pub enum RailTarget {
     Mode(NavMode),
     /// 切服务器（挂机页专用，不换页面）。
     Region(ServerRegion),
+    /// 打开任务编排 / 执行记录 / 资源检查。
+    Tool(RailTool),
     /// 打开「窗口防卡死」工具（挂机页专用）。
     ParkTool,
 }
@@ -278,6 +288,24 @@ const GAME_RAIL: Rail = Rail {
             sub: Some("Steam PC 版"),
             icon: gpui::assets::IconName::Globe,
             target: RailTarget::Region(ServerRegion::Intl),
+        },
+        RailItem {
+            label: "任务编排",
+            sub: None,
+            icon: gpui::assets::IconName::ListOrdered,
+            target: RailTarget::Tool(RailTool::Plan),
+        },
+        RailItem {
+            label: "执行记录",
+            sub: None,
+            icon: gpui::assets::IconName::Clock,
+            target: RailTarget::Tool(RailTool::History),
+        },
+        RailItem {
+            label: "资源检查",
+            sub: None,
+            icon: gpui::assets::IconName::ShieldCheck,
+            target: RailTarget::Tool(RailTool::Check),
         },
         RailItem {
             label: "窗口防卡死",
@@ -468,10 +496,14 @@ mod tests {
     }
 
     #[test]
-    fn game_rail_is_three_items() {
+    fn game_rail_has_regions_tools_and_park() {
         let rail = rail_for(NavMode::Game);
         assert_eq!(rail.title, Some("游戏模块"));
-        assert_eq!(rail.items.len(), 3, "国服 / 国际服 / 窗口防卡死");
+        assert_eq!(
+            rail.items.len(),
+            6,
+            "国服 / 国际服 / 任务编排 / 执行记录 / 资源检查 / 窗口防卡死"
+        );
         assert!(matches!(
             rail.items[0].target,
             RailTarget::Region(ServerRegion::Cn)
@@ -480,7 +512,19 @@ mod tests {
             rail.items[1].target,
             RailTarget::Region(ServerRegion::Intl)
         ));
-        assert!(matches!(rail.items[2].target, RailTarget::ParkTool));
+        assert!(matches!(
+            rail.items[2].target,
+            RailTarget::Tool(RailTool::Plan)
+        ));
+        assert!(matches!(
+            rail.items[3].target,
+            RailTarget::Tool(RailTool::History)
+        ));
+        assert!(matches!(
+            rail.items[4].target,
+            RailTarget::Tool(RailTool::Check)
+        ));
+        assert!(matches!(rail.items[5].target, RailTarget::ParkTool));
     }
 
     #[test]

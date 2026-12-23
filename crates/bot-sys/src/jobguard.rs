@@ -297,20 +297,34 @@ mod tests {
 
     #[test]
     fn job_guard_can_be_created_and_dropped() {
-        // 只验证 API 链路通（创建 + 设置 + 自绑定）。嵌套作业在 Win8+ 允许，
-        // 所以测试进程本身已在某个作业里也不影响。
+        // 关闭自绑定作业会结束进程（甚至返回 0），必须隔离以免跳过后续更新测试。
+        const CHILD: &str = "EBOT_JOB_GUARD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "jobguard::tests::job_guard_can_be_created_and_dropped", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("guard-checked"));
+            return;
+        }
         match JobGuard::create_for_self() {
-            Ok(g) => assert_ne!(g.handle(), 0),
+            Ok(g) => {
+                assert_ne!(g.handle(), 0);
+                eprintln!("guard-checked");
+                drop(g);
+            }
             Err(e) => {
                 // CI 沙箱可能禁止建作业，这属于环境限制而不是代码错误。
                 assert!(e.contains("失败"), "错误信息要能定位：{e}");
+                eprintln!("guard-checked");
             }
         }
     }
 
     #[test]
     fn assign_zero_pid_is_rejected() {
-        let g = JobGuard::create_for_self();
+        let g = JobGuard::create_detached();
         if let Ok(g) = g {
             assert!(g.assign_pid(0).is_err());
         }

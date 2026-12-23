@@ -62,6 +62,7 @@ where
     div()
         .id(id)
         .group("ui-btn")
+        .transitions(|t| t.bg(std::time::Duration::from_millis(100)).opacity(std::time::Duration::from_millis(80)))
         .flex_shrink_0()
         .rounded(px(R_MD))
         .cursor_pointer()
@@ -515,10 +516,22 @@ pub fn switch_row_layout() -> gpui::Div {
         .min_h(px(30.))
 }
 
+/// 同行多项开关+关联控件的轻量内联组（无外框，避免卡片内“框套框”）。
 pub fn switch_group() -> gpui::Div {
-    gpui::base::h_flex().items_center().flex_shrink_0().gap(px(8.))
-        .min_h(px(36.)).px(px(8.)).py(px(3.))
-        .bg(c(SUB_BLOCK)).border_1().border_color(c(BTN_BORDER)).rounded(px(R_MD))
+    gpui::base::h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(8.))
+        .min_h(px(30.))
+}
+
+/// 同行多个 `switch_group` 之间的竖向发丝分隔线。
+pub fn switch_sep() -> gpui::Div {
+    div()
+        .w(px(1.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .bg(c(HAIRLINE))
 }
 
 /// 可折叠的模块设置卡片。
@@ -609,18 +622,31 @@ pub fn accordion_card(
             .border_color(c(if primary && expanded { BTN_BORDER_HOVER } else { BORDER_CARD })))
         .child(header);
 
-    if expanded {
-        box_el = box_el.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(px(16.))
-                .border_t_1()
-                .border_color(c(BORDER_CARD))
-                .py(px(10.))
-                .child(content),
-        );
-    }
+    box_el = box_el.child(
+        div()
+            .id(gpui::SharedString::from(format!("acc-body-{key}")))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .when(!expanded, |d| d.h(px(0.)).opacity(0.))
+            .transitions(|t| {
+                t.h(std::time::Duration::from_millis(240))
+                    .opacity(std::time::Duration::from_millis(160))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when(!flat, |d| {
+                        d.px(px(16.))
+                            .border_t_1()
+                            .border_color(c(BORDER_CARD))
+                            .py(px(10.))
+                    })
+                    .when(flat, |d| d.px(px(4.)).pt(px(6.)).pb(px(14.)))
+                    .child(content),
+            ),
+    );
 
     box_el.into_any_element()
 }
@@ -726,6 +752,7 @@ pub fn pill(on: bool) -> gpui::Div {
         .h(px(H))
         .rounded(px(H / 2.))
         .bg(track)
+        .transitions(|t| t.bg(std::time::Duration::from_millis(160)))
         .border_1()
         .border_color(if on {
             c(PILL_ON)
@@ -746,6 +773,7 @@ pub fn pill(on: bool) -> gpui::Div {
                 .absolute()
                 .top(px(PAD - 1.))
                 .left(px(if on { W - KNOB - PAD - 1. } else { PAD - 1. }))
+                .transitions(|t| t.left(std::time::Duration::from_millis(160)))
                 .size(px(KNOB))
                 .rounded(px(KNOB / 2.))
                 .bg(c(PILL_KNOB))
@@ -793,7 +821,7 @@ pub fn btn_primary(label: &'static str) -> gpui::Div {
 }
 
 /// 小号主按钮（高 28，圆角 5）。
-pub fn btn_primary_sm(label: &'static str) -> gpui::Div {
+pub fn btn_primary_sm(label: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .h(px(28.))
         .px(px(12.))
@@ -809,7 +837,7 @@ pub fn btn_primary_sm(label: &'static str) -> gpui::Div {
         .group_hover("ui-btn", |s| {
             s.bg(c(ACCENT_HOVER)).shadow(shadow_btn_hover())
         })
-        .child(label)
+        .child(label.into())
 }
 
 /// 小号描边按钮（高 27.2，圆角 5）。
@@ -1116,6 +1144,44 @@ pub fn text_input(
             .text_color(c(TEXT))
             .w_full(),
     )
+}
+
+/// 国服 / 国际服高对比度服区徽章（珊瑚红 vs 青绿，全局搜索联想 / 任务编排 / 执行记录复用）。
+pub fn region_pill(cn: bool) -> gpui::Div {
+    div()
+        .h(px(18.))
+        .px(px(6.))
+        .flex_shrink_0()
+        .rounded(px(R_FULL))
+        .border_1()
+        .bg(if cn { rgb(0x3a151e) } else { rgb(0x0c2d27) })
+        .border_color(if cn { rgb(0xa33349) } else { rgb(0x1f7360) })
+        .text_color(if cn { rgb(0xfda4af) } else { rgb(0x5eead4) })
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if cn { "国服" } else { "国际服" })
+}
+
+/// 通用类别徽章（设置 / 工具 / 页面）。
+pub fn category_pill(label: &'static str) -> gpui::Div {
+    div()
+        .h(px(18.))
+        .px(px(6.))
+        .flex_shrink_0()
+        .rounded(px(R_FULL))
+        .border_1()
+        .bg(rgb(0x162235))
+        .border_color(rgb(0x2e4c78))
+        .text_color(rgb(0x93c5fd))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(label)
 }
 
 /// 一行开关：左侧药丸，右侧标题（自带整行悬停与按压反馈）。
