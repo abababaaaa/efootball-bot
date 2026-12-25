@@ -72,6 +72,8 @@ pub struct RealIo {
     /// 本次 `pending_ocr_check` 至少要消费的 OCR 请求序号（防止发键/黑屏前的旧回包误解锁）。
     ocr_check_min_seq: u64,
     pad: Box<dyn PadBackend>,
+    /// 实际接管完成后的手柄后端描述（供 `engine_host` 更新会话启动日志，避免回退后仍打印「待连接」）。
+    pad_backend_label: String,
     pacing: HumanPacing,
     /// 按键抬起后再停多久（拟人随机化，基准见 `set_tap_gap_ms`）。
     ///
@@ -406,6 +408,7 @@ impl RealIo {
             pending_ocr_check: false,
             ocr_check_min_seq: 0,
             pad: Box::new(DryRunPad::default()),
+            pad_backend_label: "DryRun".to_string(),
             pacing,
             tap_gap_ms: 220,
             throttle: OcrThrottle::new(ocr_interval_ms, 2500),
@@ -620,6 +623,10 @@ impl RealIo {
             bot_input::YieldOutcome::Ready | bot_input::YieldOutcome::Recovered => {
                 let slot = pad.user_index();
                 self.pad = Box::new(pad);
+                self.pad_backend_label = match slot {
+                    Some(i) => format!("ViGEm（虚拟手柄，玩家 1，slot {i}）"),
+                    None => "ViGEm（虚拟手柄，玩家 1）".to_string(),
+                };
                 self.takeover_blocked = None;
                 if let Some(sink) = self.log_sink.as_mut() {
                     sink(
@@ -698,25 +705,34 @@ impl RealIo {
         match bot_input::ProxyPad::connect(target_mask) {
             Ok(pad) => {
                 let seen = pad.wait_for_proxy(PROXY_PROBE_TIMEOUT_MS);
+                let diag = pad.proxy_diag();
                 if let Some(sink) = self.log_sink.as_mut() {
                     if seen {
                         sink(
                             "Info",
-                            "手柄后端：XInputProxy（共享内存，接管玩家 1）",
+                            &format!(
+                                "手柄后端：XInputProxy（共享内存，接管玩家 1，proxyPid={}，calls={}）",
+                                diag.pid, diag.calls
+                            ),
                         );
                     } else {
                         sink(
                             "Warn",
                             &format!(
-                                "代理手柄已就绪，但游戏还没读它（等了 {}ms）——\
-                                 确认 Binaries\\Win64 里有 xinput1_3.dll，且游戏是在投放之后启动的",
-                                PROXY_PROBE_TIMEOUT_MS
+                                "代理手柄已就绪，但游戏还没读它（等了 {}ms，proxySeenMs={}，proxyPid={}，calls={}，flags=0x{:x}）——\
+                                 确认 Binaries\\Win64 代理文件为最新且游戏是在投放之后重启的",
+                                PROXY_PROBE_TIMEOUT_MS,
+                                diag.seen_ms,
+                                diag.pid,
+                                diag.calls,
+                                diag.flags
                             ),
                         );
                     }
                 }
                 if seen {
                     self.pad = Box::new(pad);
+                    self.pad_backend_label = format!("XInputProxy（PID {}）", diag.pid);
                 }
                 seen
             }
@@ -759,23 +775,34 @@ impl RealIo {
             return true;
         }
 
-        // 代理未被游戏读取：给出精确目录诊断后自动回退 ViGEmBus
+        // 代理未被游戏读取：使用 inspect_proxy 精确诊断 1_3 / 1_4 与 ini 状态后自动回退 ViGEmBus
         let p = bot_sys::gamepath::profile(intl);
         let bin_dir = bot_sys::gamepath::game_bin_dir(p);
         let diag = match bin_dir.as_deref() {
-            Some(dir) if bot_sys::proxy::has_proxy_for(dir, p.game_exe_name) => format!(
-                "代理尚未被游戏读取：{} 里已有 xinput1_3.dll，但游戏没加载它（替换 DLL 后必须重启游戏才会生效）。",
-                dir.display()
-            ),
-            Some(dir) if bot_sys::proxy::has_proxy(dir) => format!(
-                "代理配置不匹配：{} 里的 xinput_proxy.ini 与当前服务器（{}）不一致，导致游戏被判为非目标进程。请在「设置 → 手柄与输入」重新一键投放代理并重启游戏。",
-                dir.display(),
-                bot_sys::proxy::normalize_target_process(p.game_exe_name)
-            ),
-            Some(dir) => format!(
-                "代理尚未被游戏读取：{} 里缺少 xinput1_3.dll。可在「设置 → 手柄与输入 → 投放代理到游戏目录」一键投放。",
-                dir.display()
-            ),
+            Some(dir) => match bot_sys::proxy::inspect_proxy(dir, p.game_exe_name) {
+                bot_sys::proxy::ProxyStatus::Current => format!(
+                    "代理尚未被游戏读取：{} 的 xinput1_3.dll / xinput1_4.dll 与 ini 均为最新，但游戏未回写读取状态。\
+                     请排查：① 投放/更新 DLL 后是否已完全重启游戏；② Steam 该账号是否开启了 Steam Input / Overlay 接管；③ 可查看该目录下 xinput_proxy.log。",
+                    dir.display()
+                ),
+                bot_sys::proxy::ProxyStatus::Outdated => format!(
+                    "代理版本过旧：{} 里存在历史旧版 xinput1_3.dll / xinput1_4.dll。请在「设置 → 手柄与输入」重新投放并完全重启游戏。",
+                    dir.display()
+                ),
+                bot_sys::proxy::ProxyStatus::Damaged => format!(
+                    "代理文件不完整或配置不匹配：{} 的 xinput1_3.dll / xinput1_4.dll / xinput_proxy.ini 与当前服务器（{}）不一致。请在「设置 → 手柄与输入」重新一键投放并重启游戏。",
+                    dir.display(),
+                    bot_sys::proxy::normalize_target_process(p.game_exe_name)
+                ),
+                bot_sys::proxy::ProxyStatus::Unknown => format!(
+                    "代理目录存在未知第三方 xinput1_3.dll / xinput1_4.dll（无 xinput_proxy.ini）：{}。请核实后在「设置 → 手柄与输入」重新投放。",
+                    dir.display()
+                ),
+                bot_sys::proxy::ProxyStatus::Missing => format!(
+                    "代理尚未被游戏读取：{} 里缺少 xinput1_3.dll / xinput1_4.dll。可在「设置 → 手柄与输入 → 投放代理到游戏目录」一键投放。",
+                    dir.display()
+                ),
+            },
             None => "代理尚未被游戏读取（未能定位游戏的 Binaries\\Win64 目录）。".to_string(),
         };
         if let Some(sink) = self.log_sink.as_mut() {
@@ -784,10 +811,15 @@ impl RealIo {
         }
 
         if self.attach_vigem_with(exe_dir, hide_physical) {
+            self.pad_backend_label = format!("{}（代理超时回退）", self.pad_backend_label);
             if let Some(sink) = self.log_sink.as_mut() {
                 sink(
                     "Warn",
-                    "已改用 ViGEmBus 虚拟手柄接管（代理 DLL 可留待下次重启游戏后再生效）。",
+                    if hide_physical {
+                        "已改用 ViGEmBus 虚拟手柄接管（代理 DLL 可留待下次重启游戏后再生效）。"
+                    } else {
+                        "已改用 ViGEmBus 虚拟手柄接管（代理超时回退）。若游戏仍不响应按键，请检查该 Steam 账号的 Steam Input 控制器设置，或完全重启游戏后重试。"
+                    },
                 );
             }
             return true;
@@ -841,6 +873,10 @@ impl RealIo {
 
     pub fn backend_name(&self) -> &'static str {
         self.capturer.backend_name()
+    }
+
+    pub fn pad_backend_name(&self) -> &str {
+        &self.pad_backend_label
     }
 
     pub fn pad_name(&self) -> &'static str {

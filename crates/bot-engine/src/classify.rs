@@ -889,7 +889,7 @@ pub fn classify_prepared(
     // ---- 1. 难度选择页：置顶判定 ----
     // 该页覆盖在联赛主页上，画面同时含「前往比赛/赛程表」等主页词，
     // 不先判会被 LeaguePage 抢走盲按 A（实机 difficulty_2~4）。
-    if line_at(&lines, 0.15, "选择赛事等级") {
+    if line_at(&lines, 0.15, "选择赛事等级") || contains(&j, "赛事等级选项已受到限制") {
         hit!(Screen::DifficultyPage, "选择赛事等级");
     }
 
@@ -897,7 +897,7 @@ pub fn classify_prepared(
     // 国际服含「关键比赛」+「OK」；国服为「即将进行的是关键比赛 / 下一场比赛有固定的赛事等级」
     // 或居中弹窗双键「确定 + 取消」。必须先于 HasConfirm 与 MatchHub/LeaguePage 兜底 ——
     // 否则国服弹窗会落入 HasConfirm 被通用弹窗探针抢先连按 A，导致 CnMyLeague::key_match_ladder 永不触发。
-    if contains_any(&j, &["关键比赛", "重要比赛"]) {
+    if !is_difficulty_choice(&j, &ws, &lines) && contains_any(&j, &["关键比赛", "重要比赛"]) {
         let cn_body = contains_any(&j, &["即将进行的是关键比赛", "下一场比赛有固定的赛事等级"]);
         let has_cn_confirm = ws.iter().any(|w| {
             w.y > 0.30 && w.y < 0.92 && w.x > 0.10 && w.x < 0.90 && w.norm.contains("确定")
@@ -2990,5 +2990,28 @@ mod tests {
             Thresholds::default(),
         );
         assert_eq!(res.screen, Screen::MatchHub, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn restricted_key_match_difficulty_is_not_key_match_dialog() {
+        let res = classify(
+            &ocr(vec![
+                w("选择赛事等级", 0.18, 0.18),
+                w("即将进行的是关键比赛", 0.30, 0.24),
+                w("你的赛事等级选项已受到限制", 0.30, 0.28),
+                w("超级球星", 0.14, 0.42),
+                w("传奇", 0.14, 0.52),
+                w("取消", 0.40, 0.90),
+                w("确认", 0.60, 0.90),
+            ]),
+            &ProbeInput::default(),
+            DetCounts::default(),
+            ClassifyContext {
+                cn: true,
+                ..Default::default()
+            },
+            Thresholds::default(),
+        );
+        assert_eq!(res.screen, Screen::DifficultyPage, "evidence={}", res.evidence);
     }
 }

@@ -88,11 +88,12 @@ pub fn is_cn_myleague_home(ocr: &OcrResult) -> bool {
             || ocr.contains("我的联赛积分"))
 }
 
-/// 当前帧是否属于本模块的难度选择页（兼容 OCR 拆词「选择」「赛事等级」）。
+/// 当前帧是否属于本模块的难度选择页（兼容 OCR 拆词「选择」「赛事等级」及关键比赛受限难度页）。
 pub fn is_difficulty_page(ctx: &ModuleContext<'_>) -> bool {
     ctx.screen == Screen::DifficultyPage
         || ctx.ocr.joined_contains("选择赛事等级")
         || ctx.ocr.joined_contains("选择比赛难度")
+        || ctx.ocr.joined_contains("赛事等级选项已受到限制")
 }
 
 /// 画面背景/正文是否包含国服「我的联赛」专属证据（用于区分半透明难度页与周活动残留难度页）。
@@ -178,6 +179,15 @@ pub fn is_cn_home(ocr: &OcrResult) -> bool {
 /// 我的联赛积分和经验值。」；按钮是「确定 / 取消」。主页与赛程表从不出现这两句，
 /// 固定文案即可安全区分；整句漏读时用「关键比赛 + 中部有确定/取消 按钮词」兜底。
 pub fn is_key_match_popup(ocr: &OcrResult) -> bool {
+    if ocr.joined_contains_any(&[
+        "选择赛事等级",
+        "选择比赛难度",
+        "你的赛事等级选项已受到限制",
+        "赛事等级选项已受到限制",
+    ]) || detect_difficulty_options(ocr).len() >= 2
+    {
+        return false;
+    }
     if !ocr.joined_contains("关键比赛") && !ocr.joined_contains("重要比赛") {
         return false;
     }
@@ -682,6 +692,7 @@ impl CnMyLeague {
         self.phase = CnMlPhase::Difficulty;
         if streak < 1 {
             self.diff_attempts = 0;
+        self.diff_round = 0;
             self.diff_round = 0;
             return self.wait(800);
         }
@@ -689,6 +700,7 @@ impl CnMyLeague {
         if self.diff_attempts > MAX_LEGACY_DIFF_ATTEMPTS {
             self.warn("难度页多次确认未生效，B 返回主页重走「前往比赛」");
             self.diff_attempts = 0;
+        self.diff_round = 0;
             return self.begin_one(ActionKind::Back, BACK_WAIT_MS);
         }
         if respect_game_difficulty(self.next_match_is_key, ctx.ocr) {
@@ -728,11 +740,13 @@ impl CnMyLeague {
     fn modern_difficulty(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
         self.phase = CnMlPhase::Difficulty;
         let wanted = ctx.config.difficulty.clone();
-        if let Some(checked) = detect_checked_difficulty(ctx.frame, ctx.ocr) {
-            if checked != wanted {
-                self.warn(format!(
-                    "注意：蓝勾在「{checked}」而配置要「{wanted}」—— 新式难度页列表按确认不改选，按当前勾选确认"
-                ));
+        if !respect_game_difficulty(self.next_match_is_key, ctx.ocr) {
+            if let Some(checked) = detect_checked_difficulty(ctx.frame, ctx.ocr) {
+                if checked != wanted {
+                    self.warn(format!(
+                        "注意：蓝勾在「{checked}」而配置要「{wanted}」—— 新式难度页列表按确认不改选，按当前勾选确认"
+                    ));
+                }
             }
         }
         self.diff_round += 1;
@@ -865,7 +879,8 @@ impl Scenario for CnMyLeague {
             return StepOutcome::Done(reason);
         }
 
-        let key_popup = ctx.screen == Screen::KeyMatchDialog || is_key_match_popup(ctx.ocr);
+        let key_popup = !is_difficulty_page(ctx)
+            && (ctx.screen == Screen::KeyMatchDialog || is_key_match_popup(ctx.ocr));
         let navigating = self.phase == CnMlPhase::Navigating;
         if self.queue_screen != ctx.screen || ctx.screen.is_in_match_like()
             || matches!(ctx.screen, Screen::FullTime | Screen::CnMatchPause)
@@ -977,6 +992,7 @@ impl Scenario for CnMyLeague {
         }
         // 已进入比赛流程（难度页 / 起始页 / 比赛 / 终场）= 弹窗这一关过去了：阶梯清零。
         let in_launch_chain = ctx.screen == Screen::FullTime
+            || ctx.screen == Screen::InMatch
             || is_difficulty_page(ctx)
             || ctx.ocr.contains("开始比赛")
             || ctx.ocr.contains("開始比賽");
@@ -1014,6 +1030,7 @@ impl Scenario for CnMyLeague {
             return self.legacy_difficulty(ctx, ctx.streak);
         }
         self.diff_attempts = 0;
+        self.diff_round = 0;
 
         // ---- ③ 其他模块残留页：B 退回主页 ----
         if let Some(what) = self.residual_name(ctx) {
@@ -1567,5 +1584,81 @@ mod tests {
             m.step(&ctx(&o, Screen::DifficultyPage)),
             StepOutcome::Act(ActionKind::Back)
         );
+    }
+
+    #[test]
+    fn restricted_difficulty_page_is_not_key_match_popup() {
+        let popup = ocr(vec![
+            word("即将进行的是关键比赛", 0.50, 0.42),
+            word("确定", 0.50, 0.59),
+            word("取消", 0.50, 0.68),
+        ]);
+        let restricted = ocr(vec![
+            word("选择赛事等级", 0.18, 0.11),
+            word("即将进行的是关键比赛", 0.28, 0.22),
+            word("你的赛事等级选项已受到限制", 0.28, 0.27),
+            word("超级球星", 0.14, 0.42),
+            word("传奇", 0.14, 0.52),
+            word("取消", 0.40, 0.90),
+            word("确认", 0.60, 0.90),
+        ]);
+        assert!(is_key_match_popup(&popup));
+        assert!(!is_key_match_popup(&restricted));
+
+        let mut m = CnMyLeague::new();
+        assert_eq!(m.step(&ctx(&popup, Screen::KeyMatchDialog)), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m.key_match_rounds(), 1);
+        m.queue.clear();
+        m.cooldown = 0;
+
+        // 即使上游误传 KeyMatchDialog，受限难度页也必须走难度页而非弹窗第 ② 轮
+        assert_eq!(m.step(&ctx(&restricted, Screen::KeyMatchDialog)), StepOutcome::Act(ActionKind::Next));
+        assert_eq!(m.phase(), CnMlPhase::Difficulty);
+        assert_eq!(m.key_match_rounds(), 0);
+    }
+
+    #[test]
+    fn key_match_rounds_survive_b_back_to_league_home() {
+        let popup = ocr(vec![
+            word("即将进行的是关键比赛", 0.50, 0.42),
+            word("确定", 0.50, 0.59),
+            word("取消", 0.50, 0.68),
+        ]);
+        let home = ocr(vec![word("前往比赛", 0.14, 0.25), word("赛程表", 0.14, 0.48)]);
+        let mut m = CnMyLeague::new();
+        for _ in 0..7 {
+            m.queue.clear();
+            m.cooldown = 0;
+            let _ = m.step(&ctx(&popup, Screen::KeyMatchDialog));
+        }
+        assert_eq!(m.key_match_rounds(), 7);
+        m.queue.clear();
+        m.cooldown = 0;
+        let _ = m.step(&ctx(&home, Screen::LeaguePage));
+        assert_eq!(m.key_match_rounds(), 7, "回主页重试不得清零弹窗轮次，避免第 ⑦/⑧ 轮死循环");
+    }
+
+    #[test]
+    fn modern_difficulty_resets_round_after_leaving_page() {
+        let diff = ocr(vec![
+            word("选择赛事等级", 0.18, 0.11),
+            word("新手", 0.14, 0.30),
+            word("传奇", 0.14, 0.52),
+            word("取消", 0.40, 0.90),
+            word("确认", 0.60, 0.90),
+        ]);
+        let home = ocr(vec![word("前往比赛", 0.14, 0.25), word("赛程表", 0.14, 0.48)]);
+        let mut m = CnMyLeague::new();
+        m.seen_league_home = true;
+        for _ in 0..5 {
+            m.queue.clear();
+            m.cooldown = 0;
+            let _ = m.step(&ctx(&diff, Screen::DifficultyPage));
+        }
+        assert!(m.diff_round >= 5);
+        m.queue.clear();
+        m.cooldown = 0;
+        let _ = m.step(&ctx(&home, Screen::LeaguePage));
+        assert_eq!(m.diff_round, 0);
     }
 }

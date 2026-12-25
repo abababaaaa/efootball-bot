@@ -82,6 +82,44 @@ fn find_exchange_points_word(ocr: &OcrResult) -> Option<(f64, f64)> {
     best.map(|w| (w.x, w.y))
 }
 
+/// 在「我的联赛积分」页定位「我的联赛物品」卡片（优先原始词，绝不点击合并了「租借球员」的长行）。
+fn find_my_league_items_word(ocr: &OcrResult) -> Option<(f64, f64)> {
+    let mut raw_best: Option<&bot_vision::OcrWord> = None;
+    for w in &ocr.words {
+        if !(0.20..=0.92).contains(&w.x) || !(0.20..=0.85).contains(&w.y) {
+            continue;
+        }
+        let norm = w.norm();
+        if norm.contains("我的联赛物品") && !norm.contains("租借球员") {
+            if raw_best.is_none_or(|b| w.text.chars().count() < b.text.chars().count()) {
+                raw_best = Some(w);
+            }
+        }
+    }
+    if let Some(w) = raw_best {
+        return Some((w.x, w.y));
+    }
+    let mut merged_best: Option<bot_vision::OcrWord> = None;
+    for w in ocr.merged_words() {
+        if !(0.20..=0.92).contains(&w.x) || !(0.20..=0.85).contains(&w.y) {
+            continue;
+        }
+        let norm = w.norm();
+        if norm.contains("我的联赛物品")
+            && !norm.contains("租借球员")
+            && w.text.chars().count() <= 10
+        {
+            if merged_best
+                .as_ref()
+                .is_none_or(|b| w.text.chars().count() < b.text.chars().count())
+            {
+                merged_best = Some(w);
+            }
+        }
+    }
+    merged_best.map(|w| (w.x, w.y))
+}
+
 /// 经验加成核验失败时阻止开赛，其他道具沿用原有重试上限。
 const MAX_VERIFY_RETRIES: u32 = 3;
 /// 面板切换最多试几次（正式版 `++_navAttempts > 3`）。
@@ -147,8 +185,12 @@ pub struct ItemPurchase {
     item_scan_steps: u32,
     item_stall_rounds: u32,
     item_last_rows: Option<String>,
-    /// 国服模式：进入「兑换积分」优先 OCR 定位后台点击，找不到或失败时回退原 16 键盲归位。
+    /// 国服模式：进入「兑换积分」与「我的联赛物品」优先 OCR 定位后台点击，找不到或失败时回退手柄导航。
     cn_click_nav: bool,
+    /// 进入物品页阶段是否已经消费过一次额外 OCR 点击重试（仅实际点击时消耗，不影响手柄重试次数）。
+    items_click_retry_used: bool,
+    /// 最近一次购买流程退出的精确原因（避免导航失败被误报成「经验加成核验失败」）。
+    last_exit_reason: Option<String>,
 }
 
 impl ItemPurchase {
@@ -178,6 +220,8 @@ impl ItemPurchase {
             item_stall_rounds: 0,
             item_last_rows: None,
             cn_click_nav: false,
+            items_click_retry_used: false,
+            last_exit_reason: None,
         }
     }
 
@@ -238,12 +282,14 @@ impl ItemPurchase {
         self.insufficient_points = false;
         self.phase = PurchasePhase::Idle;
         self.nav_attempts = 0;
+        self.items_click_retry_used = false;
         self.queue.clear();
         self.cooldown = 0;
         self.item_row = 0;
         self.item_scan_steps = 0;
         self.item_stall_rounds = 0;
         self.item_last_rows = None;
+        self.last_exit_reason = None;
     }
 
     pub fn reset(&mut self) {
@@ -307,10 +353,18 @@ impl ItemPurchase {
     /// 放弃本阶段（正式版 `ResetPhase`）。
     fn reset_phase(&mut self, reason: &str) {
         self.verify_retries = self.verify_retries.saturating_add(1);
+        self.last_exit_reason = Some(match reason {
+            "进入物品页失败" => "无法进入我的联赛物品页，请检查控制器或界面响应".to_string(),
+            "兑换积分导航失败" | "兑换积分导航失败（意外界面）" => {
+                "无法进入联赛积分页，请检查游戏界面".to_string()
+            }
+            _ => "经验加成核验失败，已暂停开赛，请检查物品和积分".to_string(),
+        });
         self.warn(format!("购买流程退出：{reason}"));
         self.phase = PurchasePhase::Idle;
         self.insufficient_points = false;
         self.nav_attempts = 0;
+        self.items_click_retry_used = false;
         self.item_scan_steps = 0;
         self.item_stall_rounds = 0;
         self.item_last_rows = None;
@@ -366,7 +420,11 @@ impl ItemPurchase {
         }
         if !self.satisfied && self.verify_retries >= MAX_VERIFY_RETRIES
             && self.targets.iter().any(|t| t.kind == items::ItemKind::ExpBoost) {
-            return Some(StepOutcome::Error("经验加成核验失败，已暂停开赛，请检查物品和积分".into()));
+            let msg = self
+                .last_exit_reason
+                .as_deref()
+                .unwrap_or("经验加成核验失败，已暂停开赛，请检查物品和积分");
+            return Some(StepOutcome::Error(msg.to_string()));
         }
         if self.targets.is_empty() || self.satisfied {
             return None;
@@ -434,7 +492,9 @@ impl ItemPurchase {
             PurchasePhase::GoingPoints => {
                 self.step_going_points(screen, ocr, frame, points_page, item_list, league_home)
             }
-            PurchasePhase::GoingItems => self.step_going_items(screen, points_page, item_list),
+            PurchasePhase::GoingItems => {
+                self.step_going_items(screen, ocr, points_page, item_list)
+            }
             PurchasePhase::Buying => self.step_buying(screen, ocr, frame, points_page, item_list),
             PurchasePhase::Returning => {
                 self.step_returning(screen, points_page, item_list, league_home)
@@ -553,6 +613,25 @@ impl ItemPurchase {
         self.begin_one(ActionKind::RsLeft, 1200)
     }
 
+    fn enter_items_from_points(&mut self, ocr: &OcrResult, log_msg: &str) -> StepOutcome {
+        if self.cn_click_nav {
+            if let Some((nx, ny)) = find_my_league_items_word(ocr) {
+                self.info(format!("{log_msg}（后台点击 {nx:.3},{ny:.3}）"));
+                self.effects.push(SideEffect::Click {
+                    x: nx,
+                    y: ny,
+                    hold_ms: 70,
+                    foreground: false,
+                });
+                self.cooldown = frames(2500);
+                return StepOutcome::Wait;
+            }
+        }
+        self.info(log_msg);
+        // 两个选项：租借球员（左）| 我的联赛物品（右）。
+        self.begin(&[ActionKind::Right, ActionKind::Confirm], 2500)
+    }
+
     fn step_going_points(
         &mut self,
         screen: Screen,
@@ -566,9 +645,8 @@ impl ItemPurchase {
         if points_page {
             self.phase = PurchasePhase::GoingItems;
             self.nav_attempts = 0;
-            self.info("积分页：进入「我的联赛物品」");
-            // 两个选项：租借球员（左）| 我的联赛物品（右）。
-            return Some(self.begin(&[ActionKind::Right, ActionKind::Confirm], 2500));
+            self.items_click_retry_used = false;
+            return Some(self.enter_items_from_points(ocr, "积分页：进入「我的联赛物品」"));
         }
         if league_home || ocr.contains("下个赛季") {
             self.nav_attempts = self.nav_attempts.saturating_add(1);
@@ -681,6 +759,7 @@ impl ItemPurchase {
     fn step_going_items(
         &mut self,
         screen: Screen,
+        ocr: &OcrResult,
         points_page: bool,
         item_list: bool,
     ) -> Option<StepOutcome> {
@@ -688,6 +767,7 @@ impl ItemPurchase {
         if item_list {
             self.phase = PurchasePhase::Buying;
             self.nav_attempts = 0;
+            self.last_exit_reason = None;
             // 同步标定 `item_row = 1`，避免进入 `step_buying` 后再重复发一轮上移归位。
             self.item_row = 1;
             self.item_scan_steps = 0;
@@ -698,6 +778,22 @@ impl ItemPurchase {
             return Some(self.begin(&Self::rep(ActionKind::Up, 6), 1200));
         }
         if points_page {
+            if self.cn_click_nav && self.nav_attempts == 0 && !self.items_click_retry_used {
+                if let Some((nx, ny)) = find_my_league_items_word(ocr) {
+                    self.items_click_retry_used = true;
+                    self.warn(format!(
+                        "重试进入我的联赛物品（后台点击 {nx:.3},{ny:.3}）"
+                    ));
+                    self.effects.push(SideEffect::Click {
+                        x: nx,
+                        y: ny,
+                        hold_ms: 70,
+                        foreground: false,
+                    });
+                    self.cooldown = frames(2500);
+                    return Some(StepOutcome::Wait);
+                }
+            }
             self.nav_attempts = self.nav_attempts.saturating_add(1);
             if self.nav_attempts <= MAX_ITEMS_NAV_ATTEMPTS {
                 let n = self.nav_attempts;
@@ -750,8 +846,8 @@ impl ItemPurchase {
                 if self.next_target().is_some() && !self.insufficient_points {
                     self.phase = PurchasePhase::GoingItems;
                     self.nav_attempts = 0;
-                    self.info("购买途中回到积分页，重新进入「我的联赛物品」");
-                    return Some(self.begin(&[ActionKind::Right, ActionKind::Confirm], 2500));
+                    self.items_click_retry_used = false;
+                    return Some(self.enter_items_from_points(ocr, "购买途中回到积分页，重新进入「我的联赛物品」"));
                 }
                 self.phase = PurchasePhase::Returning;
                 self.nav_attempts = 0;
@@ -1608,5 +1704,85 @@ mod tests {
                 Some(StepOutcome::Act(expected))
             );
         }
+    }
+
+    #[test]
+    fn find_my_league_items_word_rejects_merged_rent_player_row() {
+        let separate = ocr(vec![
+            word("我的联赛积分", 0.14, 0.10),
+            word("租借球员", 0.20, 0.45),
+            word("我的联赛物品", 0.56, 0.45),
+        ]);
+        assert_eq!(find_my_league_items_word(&separate), Some((0.56, 0.45)));
+
+        let merged_only = ocr(vec![word("租借球员我的联赛物品", 0.38, 0.45)]);
+        assert_eq!(find_my_league_items_word(&merged_only), None);
+
+        let split = ocr(vec![
+            word("我的联赛", 0.52, 0.45),
+            word("物品", 0.60, 0.45),
+        ]);
+        let hit = find_my_league_items_word(&split);
+        assert!(hit.is_some(), "拆词的「我的联赛」+「物品」应可定位");
+    }
+
+    #[test]
+    fn cn_points_page_clicks_my_league_items_before_gamepad_fallback() {
+        let pts = ocr(vec![
+            word("我的联赛积分", 0.14, 0.10),
+            word("租借球员", 0.20, 0.45),
+            word("我的联赛物品", 0.56, 0.45),
+        ]);
+        let mut b = buyer_exp4x().with_cn_click_nav(true);
+        b.phase = PurchasePhase::GoingPoints;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Wait));
+        let fx1 = b.take_effects();
+        assert!(fx1.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, foreground: false, .. }
+            if (*x - 0.56).abs() < 1e-6 && (*y - 0.45).abs() < 1e-6
+        )));
+
+        // 第 1 次重试再次后台点击，之后依次回退 Right / Right+Right / Confirm
+        b.cooldown = 0;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Wait));
+        b.cooldown = 0;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Act(ActionKind::Right)));
+        b.queue.clear();
+        b.cooldown = 0;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Act(ActionKind::Right)));
+        b.queue.clear();
+        b.cooldown = 0;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Act(ActionKind::Confirm)));
+        b.queue.clear();
+        b.cooldown = 0;
+        // 超过重试上限后记录精确导航失败原因
+        b.verify_retries = MAX_VERIFY_RETRIES - 1;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Wait));
+        let err = b.step(Screen::PointsPage, &pts, None);
+        assert!(
+            matches!(err, Some(StepOutcome::Error(ref s)) if s.contains("无法进入我的联赛物品页")),
+            "err={err:?}"
+        );
+    }
+
+    #[test]
+    fn cn_buying_falling_back_to_points_page_clicks_items_word() {
+        let pts = ocr(vec![
+            word("我的联赛积分", 0.14, 0.10),
+            word("租借球员", 0.20, 0.45),
+            word("我的联赛物品", 0.56, 0.45),
+        ]);
+        let mut b = buyer_exp4x().with_cn_click_nav(true);
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        assert_eq!(b.step(Screen::PointsPage, &pts, None), Some(StepOutcome::Wait));
+        assert_eq!(b.phase(), PurchasePhase::GoingItems);
+        let fx = b.take_effects();
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            SideEffect::Click { x, y, foreground: false, .. }
+            if (*x - 0.56).abs() < 1e-6 && (*y - 0.45).abs() < 1e-6
+        )));
     }
 }

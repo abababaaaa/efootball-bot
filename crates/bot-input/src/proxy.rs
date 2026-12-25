@@ -62,6 +62,18 @@ const OFF_LY: usize = 46;
 const OFF_RX: usize = 48;
 const OFF_RY: usize = 50;
 const OFF_PROXY_SEEN: usize = 52;
+const OFF_PROXY_PID: usize = 60;
+const OFF_PROXY_CALLS: usize = 64;
+const OFF_PROXY_FLAGS: usize = 68;
+
+/// 代理回写诊断快照（只读，供超时日志排查）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyDiag {
+    pub seen_ms: i64,
+    pub pid: u32,
+    pub calls: u32,
+    pub flags: u32,
+}
 
 /// `PAD_FLAG_ACTIVE`：接管开关。
 pub const FLAG_ACTIVE: u32 = 0x0001;
@@ -232,6 +244,9 @@ pub struct ProxyPad {
     stop: Arc<AtomicBool>,
     /// 心跳线程句柄（Drop 时 join，保证不会在映射释放后还写内存）。
     beat: Option<thread::JoinHandle<()>>,
+    /// 本次 `connect` 置 ACTIVE 前的 `GetTickCount64()` 与代理回写快照，用于排除上一会话同刻度残留。
+    connect_ms: u64,
+    connect_diag: ProxyDiag,
     connected: bool,
 }
 
@@ -264,6 +279,8 @@ impl ProxyPad {
             seq: 0,
             stop: Arc::new(AtomicBool::new(false)),
             beat: None,
+            connect_ms: 0,
+            connect_diag: ProxyDiag::default(),
             connected: false,
         };
 
@@ -295,6 +312,8 @@ impl ProxyPad {
             })
             .map_err(|e| format!("启动心跳线程失败：{e}"))?);
 
+        pad.connect_diag = pad.proxy_diag();
+        pad.connect_ms = now_ms();
         pad.set_active(true, false);
         pad.connected = true;
         Ok(pad)
@@ -357,25 +376,55 @@ impl ProxyPad {
         self.write_u32(OFF_FLAGS, f);
     }
 
+    /// 读取共享内存中代理侧回写的诊断字段（未对齐 `i64` 走 `read_unaligned`）。
+    pub fn proxy_diag(&self) -> ProxyDiag {
+        unsafe {
+            ProxyDiag {
+                seen_ms: read_i64_unaligned(self.map.base.add(OFF_PROXY_SEEN)),
+                pid: std::ptr::read_volatile(self.map.base.add(OFF_PROXY_PID) as *const u32),
+                calls: std::ptr::read_volatile(self.map.base.add(OFF_PROXY_CALLS) as *const u32),
+                flags: std::ptr::read_volatile(self.map.base.add(OFF_PROXY_FLAGS) as *const u32),
+            }
+        }
+    }
+
+    /// 判断 `seen_ms` 是否既不早于 `min_ms`、也不晚于 `now`（排除未来时间戳），且在 `within_ms` 窗口内新鲜。
+    fn seen_fresh_since(seen_ms: i64, min_ms: u64, now: u64, within_ms: u64) -> bool {
+        if seen_ms <= 0 {
+            return false;
+        }
+        let seen = seen_ms as u64;
+        seen >= min_ms && seen <= now && now - seen <= within_ms
+    }
+
+    fn seen_updated_since(diag: ProxyDiag, prev: ProxyDiag, min_ms: u64, now: u64, within_ms: u64) -> bool {
+        (diag.seen_ms != prev.seen_ms || diag.calls != prev.calls)
+            && Self::seen_fresh_since(diag.seen_ms, min_ms, now, within_ms)
+    }
+
     /// 代理是否真的在读我们的状态（`proxySeenMs` 新鲜即视为加载成功）。
     ///
     /// 返回 false 通常意味着：DLL 没投进游戏目录、被 Steam 文件校验覆盖、
     /// 或游戏启动得比投放早（DLL 已加载成旧版本）。
     pub fn proxy_seen(&self, within_ms: u64) -> bool {
-        let seen = unsafe { read_i64_unaligned(self.map.base.add(OFF_PROXY_SEEN)) };
-        seen > 0 && now_ms().saturating_sub(seen as u64) <= within_ms
+        Self::seen_fresh_since(self.proxy_diag().seen_ms, 0, now_ms(), within_ms)
     }
 
-    /// 等游戏真的读一次我们的状态。超时返回 false（调用方应给出「DLL 没生效」提示）。
+    /// 代理是否在 `min_ms` 之后（本次连接建立后）真的回写过新鲜心跳。
+    pub fn proxy_seen_since(&self, min_ms: u64, within_ms: u64) -> bool {
+        Self::seen_fresh_since(self.proxy_diag().seen_ms, min_ms, now_ms(), within_ms)
+    }
+
+    /// 等游戏真的在本次连接后新回写一次状态。超时返回 false。
     pub fn wait_for_proxy(&self, timeout_ms: u64) -> bool {
         let deadline = now_ms() + timeout_ms;
         while now_ms() < deadline {
-            if self.proxy_seen(3000) {
+            if Self::seen_updated_since(self.proxy_diag(), self.connect_diag, self.connect_ms, now_ms(), 3000) {
                 return true;
             }
             thread::sleep(Duration::from_millis(100));
         }
-        self.proxy_seen(3000)
+        Self::seen_updated_since(self.proxy_diag(), self.connect_diag, self.connect_ms, now_ms(), 3000)
     }
 
     /// 松开全部键与摇杆（不动 ACTIVE 位）。
@@ -608,5 +657,23 @@ mod tests {
     fn default_name_is_local_session_scoped() {
         // Local\ 前缀是刻意的：跨会话共享会让另一个用户的游戏也读到我们的键。
         assert!(DEFAULT_SHM_NAME.starts_with("Local\\"));
+    }
+
+    #[test]
+    fn seen_fresh_since_rejects_stale_previous_session_timestamp() {
+        assert!(!ProxyPad::seen_fresh_since(0, 1000, 1200, 3000));
+        assert!(!ProxyPad::seen_fresh_since(999, 1000, 1200, 3000));
+        assert!(!ProxyPad::seen_fresh_since(1201, 1000, 1200, 3000)); // 未来时间戳
+        assert!(ProxyPad::seen_fresh_since(1000, 1000, 1200, 3000));
+        assert!(ProxyPad::seen_fresh_since(1100, 1000, 4100, 3000));
+        assert!(!ProxyPad::seen_fresh_since(1100, 1000, 4101, 3000));
+
+        // 同一 GetTickCount64 刻度下，若 seen_ms 与 calls 均未变化则仍判为旧会话残留
+        let prev = ProxyDiag { seen_ms: 1000, pid: 10, calls: 42, flags: 1 };
+        assert!(!ProxyPad::seen_updated_since(prev, prev, 1000, 1000, 3000));
+        let updated_calls = ProxyDiag { seen_ms: 1000, pid: 10, calls: 43, flags: 1 };
+        assert!(ProxyPad::seen_updated_since(updated_calls, prev, 1000, 1000, 3000));
+        let updated_seen = ProxyDiag { seen_ms: 1005, pid: 10, calls: 42, flags: 1 };
+        assert!(ProxyPad::seen_updated_since(updated_seen, prev, 1000, 1010, 3000));
     }
 }

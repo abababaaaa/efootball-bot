@@ -195,7 +195,7 @@ impl LocalEngine {
                 };
                 alive.store(true, std::sync::atomic::Ordering::SeqCst);
 
-                let engine_cfg = EngineConfig {
+                let mut engine_cfg = EngineConfig {
                     ocr_interval_ms: io.ocr_interval_ms,
                     ocr_interval_in_match_ms: 2500,
                     page_timeout_s: io.page_timeout_s,
@@ -291,6 +291,7 @@ impl LocalEngine {
                                         );
                                     }
                                 }
+                                engine_cfg.pad_backend = rio.pad_backend_name().to_string();
                             }
 
                             // 手柄接管受阻（如真实手柄死占 slot0，或代理未生效且 ViGEm 亦不可用）：

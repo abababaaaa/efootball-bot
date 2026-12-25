@@ -225,6 +225,16 @@ pub fn collect(
             Some(e) => report.push_str(&format!("  game exe       = {}\n", e.display())),
             None => report.push_str("  game exe       = 未定位\n"),
         }
+        if let Some(bin_dir) = crate::gamepath::game_bin_dir(p) {
+            let tag = if p.label.contains("国服") { "cn" } else { "intl" };
+            report.push_str(&collect_proxy_diag(
+                &bin_dir,
+                p.game_exe_name,
+                tag,
+                &dir.join("proxy_logs").join(tag),
+                &mut warnings,
+            ));
+        }
     }
     report.push_str("[steam libraries]\n");
     let libs = crate::gamepath::steam_libraries();
@@ -547,6 +557,141 @@ fn screen_dpi() -> i32 {
     }
 }
 
+/// 采集游戏目录的代理 DLL 状态、脱敏 INI 与有上限的 `xinput_proxy.log` 末尾。
+const PROXY_LOG_TAIL_BYTES: usize = 512 * 1024;
+
+fn sha256_prefix(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let hex = format!("{:x}", Sha256::digest(&bytes));
+    Some(hex.chars().take(16).collect())
+}
+
+fn sanitize_proxy_ini(raw: &str) -> String {
+    let mut out = String::from("[proxy]\n");
+    let mut in_proxy = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_proxy = trimmed[1..trimmed.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("proxy");
+            continue;
+        }
+        if !in_proxy {
+            continue;
+        }
+        let Some((k, raw_v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = raw_v
+            .split([';', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let valid_pair = match k.to_ascii_lowercase().as_str() {
+            "targetprocess" => {
+                !v.is_empty()
+                    && v.len() <= 128
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._- ,".contains(&b))
+            }
+            "targetid" | "heartbeattimeoutms" => {
+                !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit())
+            }
+            "enable" | "log" | "counterhook" | "callerscope" => matches!(v, "0" | "1"),
+            "sharedname" => {
+                !v.is_empty()
+                    && v.len() <= 128
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"\\._-".contains(&b))
+            }
+            _ => false,
+        };
+        if valid_pair {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+    }
+    out
+}
+
+fn copy_file_tail(src: &Path, dst: &Path, max_bytes: usize) -> std::io::Result<(usize, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(src)?;
+    let len = f.metadata()?.len();
+    let truncated = len > max_bytes as u64;
+    if truncated {
+        f.seek(SeekFrom::Start(len - max_bytes as u64))?;
+    }
+    let mut buf = Vec::with_capacity((len.min(max_bytes as u64)) as usize);
+    f.take(max_bytes as u64).read_to_end(&mut buf)?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dst, &buf)?;
+    Ok((buf.len(), truncated))
+}
+
+fn collect_proxy_diag(
+    bin_dir: &Path,
+    expected_exe: &str,
+    tag: &str,
+    out_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> String {
+    let mut out = String::new();
+    let status = crate::proxy::inspect_proxy(bin_dir, expected_exe);
+    out.push_str(&format!("  proxy status   = {status:?}\n"));
+    for name in [
+        "xinput1_3.dll",
+        "xinput1_3.dll.bak",
+        "xinput1_3.dll.old",
+        "xinput1_4.dll",
+        "xinput1_4.dll.bak",
+        "xinput1_4.dll.old",
+        "xinput_proxy.ini",
+        "xinput_proxy.log",
+    ] {
+        let f = bin_dir.join(name);
+        if let Ok(m) = std::fs::metadata(&f) {
+            if name.ends_with(".dll") || name.ends_with(".bak") || name.ends_with(".old") {
+                let h = sha256_prefix(&f).unwrap_or_else(|| "read-err".into());
+                out.push_str(&format!("  {name:<18} = {} bytes, sha256={h}...\n", m.len()));
+            } else {
+                out.push_str(&format!("  {name:<18} = {} bytes\n", m.len()));
+            }
+        }
+    }
+    let ini_path = bin_dir.join("xinput_proxy.ini");
+    if ini_path.is_file() {
+        match std::fs::read_to_string(&ini_path) {
+            Ok(raw) => {
+                let _ = std::fs::create_dir_all(out_dir);
+                let safe = sanitize_proxy_ini(&raw);
+                if let Err(e) = std::fs::write(out_dir.join("xinput_proxy.ini"), safe.as_bytes()) {
+                    warnings.push(format!("复制 {tag} xinput_proxy.ini 失败：{e}"));
+                }
+            }
+            Err(e) => warnings.push(format!("读取 {tag} xinput_proxy.ini 失败：{e}")),
+        }
+    }
+    let log_path = bin_dir.join("xinput_proxy.log");
+    if log_path.is_file() {
+        match copy_file_tail(&log_path, &out_dir.join("xinput_proxy.log"), PROXY_LOG_TAIL_BYTES) {
+            Ok((n, trunc)) => out.push_str(&format!(
+                "  proxy log copy = {n} bytes -> proxy_logs\\{tag}\\xinput_proxy.log{}\n",
+                if trunc { " (tail truncated)" } else { "" }
+            )),
+            Err(e) => warnings.push(format!("复制 {tag} xinput_proxy.log 失败：{e}")),
+        }
+    }
+    out
+}
+
 /// `%windir%\System32\drivers\<name>` 是否存在。
 fn driver_path(name: &str) -> Option<PathBuf> {
     let root = std::env::var("windir").unwrap_or_else(|_| r"C:\Windows".into());
@@ -601,6 +746,37 @@ mod tests {
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.contains("report.txt"));
         assert!(s.contains("app_logs/bot-1.yml"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_proxy_ini_keeps_only_allowlisted_keys() {
+        let raw = "[proxy]\nTargetProcess=eFootball.exe\nTargetId=1 ; inline\nSecretToken=xyz\nEnable=1 ; SecretToken=abc\n[other]\nEnable=0\n";
+        let out = sanitize_proxy_ini(raw);
+        assert!(out.contains("TargetProcess=eFootball.exe\n"));
+        assert!(out.contains("TargetId=1\n"));
+        assert!(out.contains("Enable=1\n"));
+        assert!(!out.contains("SecretToken"));
+        assert!(!out.contains("inline"));
+        assert!(!out.contains("Enable=0"));
+    }
+
+    #[test]
+    fn copy_file_tail_caps_large_files() {
+        let root = std::env::temp_dir().join(format!("diagtail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("xinput_proxy.log");
+        let dst = root.join("out.log");
+        std::fs::write(&src, b"0123456789abcdef").unwrap();
+        let (n, trunc) = copy_file_tail(&src, &dst, 6).unwrap();
+        assert_eq!(n, 6);
+        assert!(trunc);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"abcdef");
+        let (n2, trunc2) = copy_file_tail(&src, &dst, 64).unwrap();
+        assert_eq!(n2, 16);
+        assert!(!trunc2);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"0123456789abcdef");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
