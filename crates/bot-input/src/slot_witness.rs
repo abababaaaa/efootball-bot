@@ -85,7 +85,7 @@ pub struct HideReport {
 /// 编排需要的外部动作。真实现见 [`VigemSlotIo`]；测试用假实现脚本化每一步。
 pub trait SlotIo {
     /// 零副作用探测：虚拟手柄当前是否占着玩家 1。
-    fn witness(&mut self) -> WitnessResult;
+    fn witness(&mut self) -> Result<WitnessResult, String>;
     /// slot0 上有没有设备。
     fn slot0_occupied(&mut self) -> bool;
     /// 当前仍启用的物理手柄节点数。
@@ -170,42 +170,52 @@ pub fn ensure_virtual_pad_in_slot0(
 
 /// 虚拟手柄已连接。即使不允许禁用实体设备，也要验证玩家 1 归属。
 pub fn verify_connected_pad(io: &mut dyn SlotIo, allow_hide: bool) -> YieldReport {
-    let mut r = io.witness();
+    verify_slot(io, allow_hide).unwrap_or_else(|message| {
+        io.log("Error", &message);
+        YieldReport {
+            outcome: YieldOutcome::AbortAskUser,
+            message,
+            last: WitnessResult {
+                slot0_occupied: false,
+                virtual_in_slot0: false,
+                lx: 0,
+                ly: 0,
+            },
+        }
+    })
+}
+
+fn verify_slot(io: &mut dyn SlotIo, allow_hide: bool) -> Result<YieldReport, String> {
+    let mut r = io.witness()?;
     if !r.virtual_in_slot0 {
         // 上电后系统/驱动可能还在枚举新槽位，宽限 400ms 复核一次，
         // 避免因为「刚插上还没被枚举」就误判成要拆线重连。
         io.sleep(WITNESS_RECHECK_DELAY_MS);
-        r = io.witness();
+        r = io.witness()?;
     }
     let line = describe_witness(&r);
     io.log("Info", &line);
     if r.virtual_in_slot0 {
-        return YieldReport {
+        return Ok(YieldReport {
             outcome: YieldOutcome::Ready,
             message: String::new(),
             last: r,
-        };
+        });
     }
 
-    if !allow_hide {
-        return YieldReport {
+    // 无实体设备时，系统的旧槽位可能还没注销。先重插自己的目标复核一次。
+    let physical = r.slot0_occupied && io.enabled_physical_nodes() > 0;
+    if !allow_hide && physical {
+        return Ok(YieldReport {
             outcome: YieldOutcome::AbortAskUser,
-            message: format!("未能确认虚拟手柄为玩家 1，未禁用真实手柄。{line}"),
+            message: format!("玩家 1 已被占用。可在「手柄与输入」开启 ViGEm 临时禁用实体手柄，或断开占用设备。{line}"),
             last: r,
-        };
+        });
     }
 
-    // 玩家 1 不是我们：禁用真实手柄后重进虚拟手柄（重连才会重新参与槽位分配）。
-    io.log(
-        "Warn",
-        "真实手柄仍占着玩家 1，正在禁用它以便虚拟手柄抢回玩家 1（停止挂机时自动恢复）…",
-    );
-
-    // 与正式版一致：**没有启用的物理手柄就跳过禁用那一段**，直接进重连。
-    // 无脑调禁用会在「其实没有物理手柄（是别的虚拟手柄软件占着）」时
-    // 打一条误导性的「已禁用 0 个手柄节点」，把排查方向带偏。
-    let physical_before = io.enabled_physical_nodes();
-    if physical_before > 0 {
+    // 只在确认冲突且用户授权后尝试禁用。空槽重插只操作本程序的虚拟手柄。
+    if physical && allow_hide {
+        io.log("Warn", "玩家 1 仍被占用，正在尝试临时禁用实体手柄…");
         let hide = io.hide_physical();
         io.log("Info", &hide.message);
 
@@ -239,39 +249,42 @@ pub fn verify_connected_pad(io: &mut dyn SlotIo, allow_hide: bool) -> YieldRepor
     } else {
         io.log(
             "Info",
-            "没有启用的物理手柄，跳过禁用这一步，直接重连虚拟手柄抢槽",
+            "等待玩家 1 重新分配，仅重连本程序的虚拟手柄",
         );
     }
 
-    let mut r2 = reconnect_and_witness(io);
+    let mut r2 = reconnect_and_witness(io)?;
     if should_retry_empty_slot0(&r2, 0) {
         io.log(
             "Warn",
             "检测到玩家 1 实际空闲（虚拟手柄落入后序槽位），正在重新分配玩家 1…",
         );
         io.sleep(RETRY_DELAY_MS);
-        r2 = reconnect_and_witness(io);
+        r2 = reconnect_and_witness(io)?;
     }
     let line = describe_witness(&r2);
     io.log("Info", &line);
 
     if r2.virtual_in_slot0 {
         io.log("Info", "已抢回玩家 1：虚拟手柄独占游戏输入");
-        return YieldReport {
+        return Ok(YieldReport {
             outcome: YieldOutcome::Recovered,
             message: String::new(),
             last: r2,
-        };
+        });
     }
 
-    let still_physical = io.enabled_physical_nodes() > 0;
-    let message = abort_message(still_physical);
+    let message = if r2.slot0_occupied {
+        abort_message(io.enabled_physical_nodes() > 0)
+    } else {
+        "ViGEm 重连后玩家 1 仍无 XInput 回读。请检查 ViGEmBus 驱动和手柄隐藏软件。".into()
+    };
     io.log("Warn", &message);
-    YieldReport {
+    Ok(YieldReport {
         outcome: YieldOutcome::AbortAskUser,
         message,
         last: r2,
-    }
+    })
 }
 
 /// 断开重连 → 3 轮探测。
@@ -279,10 +292,8 @@ pub fn verify_connected_pad(io: &mut dyn SlotIo, allow_hide: bool) -> YieldRepor
 /// 注意顺序（正式版 `ReconnectAndWitnessAsync`）：**先断开、等卸载、等 slot0 释放，
 /// 再重连**。反过来的话新虚拟手柄会立刻占住一个槽位，`should_retry_empty_slot0`
 /// 看到的永远是「slot0 有设备」而不再重试，最终误报「玩家 1 被别的设备占着」。
-fn reconnect_and_witness(io: &mut dyn SlotIo) -> WitnessResult {
-    if let Err(e) = io.reconnect() {
-        io.log("Error", &format!("重新连接虚拟手柄失败：{e}"));
-    }
+fn reconnect_and_witness(io: &mut dyn SlotIo) -> Result<WitnessResult, String> {
+    io.reconnect().map_err(|e| format!("重新连接虚拟手柄失败：{e}"))?;
 
     let mut latest = WitnessResult {
         slot0_occupied: false,
@@ -292,12 +303,12 @@ fn reconnect_and_witness(io: &mut dyn SlotIo) -> WitnessResult {
     };
     for _ in 0..RECONNECT_PROBE_ROUNDS {
         io.sleep(RECONNECT_PROBE_DELAY_MS);
-        latest = io.witness();
+        latest = io.witness()?;
         if latest.virtual_in_slot0 {
-            return latest;
+            return Ok(latest);
         }
     }
-    latest
+    Ok(latest)
 }
 
 /// 彻底失败时给用户的话（对应 `PhysicalPadYieldPolicy.AfterDisable` 的两个分支）。
@@ -373,11 +384,11 @@ mod tests {
     }
 
     impl SlotIo for Fake {
-        fn witness(&mut self) -> WitnessResult {
+        fn witness(&mut self) -> Result<WitnessResult, String> {
             let i = self.witness_at.min(self.witness_script.len().saturating_sub(1));
             self.witness_at += 1;
             self.calls.push(format!("witness#{i}"));
-            self.witness_script[i]
+            Ok(self.witness_script[i])
         }
 
         fn slot0_occupied(&mut self) -> bool {
@@ -438,6 +449,26 @@ mod tests {
                 assert!(!report.message.is_empty());
             }
             assert!(!fake.calls.iter().any(|c| c == "hide" || c == "reconnect"));
+        }
+    }
+
+    #[test]
+    fn stale_slot_without_physical_devices_retries_even_when_hide_is_off() {
+        let mut fake = Fake::new(vec![wr(true, false)]);
+        fake.enabled_nodes = 0;
+        let report = verify_connected_pad(&mut fake, false);
+        assert_eq!(report.outcome, YieldOutcome::Recovered);
+        assert!(!fake.calls.iter().any(|c| c == "hide"));
+    }
+
+    #[test]
+    fn empty_slot_recovers_without_permission_to_disable_devices() {
+        for allow_hide in [true, false] {
+            let mut fake = Fake::new(vec![wr(false, false)]);
+            let report = verify_connected_pad(&mut fake, allow_hide);
+            assert_eq!(report.outcome, YieldOutcome::Recovered);
+            assert!(fake.calls.iter().any(|c| c == "reconnect"));
+            assert!(!fake.calls.iter().any(|c| c == "hide"));
         }
     }
 
@@ -512,13 +543,14 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_failure_is_logged_but_still_witnesses() {
+    fn reconnect_failure_preserves_driver_error() {
         let mut fake = Fake::new(vec![wr(true, false)]);
         fake.reconnect_fails = true;
         fake.witness_script = vec![wr(true, false)];
         fake.slot0_script = vec![true, true];
         let r = ensure_virtual_pad_in_slot0(&mut fake, true, false);
         assert!(fake.calls.iter().any(|c| c.starts_with("Error:重新连接虚拟手柄失败")));
+        assert!(r.message.contains("槽位已满"));
         assert_eq!(r.outcome, YieldOutcome::AbortAskUser);
     }
 
@@ -543,7 +575,7 @@ mod tests {
     fn describe_witness_prints_readback_and_expected() {
         let s = describe_witness(&wr(true, false));
         assert!(s.contains("摇杆微码读回=(0,0)"), "{s}");
-        assert!(s.contains("期望(-31000,-31000)"), "{s}");
+        assert!(s.contains("期望(-713,-713)"), "{s}");
         assert!(s.contains("玩家 1 是别的设备"), "{s}");
         assert_eq!(describe_witness(&wr(false, false)), "玩家 1 探测：空闲");
     }

@@ -101,8 +101,7 @@ impl RestoreRecord {
 ///    （Xbox 360/One 及兼容 pad 必有此段，靠路径判定，不用打开设备）
 /// 2. **PlayStation 系**：按硬件 VID/PID 白名单
 ///    （DS4 两代 / DualSense / Edge 不带 `&IG_`，走 DirectInput）
-/// 3. **蓝牙 LE 手柄**：`BTHLEDEVICE\` 且路径里含手柄厂商 VID
-///    （BLE 连接不产生经典 `HID\VID…&IG_` 集合）
+/// 3. 蓝牙 LE 设备以手柄 VID/PID 配对识别，不能只看厂商。
 ///
 /// 键盘鼠标不满足任何一条，所以不会被选中。
 pub fn is_gamepad_instance(instance_path: &str) -> bool {
@@ -123,15 +122,11 @@ pub fn is_gamepad_instance(instance_path: &str) -> bool {
         return true;
     }
 
-    // 3) 蓝牙 LE 手柄：BTHLEDEVICE 且含手柄厂商 VID
-    if up.starts_with("BTHLEDEVICE\\") {
-        // Xbox 045E / Sony 054C / Nintendo 057E / Hori 0F0D / PowerA 20D6 / 8BitDo 2DC8
-        const PAD_VIDS: [&str; 6] = [
-            "VID&02045E", "VID&02054C", "VID&02057E", "VID&020F0D", "VID&0220D6", "VID&022DC8",
-        ];
-        if PAD_VIDS.iter().any(|v| up.contains(v)) {
-            return true;
-        }
+    // Microsoft 也生产蓝牙键鼠。绝不能按 VID 整批禁用。
+    if up.starts_with("BTHLEDEVICE\\{00001812-") {
+        return ["0B22", "0B13", "0B05", "02FD"].iter().any(|pid| {
+            up.contains(&format!("VID&02045E_PID&{pid}"))
+        });
     }
 
     false
@@ -191,6 +186,46 @@ mod win {
             cur = parent;
         }
         false
+    }
+
+    /// 对已确认的实体 XInput 子集合，只上溯一级到对应的控制器驱动。
+    /// 禁用 HID 集合可能无法释放 XInput。绝不操作 USB 集线器或蓝牙适配器。
+    pub fn controller_node(node: DevNode) -> DevNode {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{
+            CM_Get_DevNode_Registry_PropertyW, CM_DRP_SERVICE,
+        };
+        let mut parent = 0;
+        if !node.instance_path.to_ascii_uppercase().contains("&IG_")
+            || unsafe { CM_Get_Parent(&mut parent, node.dev_inst, 0) }.0 != 0
+        {
+            return node;
+        }
+        let Some(id) = device_id(parent) else { return node };
+        let mut buf = [0u16; 64];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let rc = unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                parent, CM_DRP_SERVICE, None, Some(buf.as_mut_ptr().cast()), &mut size, 0,
+            )
+        };
+        if rc.0 == 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let service = String::from_utf16_lossy(&buf[..end]);
+            if super::controller_parent(&id, &service) && started(parent) && !is_virtual_bus_child(parent) {
+                return DevNode { dev_inst: parent, instance_path: id };
+            }
+        }
+        node
+    }
+
+    pub fn started(dev_inst: u32) -> bool {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{
+            CM_Get_DevNode_Status, DN_STARTED,
+        };
+        let mut status = Default::default();
+        let mut problem = Default::default();
+        let result = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev_inst, 0) };
+        result.0 == 0 && status.0 & DN_STARTED.0 != 0
     }
 
     pub fn enumerate_hid_nodes() -> Vec<DevNode> {
@@ -323,15 +358,7 @@ pub struct TakeoverResult {
 /// 第二步是安全底线：`enumerate_hid_nodes` 会返回键盘、鼠标、触摸板。
 /// 不按 `is_gamepad_instance` 过滤就禁用，会废掉用户的输入设备。
 pub fn disable_all_physical(exe_dir: &Path) -> TakeoverResult {
-    let nodes = enumerate_hid_nodes();
-
-    let pads: Vec<DevNode> = nodes
-        .into_iter()
-        // 关键：只挑手柄。这一条防止误禁键盘鼠标。
-        .filter(|n| is_gamepad_instance(&n.instance_path))
-        // 虚拟手柄（ViGEm / 合成）绝不碰，否则等于禁掉自己的手柄
-        .filter(|n| !is_virtual_bus_child(n.dev_inst))
-        .collect();
+    let pads = active_gamepads();
 
     if pads.is_empty() {
         return TakeoverResult {
@@ -343,8 +370,15 @@ pub fn disable_all_physical(exe_dir: &Path) -> TakeoverResult {
 
     // 先记录后禁用：中途崩溃也能按记录恢复
     let mut record = RestoreRecord::load(exe_dir);
+    let previous = record.paths.clone();
     record.add(pads.iter().map(|n| n.instance_path.clone()));
-    let _ = record.save(exe_dir);
+    if let Err(message) = record.save(exe_dir) {
+        return TakeoverResult {
+            disabled: Vec::new(),
+            success: false,
+            message: format!("未禁用手柄，无法保存恢复记录：{message}"),
+        };
+    }
 
     let mut disabled = Vec::new();
     for n in &pads {
@@ -353,6 +387,10 @@ pub fn disable_all_physical(exe_dir: &Path) -> TakeoverResult {
         }
     }
 
+    // 未成功禁用的节点不应在退出时被本程序开启。
+    record.paths = previous;
+    record.add(disabled.iter().cloned());
+    let _ = record.save(exe_dir);
     if disabled.is_empty() {
         TakeoverResult {
             disabled,
@@ -376,18 +414,22 @@ pub fn restore_all(exe_dir: &Path) -> (usize, String) {
     let mut record = RestoreRecord::load(exe_dir);
     let mut restored = 0usize;
 
-    for path in record.paths.iter().rev() {
+    record.paths.reverse();
+    record.paths.retain(|path| {
         if let Some(dev) = locate(path) {
             if enable_node(dev).is_ok() {
                 restored += 1;
+                return false;
             }
         }
-    }
-
-    record.paths.clear();
+        true
+    });
+    record.paths.reverse();
     let _ = record.save(exe_dir);
 
-    let msg = if restored == 0 {
+    let msg = if !record.is_empty() {
+        format!("已恢复 {restored} 个手柄节点，仍有 {} 个待恢复", record.paths.len())
+    } else if restored == 0 {
         "无需恢复（无禁用记录）".to_string()
     } else {
         format!("已恢复 {restored} 个手柄节点")
@@ -404,11 +446,35 @@ pub fn restore_all(exe_dir: &Path) -> (usize, String) {
 /// （`PadSlotWitness.cs:161`），用来区分「真实手柄还占着槽」和
 /// 「另一个虚拟手柄软件占着槽」——两者给用户的建议完全不同。
 pub fn enabled_physical_count() -> usize {
+    active_gamepads().len()
+}
+
+fn controller_parent(id: &str, service: &str) -> bool {
+    let id = id.to_ascii_uppercase();
+    match service.to_ascii_lowercase().as_str() {
+        "xusb22" | "xusb21" | "xboxgip" => id.starts_with("USB\\VID_") && !id.contains("&MI_"),
+        "mshidumdf" => id.starts_with("BTHLEDEVICE\\") && is_gamepad_instance(&id),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn active_gamepads() -> Vec<DevNode> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn active_gamepads() -> Vec<DevNode> {
+    let mut seen = std::collections::HashSet::new();
     enumerate_hid_nodes()
         .into_iter()
         .filter(|n| is_gamepad_instance(&n.instance_path))
         .filter(|n| !is_virtual_bus_child(n.dev_inst))
-        .count()
+        // 已由用户禁用的设备不能加入恢复记录，查询失败也跳过。
+        .filter(|n| win::started(n.dev_inst))
+        .map(win::controller_node)
+        .filter(|n| seen.insert(n.dev_inst))
+        .collect()
 }
 
 /// 是否有待恢复的记录（GUI 启动/退出时判断）。
@@ -721,6 +787,20 @@ mod tests {
         assert!(is_gamepad_instance(
             "BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02045E_PID&0B22\\X"
         ));
+    }
+
+    #[test]
+    fn controller_parent_must_be_a_specific_gamepad_driver() {
+        assert!(controller_parent(r"USB\VID_045E&PID_028E\X", "xusb22"));
+        assert!(!controller_parent(r"USB\VID_045E&PID_028E\X", "USBHUB3"));
+        assert!(!controller_parent(r"ROOT\SYSTEM\X", "xusb22"));
+        assert!(!is_gamepad_instance(r"BTHLEDEVICE\{00001812-X}_DEV_VID&02045E_PID&1234\X"));
+    }
+
+    #[test]
+    #[ignore = "read-only enumeration of local controllers"]
+    fn live_active_controller_count() {
+        println!("Active controller nodes: {}", enabled_physical_count());
     }
 
     #[test]

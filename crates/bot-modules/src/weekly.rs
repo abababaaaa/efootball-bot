@@ -113,6 +113,7 @@ pub struct WeeklyEvent {
     // ---- 导航队列与节奏 ----
     queue: crate::GuardedQueue,
     queue_screen: Screen,
+    list_rechecking: bool,
     /// 主菜单/比赛页 OCR 身份（0=其他，1=主菜单底部卡行，2=比赛页磁贴行），用于区分真切页与分类抖动。
     last_menu_kind: u8,
     cooldown: u32,
@@ -257,6 +258,7 @@ impl WeeklyEvent {
             phase: WkPhase::Flow,
             queue: crate::GuardedQueue::new(),
             queue_screen: Screen::Unknown,
+            list_rechecking: false,
             last_menu_kind: 0,
             cooldown: 0,
             effects: Vec::new(),
@@ -2249,6 +2251,16 @@ impl Scenario for WeeklyEvent {
         // 共享分类在主菜单/比赛页之间偶发抖动（MainMenu ↔ MatchHub）但 OCR 页面身份未变时，
         // 绝不中途清空导航队列，避免把整段「首页 → 比赛页 → 活动」导航从头重跑一遍。
         let same_list = screen == WkScreen::EventsList && self.last_screen == screen;
+        // 已确认活动列表且导航未完时，允许共享分类短暂丢失一帧。
+        // 不在未知画面发键，下一帧仍未恢复就按原有页面保护清空队列。
+        if same_list && !self.list_rechecking && self.phase == WkPhase::IntroPopups
+            && !self.queue.is_empty() && hub_tile::MENU_HUB_SCREENS.contains(&self.queue_screen)
+            && ctx.screen == Screen::Unknown
+        {
+            self.list_rechecking = true;
+            return check_stop(ctx).map_or(StepOutcome::Wait, StepOutcome::Done);
+        }
+        self.list_rechecking = false;
         let menu_flicker = (same_list || (cur_menu_kind != 0 && cur_menu_kind == self.last_menu_kind))
             && hub_tile::MENU_HUB_SCREENS.contains(&self.queue_screen)
             && hub_tile::MENU_HUB_SCREENS.contains(&ctx.screen);
@@ -2511,6 +2523,19 @@ mod tests {
         assert_eq!(out, StepOutcome::Act(ActionKind::Down), "先下移页签行→卡行");
         assert_eq!(w.slot_index, 0);
         assert_eq!(w.phase(), WkPhase::IntroPopups);
+    }
+
+    #[test]
+    fn event_list_waits_out_one_unknown_frame_without_restarting_navigation() {
+        let o = ocr(vec![word("对阵AI", 0.37, 0.057)]);
+        let mut w = WeeklyEvent::new();
+        assert_eq!(w.step(&ctx(&o, Screen::MainMenu)), StepOutcome::Act(ActionKind::Down));
+        w.on_action_receipt(ActionKind::Down, bot_engine::ActionReceipt::Sent);
+        assert_eq!(w.step(&ctx(&o, Screen::Unknown)), StepOutcome::Wait);
+        assert_eq!(w.step(&ctx(&o, Screen::MatchHub)), StepOutcome::Act(ActionKind::Left));
+        assert_eq!(w.step(&ctx(&o, Screen::Unknown)), StepOutcome::Wait);
+        assert_eq!(w.step(&ctx(&o, Screen::Unknown)), StepOutcome::Wait);
+        assert!(w.queue.is_empty());
     }
 
     #[test]

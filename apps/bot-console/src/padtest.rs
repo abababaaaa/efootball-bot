@@ -68,10 +68,6 @@ mod xi {
         (0..4).filter(|i| get(*i).is_some()).count()
     }
 
-    /// 找第一个已连接的 slot 索引。
-    pub fn first_slot() -> Option<u32> {
-        (0..4).find(|i| get(*i).is_some())
-    }
 }
 
 #[cfg(not(windows))]
@@ -90,9 +86,6 @@ mod xi {
     }
     pub fn count() -> usize {
         0
-    }
-    pub fn first_slot() -> Option<u32> {
-        None
     }
 }
 
@@ -171,7 +164,7 @@ pub fn run() -> PadReport {
 
     // 4) 发一个 A 键（按下 + 保持 + 读取 + 松开）
     let mut button_seen = false;
-    if let Some(slot) = xi::first_slot() {
+    if let Some(slot) = pad.user_index().filter(|&slot| slot == 0) {
         // 按下 A 并保持，期间用 XInput 读回 —— 这是「按键真的送达」的确证
         let before = xi::get(slot).map(|s| s.gamepad.buttons).unwrap_or(0);
         let press_ok = pad.press(bot_input::Button::A).is_ok();
@@ -212,7 +205,7 @@ pub fn run() -> PadReport {
         steps.push(Step {
             name: "按键送达 XInput".into(),
             ok: false,
-            detail: "没有可用 slot".into(),
+            detail: format!("玩家 1 未确认，ViGEm 实际槽位 {:?}，跳过发键", pad.user_index()),
         });
     }
 

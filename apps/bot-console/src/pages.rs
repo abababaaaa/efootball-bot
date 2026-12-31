@@ -1113,6 +1113,11 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     let exe_status = app.exe_dir_proxy_status();
     let exe_ok = !exe_status.contains("缺失");
 
+    let (steam_status, steam_tone, steam_hint) = match app.env_status().steam_override {
+        Some(true) => ("已开启覆盖", ui::Tone::Warn, "如按键失效，在游戏属性 → 控制器中禁用 Steam 输入并重启游戏。"),
+        Some(false) => ("未强制开启", ui::Tone::Success, "当前账号未检测到 eFootball 强制开启项，仍可能受 Steam 全局设置影响。"),
+        None => ("未知", ui::Tone::Info, "请登录 Steam 后重新检测。"),
+    };
     let status_panel = v_flex()
         .w_full()
         .p(px(10.))
@@ -1126,6 +1131,12 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
             if is_proxy { "进程内代理" } else { "ViGEmBus" },
             if is_proxy { ui::Tone::Success } else { ui::Tone::Warn },
             "切换后下次开始挂机生效（优先推荐使用进程内代理）",
+        ))
+        .child(ui::status_kv_row(
+            "Steam 输入",
+            steam_status,
+            steam_tone,
+            steam_hint,
         ))
         .child(ui::status_kv_row(
             "代理组件",
@@ -1200,8 +1211,8 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 .child(ui::callout_box(
                     "不推荐 · 仅备选",
                     ui::Tone::Danger,
-                    "ViGEmBus 虚拟手柄（无法挤掉真实手柄 · 按键会串流前台）",
-                    "传统虚拟手柄驱动无法挤掉电脑已连接的物理真实手柄，插着真实手柄时极易抢占 1P 槽位导致挂机运行失败；且即使侥幸启动成功，虚拟手柄按键也会全局串流至前台正在使用的应用或游戏，严重影响正常操作。",
+                    "ViGEmBus 虚拟手柄（前台模式 · 系统级输入）",
+                    "ViGEm 直连或代理回退时会校验玩家 1，并让游戏保持可见。请保持游戏在前台，避免其他应用收到按键。实体手柄占位时可先拔掉，或开启下方选项（需要管理员权限，停止后自动恢复）。",
                 ))
                 .child(
                     h_flex()
@@ -1236,6 +1247,11 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                             },
                         )),
                 )
+                .child(app.switch_row_with(
+                    "ViGEm 争用玩家 1 时临时禁用实体手柄",
+                    "Pad.VigemHidePhysical",
+                    cx,
+                ))
                 .child(status_panel)
                 .child(
                     h_flex()
@@ -1253,6 +1269,16 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                             "pad-ghost-remove",
                             cx,
                             |me, cx| me.pad_remove_proxy(cx),
+                        ))
+                        .child(ui::clickable(
+                            ui::btn_outline("Steam 游戏属性"),
+                            "pad-steam-properties",
+                            cx,
+                            |me, _| me.shell_bg("Steam 游戏属性", || {
+                                let id = bot_sys::gamepath::INTL_STEAM_APP_ID;
+                                bot_sys::shell::open_uri(&format!("steam://gameproperties/{id}"))
+                                    .map(|_| "请在「控制器」中检查 Steam 输入覆盖，修改后重启游戏".into())
+                            }),
                         ))
                         .child(ui::clickable(
                             ui::btn_outline("重新检测"),

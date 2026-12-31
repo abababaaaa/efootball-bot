@@ -41,6 +41,7 @@ pub mod servers;
 pub mod shell;
 pub mod signed;
 pub mod single_instance;
+pub mod steam_input;
 pub mod ultrawide;
 pub mod update;
 pub mod winpos;

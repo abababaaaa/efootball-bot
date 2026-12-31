@@ -225,6 +225,7 @@ impl LocalEngine {
                     result_a_key_count: io.result_a_key_count,
                 };
 
+                let mut park_session = io.park;
                 let boxed: Box<dyn EngineIo> = if io.real_capture {
                     match crate::real_io::RealIo::new_with_memory(
                         &io.capture_backend,
@@ -266,27 +267,22 @@ impl LocalEngine {
                                 rio.attach_vision_tier(models, io.hwnd, io.det_limit, &io.tier);
                             }
 
-                            // 挂真实手柄：按配置选 ViGEm 或进程内代理。
-                            //
-                            // 两者差别（用户视角）：ViGEm 要装驱动、要抢 XInput 槽位、
-                            // 要把真实手柄禁掉；代理只写共享内存，游戏目录里的
-                            // xinput1_3.dll 负责「变成玩家 1」，不动任何系统设备。
-                            // 用户选哪个就走哪个，**不许**静默替换——选 XInputProxy 却
-                            // 悄悄跑 ViGEm 会让「真实手柄还能用」的承诺失效。
+                            // 仅在 ViGEm 核验冲突后按用户开关临时禁用实体手柄。
                             if io.attach_pad {
                                 let base = io.data_dir.clone();
                                 let intl = bot_core::catalog::find(&module_id)
                                     .map(|m| m.server != bot_core::ServerRegion::Cn)
                                     .unwrap_or(true);
+                                let hide = io.module_config.Pad.VigemHidePhysical;
                                 match io.pad_kind {
                                     bot_core::config::PadBackendKind::Vigem => {
-                                        rio.attach_vigem_with(&base, false);
+                                        rio.attach_vigem_with(&base, hide);
                                     }
                                     bot_core::config::PadBackendKind::XInputProxy => {
                                         rio.attach_proxy_or_fallback(
                                             io.pad_target_mask,
                                             &base,
-                                            false,
+                                            hide,
                                             intl,
                                         );
                                     }
@@ -319,6 +315,23 @@ impl LocalEngine {
                                 return;
                             }
 
+                            // ViGEm 是系统设备。游戏失焦时可能暂停读取 XInput。
+                            // 按实际后端处理（包括代理超时回退），只在启动时请求一次焦点。
+                            if rio.pad_name() == "ViGEm" {
+                                park_session = false;
+                                let window = bot_input::BackgroundMouse::new(io.hwnd);
+                                let note = match window.ensure_active() {
+                                    Ok(topmost) => {
+                                        if topmost {
+                                            window.clear_topmost();
+                                        }
+                                        "[输入] ViGEm 使用前台模式，本次不隐藏游戏窗口，请保持游戏在前台"
+                                    }
+                                    Err(_) => "[输入] ViGEm 未取得游戏焦点，请手动切到游戏窗口，本次不隐藏游戏",
+                                };
+                                let _ = tx_evt.send(Msg::ev_log("Info", note));
+                            }
+
                             // 抓帧/手柄后端并进「会话启动」那一行（引擎 start 会打），
                             // 这里只报用户真正要操心的停靠意愿。
                             // 停靠的实际起停跟着会话走（见主循环）。
@@ -326,10 +339,17 @@ impl LocalEngine {
                                 "Info",
                                 format!(
                                     "后台停靠：{}",
-                                    if io.park { "开" } else { "关" }
+                                    if park_session { "开" } else { "关" }
                                 ),
                             ));
                             Box::new(rio)
+                        }
+                        Err(e) if io.attach_pad => {
+                            let reason = format!("真实抓帧初始化失败，未接管手柄：{e}");
+                            bot_padctl::remove_session_marker(&io.data_dir);
+                            let _ = tx_evt.send(Msg::ev_log("Error", reason.clone()));
+                            let _ = tx_evt.send(Msg::ev_exited(reason));
+                            return;
                         }
                         Err(e) => {
                             let _ = tx_evt.send(Msg::ev_log(
@@ -375,8 +395,8 @@ impl LocalEngine {
                 // 窗口被停靠到屏幕外确实点不到，但升级本身就意味着后台模式已经
                 // 打不动，此时少一次点击不影响结论。
                 let is_giftcode = module_id == bot_core::catalog::ids::CN_GIFT_CODE;
-                let wants_park = io.park && !is_giftcode;
-                if io.park && is_giftcode {
+                let wants_park = park_session && !is_giftcode;
+                if park_session && is_giftcode {
                     let _ = tx_evt.send(Msg::ev_log(
                         "Info",
                         "[停靠] 国服礼包码需弹窗粘贴交互，本次会话跳过后台停靠",

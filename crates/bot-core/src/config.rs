@@ -184,12 +184,15 @@ impl Default for VisionSidecarConfig {
 #[serde(default)]
 pub struct PadConfig {
     pub Backend: PadBackendKind,
+    /// 仅在 ViGEm 争用玩家 1 时允许临时禁用实体手柄。
+    pub VigemHidePhysical: bool,
 }
 
 impl Default for PadConfig {
     fn default() -> Self {
         Self {
             Backend: PadBackendKind::XInputProxy,
+            VigemHidePhysical: false,
         }
     }
 }
@@ -874,6 +877,7 @@ mod tests {
         assert_eq!(cfg.Timing.IdleTapMaxMs, 4000);
         assert!(cfg.Timing.HumanPacingEnabled);
         assert_eq!(cfg.Pad.Backend, PadBackendKind::XInputProxy);
+        assert!(!cfg.Pad.VigemHidePhysical);
         assert_eq!(cfg.MyLeague.Difficulty, "新手");
         assert_eq!(cfg.Weekly.EventLevel, "传奇");
         assert_eq!(cfg.CnWeekly.Difficulty, "标准");

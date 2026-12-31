@@ -12,8 +12,7 @@
 //!
 //! 现在与正式版 `MainWindow.Logs.cs` 对齐：
 //! - 行 = `[HH:mm:ss]` + 正文，正文按**真实级别**着色；
-//! - **Debug 只落盘、不上屏**（正式版 `AppendLog` 里 `if (lv == LogLevel.Debug) return;`），
-//!   现场排障照样有全量文件；
+//! - 各档独立保留最近的可见记录，调试流水不会挤掉业务节点；
 //! - 过滤档按 `severity` 真过滤（此前下拉只是画着好看，选什么都不影响列表）。
 
 use bot_sys::LogLevel;
@@ -102,6 +101,10 @@ impl LogMode {
     }
 
     pub fn accepts(self, line: &Line) -> bool {
+        // 需要用户处理的账号级输入冲突，静默模式也必须能看到。
+        if line.text.starts_with("[手柄冲突]") {
+            return true;
+        }
         match self {
             Self::Debug => true,
             Self::Normal => match line.level {
@@ -117,6 +120,52 @@ impl LogMode {
                 LogLevel::Info => is_important_milestone(&line.text),
             },
         }
+    }
+}
+
+/// 先筛选再限长，避免长时间比赛中的调试流水挤掉其他两档的记录。
+#[derive(Default)]
+pub struct History {
+    debug: std::collections::VecDeque<Line>,
+    normal: std::collections::VecDeque<Line>,
+    silent: std::collections::VecDeque<Line>,
+}
+
+impl History {
+    pub fn lines(&self, mode: LogMode) -> &std::collections::VecDeque<Line> {
+        match mode {
+            LogMode::Debug => &self.debug,
+            LogMode::Normal => &self.normal,
+            LogMode::Silent => &self.silent,
+        }
+    }
+
+    pub fn push(&mut self, line: Line) {
+        if self.debug.back().is_some_and(|last| last.level == line.level && last.text == line.text) {
+            return;
+        }
+        for (mode, queue) in [
+            (LogMode::Normal, &mut self.normal),
+            (LogMode::Silent, &mut self.silent),
+            (LogMode::Debug, &mut self.debug),
+        ] {
+            if mode.accepts(&line) {
+                if queue.len() == 400 {
+                    queue.pop_front();
+                }
+                queue.push_back(line.clone());
+            }
+        }
+    }
+}
+
+impl FromIterator<Line> for History {
+    fn from_iter<T: IntoIterator<Item = Line>>(iter: T) -> Self {
+        let mut history = Self::default();
+        for line in iter {
+            history.push(line);
+        }
+        history
     }
 }
 
@@ -288,7 +337,28 @@ mod tests {
     }
 
     #[test]
+    fn long_matches_keep_business_and_milestone_logs() {
+        let mut history = History::default();
+        history.push(Line::from_text("[手柄] 会话启动：intlweekly"));
+        history.push(Line::from_text("[周活动] 活动列表：进入槽位 1"));
+        for i in 0..1200 {
+            history.push(Line::new(LogLevel::Debug, format!("[检测] 帧 {i}")));
+        }
+        assert_eq!(history.lines(LogMode::Debug).len(), 400);
+        assert_eq!(history.lines(LogMode::Normal).len(), 2);
+        for i in 0..500 {
+            history.push(Line::from_text(format!("[周活动] 业务 {i}")));
+        }
+        assert_eq!(history.lines(LogMode::Normal).len(), 400);
+        assert_eq!(history.lines(LogMode::Silent).len(), 1);
+        assert!(history.lines(LogMode::Silent)[0].text.contains("会话启动"));
+    }
+
+    #[test]
     fn 三档日志模式按规则过滤() {
+        let conflict = Line::new(LogLevel::Warn, bot_sys::steam_input::OVERRIDE_NOTICE);
+        assert!(LogMode::Normal.accepts(&conflict));
+        assert!(LogMode::Silent.accepts(&conflict));
         let dbg = Line::new(LogLevel::Debug, "[检测] 画面「确认弹窗」，动作：🎮↑↑A");
         let sys = Line::new(LogLevel::Info, "[系统] 配置文件：data-beta/config.json");
         let biz = Line::new(LogLevel::Info, "[教练天梯] 检测到教练主页「前往比赛」，动作：🎮A");

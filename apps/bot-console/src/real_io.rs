@@ -522,78 +522,39 @@ impl RealIo {
 
     /// 把 DryRun 手柄换成真 ViGEm 手柄，并确保它占到 XInput 玩家 1。
     ///
-    /// 顺序与正式版 `PadSlotWitness.EnsureVirtualPadInSlot0Async` 一致：
-    /// 1. 先禁物理手柄（释放 slot0）
-    /// 2. 插虚拟手柄（**允许 slot0 被占**——刚禁掉的真实手柄系统注销要几百毫秒）
-    /// 3. 走完整的让路编排：探测 → 不在玩家 1 就再禁一次 → 断开重连抢槽 → 二次探测
-    ///
-    /// 为什么第 3 步不能省成「探测一次，不在就报错」：真实手柄可能在第 2 步之后
-    /// 才被系统重新认作玩家 1（蓝牙重新连上、开机时序），此时不主动抢槽就只能报错
-    /// 让用户重来；正式版也是靠这一段落把「已抢回玩家 1」跑出来的。
+    /// 只在玩家 1 归属有冲突时让编排器处理实体手柄。
     pub fn attach_vigem(&mut self, exe_dir: &std::path::Path) -> bool {
         self.attach_vigem_with(exe_dir, true)
     }
 
     /// 按 `hide_physical` 开关决定是否禁用真实手柄，并把虚拟手柄插到玩家 1。
     pub fn attach_vigem_with(&mut self, exe_dir: &std::path::Path, hide_physical: bool) -> bool {
-        // 1) 按配置禁用物理手柄释放 slot0（关闭开关时不碰用户真实手柄）
-        let takeover = if hide_physical {
-            let t = bot_padctl::disable_all_physical(exe_dir);
-            if let Some(sink) = self.log_sink.as_mut() {
-                sink(
-                    if t.success { "Info" } else { "Warn" },
-                    &format!("手柄接管：{}", t.message),
-                );
-            }
-            t
-        } else {
-            if let Some(sink) = self.log_sink.as_mut() {
-                sink("Info", "手柄接管：配置已关闭「挂机时禁用真实手柄」，跳过设备禁用");
-            }
-            bot_padctl::TakeoverResult {
-                disabled: Vec::new(),
-                success: false,
-                message: "配置已关闭真实手柄禁用".into(),
-            }
-        };
-
-        // 2) 再插虚拟手柄。
-        //
-        // `allow_slot0_occupied = true`：刚刚才禁掉的真实手柄，系统注销它还要几百毫秒，
-        // 这里再等 5 秒只会白等。真正该确认的槽位归属由第 3 步的编排来判。
         let pad = match bot_input::VigemPad::connect_with(true) {
             Ok(pad) => pad,
             Err(e) => {
-                if let Some(sink) = self.log_sink.as_mut() {
-                    sink("Warn", &format!("ViGEm 不可用，退回 DryRun：{e}"));
-                }
-                // 虚拟手柄没插上，但真手柄已经被禁了——必须立刻恢复，
-                // 否则用户的手柄会一直失效，这是最不能接受的副作用。
-                //
-                // 这里用 `restore_all_unless_other_session` 是为了统一入口：
-                // 会话标记里若是**别的**进程（用户已经开了新实例），说明那个实例
-                // 马上会/已经接管手柄，这一刀回滚会把它的接管撤销。
-                if takeover.success && !takeover.disabled.is_empty() {
-                    let (n, msg) = bot_padctl::restore_all_unless_other_session(exe_dir)
-                        .unwrap_or((0, "新挂机会话已接管，跳过回滚".to_string()));
-                    if let Some(sink) = self.log_sink.as_mut() {
-                        sink("Warn", &format!("已回滚手柄接管（恢复 {n} 个）：{msg}"));
-                    }
-                }
+                self.takeover_blocked = Some(bot_input::vigem::takeover_blocked_message(
+                    &format!("ViGEm 接管失败：{e}。请检查 ViGEmBus 驱动和服务后重试。"),
+                ));
                 return false;
             }
         };
 
-        // 3) 让路编排：探测归属 → 抢槽 → 二次探测。
+        if pad.temporary_targets() > 0 {
+            if let Some(sink) = self.log_sink.as_mut() {
+                sink("Info", &format!(
+                    "[输入] ViGEm 已重新分配槽位，释放 {} 个临时手柄，正在核验玩家 1",
+                    pad.temporary_targets()
+                ));
+            }
+        }
         let mut io = VigemSlotIo {
             pad: Some(pad),
             exe_dir: exe_dir.to_path_buf(),
             log: Vec::new(),
+            disabled_physical: false,
         };
-        let report = bot_input::slot_witness::verify_connected_pad(
-            &mut io,
-            hide_physical && takeover.success,
-        );
+        let report = bot_input::slot_witness::verify_connected_pad(&mut io, hide_physical);
+        self.pad_taken_over = io.disabled_physical;
         let VigemSlotIo { pad, log, .. } = io;
         if let Some(sink) = self.log_sink.as_mut() {
             for (level, line) in &log {
@@ -606,16 +567,9 @@ impl RealIo {
                 sink("Warn", "让路编排结束后没有可用的虚拟手柄（重连失败）");
             }
             self.takeover_blocked = Some(bot_input::vigem::takeover_blocked_message(
-                "虚拟手柄在重连过程中丢失，没能重新插入。",
+                &report.message,
             ));
-            if takeover.success && !takeover.disabled.is_empty() {
-                let (n, m) = bot_padctl::restore_all_unless_other_session(exe_dir)
-                    .unwrap_or((0, "新挂机会话已接管，跳过回滚".to_string()));
-                if let Some(sink) = self.log_sink.as_mut() {
-                    sink("Warn", &format!("已回滚手柄接管（恢复 {n} 个）：{m}"));
-                }
-            }
-            self.pad_taken_over = false;
+            self.release_pads(exe_dir);
             return false;
         };
 
@@ -637,7 +591,6 @@ impl RealIo {
                         },
                     );
                 }
-                self.pad_taken_over = takeover.success;
                 true
             }
             // NoPadMode 不会走到这里（调用方已经确定要接管）；
@@ -650,16 +603,9 @@ impl RealIo {
                 }
                 self.takeover_blocked = Some(msg);
                 // 手柄已经插上了但没抢到槽：留着它没有意义（后面的按键全打空），
-                // 直接丢掉，让上层按 DryRun 处理并提示用户。
+                // 拔出后再恢复实体手柄，中止本次会话。
                 drop(pad);
-                if takeover.success && !takeover.disabled.is_empty() {
-                    let (n, m) = bot_padctl::restore_all_unless_other_session(exe_dir)
-                        .unwrap_or((0, "新挂机会话已接管，跳过回滚".to_string()));
-                    if let Some(sink) = self.log_sink.as_mut() {
-                        sink("Warn", &format!("已回滚手柄接管（恢复 {n} 个）：{m}"));
-                    }
-                }
-                self.pad_taken_over = false;
+                self.release_pads(exe_dir);
                 false
             }
         }
@@ -746,7 +692,7 @@ impl RealIo {
     }
 
     /// 对齐正式版 `v7.3.5` `BotEngine.cs:843-904`：
-    /// 1) 若开启 `hide_physical`，代理模式下也禁用真实手柄兜底 DirectInput/SDL2 干扰；
+    /// 1) 代理正常时不操作设备，只有回退 ViGEm 才使用实体手柄开关；
     /// 2) 等代理握手；若游戏未读取代理（缺少 DLL 或投放后未重启游戏），输出精确目录诊断
     ///    并自动换回 ViGEmBus 接管 + 槽位核验；
     /// 3) 若换回 ViGEmBus 依然失败，写入 `[PAD_TAKEOVER_BLOCKED]` 由外层中止本次会话。
@@ -757,19 +703,6 @@ impl RealIo {
         hide_physical: bool,
         intl: bool,
     ) -> bool {
-        if hide_physical && bot_padctl::enabled_physical_count() > 0 {
-            let t = bot_padctl::disable_all_physical(exe_dir);
-            if let Some(sink) = self.log_sink.as_mut() {
-                sink(
-                    if t.success { "Info" } else { "Warn" },
-                    &format!("检测到真实手柄：设备级禁用以隔离 DirectInput/HID 干扰（{}）", t.message),
-                );
-            }
-            if t.success && !t.disabled.is_empty() {
-                self.pad_taken_over = true;
-            }
-        }
-
         if self.attach_proxy(target_mask) {
             self.takeover_blocked = None;
             return true;
@@ -2162,7 +2095,7 @@ impl EngineIo for RealIo {
                 let hold = self.pacing.hold_ms(130);
                 if let Err(e) = self.pad.tap(button, hold) {
                     self.log("Warn", &format!("输入活性探测：发 {} 失败：{e}", button.label()));
-                    return Some(true);
+                    return Some(false);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(
                     bot_engine::liveness::PROBE_STEP_DELAY_MS,
@@ -2622,22 +2555,22 @@ struct VigemSlotIo {
     /// `None` 只在 `reconnect` 中间短暂出现（旧手柄已丢、新手柄还没插上）。
     pad: Option<bot_input::VigemPad>,
     exe_dir: std::path::PathBuf,
+    disabled_physical: bool,
     /// 攒起来的日志。编排跑完再一次性吐给 GUI，避免日志和动作交错看不明白。
     log: Vec<(&'static str, String)>,
 }
 
 impl bot_input::SlotIo for VigemSlotIo {
-    fn witness(&mut self) -> bot_input::vigem::WitnessResult {
-        match self.pad.as_mut() {
-            Some(pad) => pad.witness_self(),
-            // 手柄正在重插：这一拍读到的必然是「slot0 上没有我们的微码」。
-            None => bot_input::vigem::WitnessResult {
-                slot0_occupied: bot_input::vigem::slot0_occupied(),
-                virtual_in_slot0: false,
-                lx: 0,
-                ly: 0,
-            },
+    fn witness(&mut self) -> Result<bot_input::vigem::WitnessResult, String> {
+        let pad = self.pad.as_mut().ok_or("ViGEm 虚拟手柄未连接")?;
+        let result = pad.witness_self()?;
+        if !result.virtual_in_slot0 {
+            self.log.push(("Info", format!(
+                "ViGEm 槽位：{:?}，XInput：{}",
+                pad.user_index(), bot_input::vigem::describe_slots()
+            )));
         }
+        Ok(result)
     }
 
     fn slot0_occupied(&mut self) -> bool {
@@ -2650,6 +2583,7 @@ impl bot_input::SlotIo for VigemSlotIo {
 
     fn hide_physical(&mut self) -> bot_input::HideReport {
         let r = bot_padctl::disable_all_physical(&self.exe_dir);
+        self.disabled_physical |= !r.disabled.is_empty();
         bot_input::HideReport {
             // 本进程内直接调 `CM_Disable_DevNode`，内核立刻注销，短等即可。
             in_process: true,
@@ -2700,6 +2634,26 @@ impl bot_input::SlotIo for VigemSlotIo {
 #[cfg(test)]
 mod tests {
     use super::{capture_candidates, dump_due, unique_png_path, write_bgra_png, write_tagged_frame};
+
+    #[test]
+    #[ignore = "requires ViGEmBus and vacant XInput slots, no button presses"]
+    fn live_vigem_takeover_without_physical_pad() {
+        use bot_input::{slot_witness::verify_connected_pad, vigem::slot_snapshot, VigemPad};
+        assert_eq!(slot_snapshot(), [false; 4]);
+        let pad = VigemPad::connect_with(true).unwrap();
+        println!("temporary targets: {}", pad.temporary_targets());
+        let mut io = super::VigemSlotIo {
+            pad: Some(pad),
+            exe_dir: Default::default(),
+            disabled_physical: false,
+            log: Vec::new(),
+        };
+        let report = verify_connected_pad(&mut io, false);
+        println!("{:?}", io.log);
+        assert_eq!(report.outcome, bot_input::YieldOutcome::Ready);
+        assert!(!io.disabled_physical);
+        assert_eq!(slot_snapshot(), [true, false, false, false]);
+    }
 
     /// 离线全图 OCR + 像素探针，按日期分层抽样。独立截图不能冒充连续视频帧。
     #[test]

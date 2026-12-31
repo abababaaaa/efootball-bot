@@ -85,7 +85,7 @@ pub struct RightPanelData<'a> {
     pub key_matches: u64,
     pub leveled: u64,
     pub elapsed_s: u64,
-    pub logs: &'a [crate::logview::Line],
+    pub logs: &'a std::collections::VecDeque<crate::logview::Line>,
     /// 日志列表的滚动位置（`uniform_list` 的 handle，存在 `ConsoleApp` 上以便跨帧保持）。
     pub log_scroll: &'a gpui::UniformListScrollHandle,
     /// 日志过滤下拉当前选中的下标。
@@ -508,7 +508,7 @@ fn format_elapsed(secs: u64) -> String {
 ///    `overflow_y_scrollbar()` 包一个 `flex_1 + max_h` 的 div，子项被 flex
 ///    压到容器内，没有溢出高度可滚，表现为「滚不动」。
 fn render_logs(
-    logs: &[crate::logview::Line],
+    logs: &std::collections::VecDeque<crate::logview::Line>,
     scroll: &gpui::UniformListScrollHandle,
     filter_ix: usize,
     _filter_open: bool,
@@ -516,15 +516,7 @@ fn render_logs(
     cx: &Context<ConsoleApp>,
 ) -> impl IntoElement {
     let weak = cx.weak_entity();
-    let mode = crate::logview::LogMode::from_ix(filter_ix);
-    let lines: std::rc::Rc<Vec<crate::logview::Line>> = std::rc::Rc::new(
-        logs.iter()
-            .rev()
-            .filter(|l| mode.accepts(l))
-            .take(400)
-            .cloned()
-            .collect(),
-    );
+    let lines = std::rc::Rc::new(logs.iter().rev().cloned().collect::<Vec<_>>());
     let empty = lines.is_empty();
 
     let mode_switcher = h_flex()

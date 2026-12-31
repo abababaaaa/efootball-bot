@@ -8,3 +8,6 @@ publish.workspace = true
 ring = "0.17.14"
 sha2 = "0.10"
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"

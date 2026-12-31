@@ -121,6 +121,7 @@ pub struct EnvStatus {
     pub proxy_cn: bool,
     pub proxy_cn_dir_found: bool,
     pub proxy_intl: bool,
+    pub steam_override: Option<bool>,
     pub proxy_intl_dir_found: bool,
     pub ocr_ready: bool,
     pub game_found: bool,
@@ -134,6 +135,7 @@ impl Default for EnvStatus {
             proxy_cn: false,
             proxy_cn_dir_found: false,
             proxy_intl: false,
+            steam_override: None,
             proxy_intl_dir_found: false,
             ocr_ready: false,
             game_found: false,
@@ -207,13 +209,7 @@ struct ConsoleApp {
     region: ServerRegion,
     selected_module: SharedString,
     runtime: RuntimeController,
-    /// 右栏「运行日志」的行（带级别，见 [`logview`]）。
-    ///
-    /// 改之前这里是 `Vec<SharedString>`，级别只能手写进正文，于是
-    /// ① 落盘一律 `level: "INFO"`（文件里一条 WARN 都 grep 不到）；
-    /// ② 右栏靠 `contains("[Warn]")` 猜颜色；
-    /// ③ Debug 流水把 200 行缓冲挤满。现在是 `(时间, 级别, 正文)`。
-    logs: Vec<logview::Line>,
+    logs: logview::History,
     /// 右栏日志列表的滚动位置（`uniform_list` 只渲染可见行，滚动是自己做的）。
     ///
     /// 放在 view 上而不是每次 render 新建：新 handle 每帧归零，
@@ -931,47 +927,27 @@ impl ConsoleApp {
 
     /// 落盘 + 上屏的唯一入口。
     ///
-    /// 与正式版 `MainWindow.Logs.AppendLog` 逐条对齐：
-    /// 1. **先落盘，且按真实级别写** —— 改之前不论引擎报什么，落盘一律 `INFO`，
-    ///    用户在 `logs\bot-*.yml` 里 grep 不到一条 WARN；
-    /// 2. **Debug 直接 return，不上屏**（文件仍全量）—— 改之前逐键的
-    ///    `[XInputProxy] 按 RT（146ms 保持 + 238ms 间隔，拟人）` 每 1.5 秒一条，
-    ///    把 200 行缓冲全占了，用户连「第 2 轮·A」都看不见；
-    /// 3. 其余进 200 行环形缓冲（关窗口就没了的那 200 行）。
+    /// 文件保留全量，各界面模式分别缓存可见行。
     fn push_line(&mut self, level: bot_sys::LogLevel, text: &str) {
         let active_mod = bot_core::catalog::find(self.selected_module.as_ref()).map(|m| m.name);
         let formatted = logview::ensure_category_prefix(text, active_mod);
         if let Some(lg) = self.filelog.as_mut() {
             lg.write(level, &formatted);
         }
-        // 连续完全相同的日志自动折叠去重，避免刷屏；全部级别均保留在环形缓冲中，
-        // 供右栏「调试 / 正常 / 静默」按钮实时切换筛选。
-        if let Some(last) = self.logs.last() {
-            if last.level == level && last.text.as_ref() == formatted.as_str() {
-                return;
-            }
-        }
         self.logs.push(logview::Line::new(level, formatted));
-        if self.logs.len() > 500 {
-            self.logs.remove(0);
-        }
     }
 
     /// 清空运行日志（右栏「清空」）。
     pub(crate) fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        self.logs.clear();
+        self.logs = logview::History::default();
+        self.log_scroll = gpui::UniformListScrollHandle::new();
         cx.notify();
     }
 
     /// 当前日志全文（右栏「复制」写剪贴板用，按当前「调试 / 正常 / 静默」模式筛选）。
-    pub(crate) fn logs_joined(&self) -> String {
-        let mode = logview::LogMode::from_ix(self.pick_ix("pick-rp-filter", logview::LogMode::DEFAULT_IX));
-        self.logs
-            .iter()
-            .filter(|l| mode.accepts(l))
-            .map(logview::Line::plain)
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn visible_logs(&self) -> &std::collections::VecDeque<logview::Line> {
+        let ix = self.pick_ix("pick-rp-filter", logview::LogMode::DEFAULT_IX);
+        self.logs.lines(logview::LogMode::from_ix(ix))
     }
 
     /// 启动挂机：先本地校验（模块合法），再拉起 Rust 引擎并通过管道下发 start。
@@ -1026,6 +1002,12 @@ impl ConsoleApp {
         // 优先检测对应服的进程内代理是否正确投放（默认/推荐后端为 XInputProxy）：
         // 若检测到旧版 DLL/损坏配置，弹窗要求更新；若未投放，弹窗「首次运行需添加进程代理文件」。
         let pre_cfg = self.settings.read_with(cx, |s, _| s.cfg.clone());
+        if target_meta.server == ServerRegion::Intl && !pre_cfg.DryRun {
+            self.env.steam_override = bot_sys::steam_input::active_override();
+            if self.env.steam_override == Some(true) {
+                self.log(format!("[Warn] {}", bot_sys::steam_input::OVERRIDE_NOTICE));
+            }
+        }
         if pre_cfg.Pad.Backend == bot_core::config::PadBackendKind::XInputProxy {
             let (proxy_ok, dir) = check_server_proxy(target_meta.server);
             if !proxy_ok {
@@ -2037,7 +2019,7 @@ fn infer_exe_name_for_dir(dir: &std::path::Path, fallback_region: ServerRegion) 
 }
 
 fn probe_env() -> EnvStatus {
-    let pad_ready = vigem_driver_present();
+    let pad_ready = bot_input::vigem::bus_available();
     let (proxy_cn, cn_dir) = check_server_proxy(ServerRegion::Cn);
     let (proxy_intl, intl_dir) = check_server_proxy(ServerRegion::Intl);
     EnvStatus {
@@ -2045,29 +2027,16 @@ fn probe_env() -> EnvStatus {
         pad_note: Some(if pad_ready {
             "（ViGEmBus 已就绪）"
         } else {
-            "（未安装 ViGEmBus）"
+            "（无法连接 ViGEmBus）"
         }),
         proxy_cn,
         proxy_cn_dir_found: cn_dir.is_some(),
         proxy_intl,
         proxy_intl_dir_found: intl_dir.is_some(),
+        steam_override: bot_sys::steam_input::active_override(),
         ocr_ready: vision_client::find_models_dir().is_some(),
         game_found: find_game_window().is_some(),
     }
-}
-
-/// ViGEmBus 驱动是否安装（驱动文件存在即视为就绪）。
-#[cfg(windows)]
-fn vigem_driver_present() -> bool {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    std::path::Path::new(&root)
-        .join("System32\\drivers\\ViGEmBus.sys")
-        .is_file()
-}
-
-#[cfg(not(windows))]
-fn vigem_driver_present() -> bool {
-    false
 }
 
 // MARK: 供 shell.rs / pages.rs 调用的取值与跳转
@@ -2859,6 +2828,7 @@ impl ConsoleApp {
     /// 目录探测本身不缓存（见 `pad_dir_status` 的注释），所以这里只需把结论写进日志
     /// 并让界面重绘一次即可。
     pub(crate) fn recheck_pad_dir(&mut self, cx: &mut Context<Self>) {
+        self.env.steam_override = bot_sys::steam_input::active_override();
         let exe_line = self.exe_dir_proxy_status();
         let intl = self.pad_dir_status(cx, true);
         let cn = self.pad_dir_status(cx, false);
@@ -3760,8 +3730,9 @@ impl ConsoleApp {
 
     /// 把日志写进系统剪贴板。
     pub(crate) fn copy_logs(&mut self, cx: &mut Context<Self>) {
-        let text = self.logs_joined();
-        let n = self.logs.len();
+        let lines = self.visible_logs();
+        let n = lines.len();
+        let text = lines.iter().map(logview::Line::plain).collect::<Vec<_>>().join("\n");
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         self.log(format!("已复制 {n} 行日志到剪贴板"));
         cx.notify();
@@ -4413,6 +4384,9 @@ impl ConsoleApp {
                 slot.1 = ix;
             }
             None => self.picks.push((key, ix)),
+        }
+        if key == "pick-rp-filter" {
+            self.log_scroll = gpui::UniformListScrollHandle::new();
         }
         cx.notify();
     }
@@ -6118,6 +6092,7 @@ fn cfg_bool(cfg: &AppConfig, key: &str) -> Option<bool> {
         "Notify.OnMaxLevel" => cfg.Notify.OnMaxLevel,
         "Notify.OnWarnLog" => cfg.Notify.OnWarnLog,
         "Notify.OnRunningSummary" => cfg.Notify.OnRunningSummary,
+        "Pad.VigemHidePhysical" => cfg.Pad.VigemHidePhysical,
         "Hotkey.Enabled" => cfg.Hotkey.Enabled,
         "Update.CheckOnStartup" => cfg.Update.CheckOnStartup,
         "Update.IncludePrerelease" => cfg.Update.IncludePrerelease,
@@ -6162,6 +6137,7 @@ fn set_cfg_bool(cfg: &mut AppConfig, key: &str, value: bool) -> bool {
         "Notify.OnMaxLevel" => cfg.Notify.OnMaxLevel = value,
         "Notify.OnWarnLog" => cfg.Notify.OnWarnLog = value,
         "Notify.OnRunningSummary" => cfg.Notify.OnRunningSummary = value,
+        "Pad.VigemHidePhysical" => cfg.Pad.VigemHidePhysical = value,
         "Hotkey.Enabled" => cfg.Hotkey.Enabled = value,
         "Update.CheckOnStartup" => cfg.Update.CheckOnStartup = value,
         "Update.IncludePrerelease" => cfg.Update.IncludePrerelease = value,
@@ -6585,7 +6561,7 @@ impl Render for ConsoleApp {
                         key_matches: self.engine_key_matches,
                         leveled: self.leveled_count(),
                         elapsed_s: self.engine_elapsed,
-                        logs: &self.logs,
+                        logs: self.visible_logs(),
                         log_scroll: &self.log_scroll,
                         log_filter_ix: self.pick_ix("pick-rp-filter", logview::LogMode::DEFAULT_IX),
                         log_filter_open: self.is_select_open("pick-rp-filter"),
