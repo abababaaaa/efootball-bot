@@ -1,14 +1,7 @@
 //! 国服「天梯巅峰赛（教练模式）」点击状态机。
 //!
-//! ## 为什么这个模块用鼠标而不是手柄
-//!
-//! 国服（网易「实况足球在线」）的前端是**手游移植的触屏 UI**：启动页的
-//! 「开始游戏」、主界面底部五张大卡、赛前的「前往比赛」，**手柄 A 完全无效**
-//! （实测：发 A 前后截图 sha256 逐字节一致）。整条进赛链路只有真鼠标点击能推进。
-//!
-//! 所以本模块不返回 `Act(Confirm)`，而是 push [`SideEffect::Click`] —— 由引擎
-//! 调 `EngineIo::click_norm` 走后台 `PostMessage`（不动全局光标、不抢前台焦点）。
-//! 只有**比赛内**（跳过横幅）和**结算页**才回到手柄动作，因为那两处游戏确实收手柄。
+//! 教练主页和参赛模式弹窗用后台点击，避免键序跨页确认默认的「取消」。
+//! 模式卡、比赛和结算页按各自页面规则使用手柄或鼠标。
 //!
 //! ## 实测页面链路（2026-12-01，逐页 OCR + 点击验证）
 //!
@@ -17,7 +10,7 @@
 //!   主界面        底部五卡「天梯巅峰赛」           (0.122, 0.790)
 //!   天梯选择页    四卡 2×2「天梯巅峰赛-教练」      (0.549, 0.605)
 //!   教练主页      「前往比赛」                    (0.105, 0.247)
-//!   模式弹窗      「连续比赛」                    (0.500, 0.630)
+//!   模式弹窗      「单场比赛」                    (0.500, 0.512)
 //!   场次弹窗      「下一步」                      (0.500, 0.570)
 //!   黑屏 loading  ~45 秒（没有任何词，只能等）
 //!   比赛内        「跳过比赛」→ 手柄 A
@@ -132,17 +125,12 @@ pub fn has_ladder_home_evidence(ocr: &OcrResult) -> bool {
 /// 天梯模式选择页（2×2 卡片）手柄导航：右 → 下（落焦右下「天梯巅峰赛-教练」）→ A。
 const MODE_SELECT_NAV: [ActionKind; 3] = [ActionKind::Right, ActionKind::Down, ActionKind::Confirm];
 
-/// 参赛模式弹窗手柄导航：默认焦点在底部「取消」，上×2 移到「单场比赛」→ A 确认。
-const MODE_DIALOG_NAV: [ActionKind; 3] = [ActionKind::Up, ActionKind::Up, ActionKind::Confirm];
-
 /// 启动页「开始游戏」按钮的兜底归一化坐标。
 const FALLBACK_START: (f64, f64) = (0.517, 0.808);
 /// 天梯选择页「天梯巅峰赛-教练」卡的兜底坐标。
 const FALLBACK_COACH_CARD: (f64, f64) = (0.549, 0.605);
 /// 教练主页「前往比赛」的兜底坐标。
 const FALLBACK_GO_MATCH: (f64, f64) = (0.105, 0.247);
-/// 「请选择参赛模式」弹窗里「单场比赛」的兜底坐标。
-const FALLBACK_SINGLE_MATCH: (f64, f64) = (0.500, 0.512);
 /// 「连续比赛」场次弹窗里「下一步」的兜底坐标。
 const FALLBACK_NEXT_STEP: (f64, f64) = (0.500, 0.570);
 /// 「上一场比赛被放弃」提示框里「确定」的兜底坐标。
@@ -158,29 +146,44 @@ const FALLBACK_ABANDONED_OK: (f64, f64) = (0.706, 0.949);
 /// 弹窗标题「连续比赛已完成」在 y≈0.442，蓝底「确认」按钮中心 (0.481, 0.691)。
 const FALLBACK_CONTINUOUS_DONE_OK: (f64, f64) = (0.481, 0.691);
 
-/// 解析本周可参赛场次（对应正式版 `PeakLadderBrain.ParsePlayableCount`）：
-/// 活动主页「本周可参赛场次: 40」行或弹窗「当前剩余参赛场次: 40」行，取该行最后一串数字；
-/// 无对应行或无数字时返回 `None`（绝不盲猜）。
-pub fn parse_playable_count(ocr: &OcrResult) -> Option<u32> {
-    // 先在每个词里找（单行合成词如 `"本周可参赛场次:0"`）
-    for line in ocr.lines() {
-        if !line.text.contains("本周可参赛场次") && !line.text.contains("当前剩余参赛场次") {
-            continue;
-        }
-        if let Some(n) = last_number_in(&line.text) {
-            return Some(n);
-        }
-    }
-    for w in &ocr.words {
-        let t = w.norm();
-        if !t.contains("本周可参赛场次") && !t.contains("当前剩余参赛场次") {
-            continue;
-        }
-        if let Some(n) = last_number_in(t.norm()) {
-            return Some(n);
+/// 限定到字段所在的卡片，再取紧跟标签的数字。整屏同行可能还有球员数据和段位奖励。
+fn field_number(ocr: &OcrResult, labels: &[&str], bounds: [f64; 4]) -> Option<u32> {
+    let [left, top, right, bottom] = bounds;
+    let region = OcrResult {
+        words: ocr.words.iter()
+            .filter(|w| (left..=right).contains(&w.x) && (top..=bottom).contains(&w.y))
+            .cloned().collect(),
+        ..Default::default()
+    };
+    for line in region.lines() {
+        // 规范化会丢掉小数点，保留数字分隔符，避免把 0.00 变成有效的 000。
+        let text = bot_vision::ocr::normalize(&line.text.replace(['.', '。', '．'], "-"));
+        for label in labels {
+            if let Some((_, value)) = text.split_once(label) {
+                let end = value.bytes().take_while(u8::is_ascii_digit).count();
+                if value[end..].starts_with('-') {
+                    continue;
+                }
+                if let Ok(n) = value[..end].parse() {
+                    return Some(n);
+                }
+            }
         }
     }
     None
+}
+
+fn is_mode_dialog(ocr: &OcrResult) -> bool {
+    bot_vision::popup::is_ladder_mode_dialog(ocr.words.iter().map(|w| w.text.as_str()))
+}
+
+/// 弹窗遮住了主页场次的末位，不能用底层数字补读。
+pub fn parse_playable_count(ocr: &OcrResult) -> Option<u32> {
+    if is_mode_dialog(ocr) || ocr.joined_contains("当前剩余参赛场次") {
+        field_number(ocr, &["当前剩余参赛场次"], [0.35, 0.33, 0.65, 0.54])
+    } else {
+        field_number(ocr, &["本周可参赛场次"], [0.04, 0.20, 0.30, 0.33])
+    }
 }
 
 fn last_number_in(s: &str) -> Option<u32> {
@@ -222,17 +225,9 @@ pub fn parse_global_rank(ocr: &OcrResult) -> Option<String> {
             }
         }
     }
-    // 2) 退一步在合成行里找（处理「全服排名 第45名」被合并成一行的情况）
-    for line in ocr.lines() {
-        if !line.text.contains("全服排名") && !line.text.contains("排名") {
-            continue;
-        }
-        if line.text.contains("未上榜") {
-            return Some("未上榜".to_string());
-        }
-        if let Some(n) = last_number_in(&line.text) {
-            return Some(format!("第{n}名"));
-        }
+    // 只取左下角排名卡上的数字，不能将同一行的天梯积分当作排名。
+    if let Some(n) = field_number(ocr, &["全服排名第", "全服排名"], [0.04, 0.60, 0.25, 0.86]) {
+        return Some(format!("第{n}名"));
     }
     // 3) 若「全服排名」下方紧跟纯数字词
     if let Some(anchor) = ocr
@@ -256,23 +251,7 @@ pub fn parse_global_rank(ocr: &OcrResult) -> Option<String> {
 
 /// 解析教练天梯主页中央「天梯积分: 2500」。
 pub fn parse_ladder_points(ocr: &OcrResult) -> Option<u32> {
-    for line in ocr.lines() {
-        if line.text.contains("天梯积分") || line.text.contains("天梯積分") {
-            if let Some(n) = last_number_in(&line.text) {
-                return Some(n);
-            }
-        }
-    }
-    for w in &ocr.words {
-        let ot = w.norm();
-        let s = ot.norm();
-        if s.contains("天梯积分") || s.contains("天梯積分") {
-            if let Some(n) = last_number_in(s) {
-                return Some(n);
-            }
-        }
-    }
-    None
+    field_number(ocr, &["天梯积分", "天梯積分"], [0.35, 0.63, 0.64, 0.81])
 }
 
 /// 解析教练天梯主页「当前段位」（如 `宗师联赛`）。
@@ -324,11 +303,8 @@ pub struct CnLadder {
     effects: Vec<SideEffect>,
     /// 已经尝试推进「开始游戏」几次（防死循环：启动页推不动时给出明确报错）。
     boot_clicks: u32,
-    /// 本场开赛前遇到「请选择参赛模式」弹窗的累计次数（跨屏计数，进比赛或 reset 清零）。
-    /// - 第 1 次：手柄 `上×2+A` 选「单场比赛」；
-    /// - 第 2 次：发出根因告警并改用后台鼠标点击「单场比赛」；
-    /// - 第 3 次及以上：发出明确输入异常警告，提示用户点击后未推进，排查输入/网络。
-    mode_dialog_visits: u32,
+    /// 上一轮疑似 0 场的页面。主页和弹窗分别复核，跨页不累计。
+    zero_candidate: Option<bool>,
     /// 本拍「同一页已经停了几轮」，来自 `ModuleContext::streak`。
     attempt: u32,
     /// 本轮天梯赛战绩统计（胜 / 平 / 负，单场只计一次）。
@@ -353,7 +329,7 @@ impl CnLadder {
             cooldown: 0,
             effects: Vec::new(),
             boot_clicks: 0,
-            mode_dialog_visits: 0,
+            zero_candidate: None,
             attempt: 0,
             wins: 0,
             draws: 0,
@@ -525,7 +501,7 @@ impl Scenario for CnLadder {
         self.cooldown = 0;
         self.effects.clear();
         self.boot_clicks = 0;
-        self.mode_dialog_visits = 0;
+        self.zero_candidate = None;
         self.attempt = 0;
         self.wins = 0;
         self.draws = 0;
@@ -548,6 +524,7 @@ impl Scenario for CnLadder {
         // 先记下「这一页已经停了几轮」。引擎给的 streak 是 1 起，画面一变就重置
         // —— 正好当「本页第几轮」用（正式版 CnAdvance 的 attempt 语义一致）。
         self.attempt = ctx.streak.max(1);
+        let previous_zero = self.zero_candidate.take();
 
         if self.phase == LadderPhase::Done {
             return StepOutcome::Done("国服天梯已完成".into());
@@ -579,7 +556,6 @@ impl Scenario for CnLadder {
         if ctx.screen == Screen::InMatch {
             self.queue.clear();
             self.cooldown = 0;
-            self.mode_dialog_visits = 0;
             self.match_result_recorded = false;
             self.foreign_escapes = 0;
             self.phase = LadderPhase::InMatch;
@@ -681,6 +657,11 @@ impl Scenario for CnLadder {
             return StepOutcome::Act(ActionKind::Back);
         }
 
+        let mode_dialog = is_mode_dialog(ctx.ocr);
+        if mode_dialog || ctx.ocr.contains("前往比赛") {
+            // 模式卡和教练主页可能共用同一个粗分类，不能把队尾的 A 带到下一层。
+            self.queue.clear();
+        }
         // 先吐完正在执行的手柄组合键队列（绑定来源页，切页或弹窗自动作废）。
         if let Some(action) = self.queue.peek_for(ctx.screen) {
             return StepOutcome::Act(action);
@@ -829,16 +810,29 @@ impl Scenario for CnLadder {
         // 关键约束：**越具体的页越先判**。天梯选择页的「天梯巅峰赛-教练」
         // 也包含「天梯巅峰赛」，主界面底部卡同理；顺序错了会点错层级。
 
-        let is_mode_dialog = ctx.ocr.contains("请选择参赛模式")
-            || ctx.ocr.contains("请選擇參賽模式")
-            || (ctx.ocr.contains("单场比赛") && ctx.ocr.contains("连续比赛"));
+        let left = parse_playable_count(ctx.ocr);
+        if left.is_some_and(|n| n > 0) {
+            self.finishing_zero_left = false;
+            self.zero_finish_ticks = 0;
+        }
+        if !self.finishing_zero_left && left == Some(0) {
+            if previous_zero != Some(mode_dialog) {
+                self.zero_candidate = Some(mode_dialog);
+                self.effects.push(SideEffect::RefreshNavigation);
+                self.effects.push(SideEffect::Log {
+                    level: "Info",
+                    text: "国服天梯：首次读到剩余 0 场，暂停操作并复核".into(),
+                });
+                return StepOutcome::Wait;
+            }
+            self.finishing_zero_left = true;
+        }
 
         // 0e) 本周可参赛场次用尽判定：
         // 若当前正盖着「请选择参赛模式」弹窗，先按 B（必要时后台点「取消」）关掉弹窗，
         // 露出教练天梯主页左下角的「全服排名 / 当前段位 / 天梯积分」后再输出完整战绩总结并自动停止。
-        if self.finishing_zero_left || parse_playable_count(ctx.ocr) == Some(0) {
-            self.finishing_zero_left = true;
-            if is_mode_dialog && self.zero_finish_ticks < 4 {
+        if self.finishing_zero_left {
+            if mode_dialog && self.zero_finish_ticks < 4 {
                 self.zero_finish_ticks = self.zero_finish_ticks.saturating_add(1);
                 if self.zero_finish_ticks <= 2 {
                     self.effects.push(SideEffect::Log {
@@ -861,38 +855,16 @@ impl Scenario for CnLadder {
             return StepOutcome::Done(summary);
         }
 
-        // 1) 模式弹窗：「请选择参赛模式」→ 优先手柄（上→上→A 选单场比赛），
-        //    选完单场比赛后弹窗会立刻关闭并短暂露出教练主页 3~5 秒再进黑屏加载，
-        //    因此必须留足够冷却（8 拍 ≈ 7 秒，若提前进 Loading/InMatch 会自动清零），
-        //    避免刚选完单场比赛又误点背后的「前往比赛」把弹窗重新打开。
-        if is_mode_dialog {
-            self.mode_dialog_visits = self.mode_dialog_visits.saturating_add(1);
-            if self.attempt < MOUSE_FALLBACK_ATTEMPT && self.mode_dialog_visits == 1 {
-                return self.begin_pad_seq(
-                    ctx.screen,
-                    &MODE_DIALOG_NAV,
-                    8,
-                    "检测到参赛模式弹窗，动作：🎮↑↑A（选单场比赛）",
-                );
+        // 首次弹窗默认选中取消。只点单场按钮，文字没读全时等待，避免误点底层主页。
+        if mode_dialog {
+            if let Some(w) = ctx.ocr.words.iter().find(|w| {
+                (0.38..=0.62).contains(&w.x) && (0.46..=0.57).contains(&w.y)
+                    && w.norm().norm() == "单场比赛"
+            }) {
+                self.click_word(Some(w), (w.x, w.y), "单场比赛");
+                // 弹窗关掉后主页短暂露出，等待加载，避免重新打开弹窗。
+                self.cooldown = 8;
             }
-            if self.mode_dialog_visits == 2 {
-                self.effects.push(SideEffect::Log {
-                    level: "Warn",
-                    text: "[根因告警] 「请选择参赛模式」再次弹出：上一轮手柄选「单场比赛」后未进入加载（可能焦点误落「取消」、手柄输入未生效或网络卡顿），本轮改用后台鼠标点击「单场比赛」".into(),
-                });
-            } else if self.mode_dialog_visits >= 3 {
-                self.effects.push(SideEffect::Log {
-                    level: "Warn",
-                    text: format!(
-                        "[根因告警] 「请选择参赛模式」已重复弹出第 {} 次，选择/点击「单场比赛」后仍无推进动作！疑似输入通道异常（手柄代理未生效或后台鼠标点击被系统/游戏拦截）或网络卡顿，请检查游戏输入设置",
-                        self.mode_dialog_visits
-                    ),
-                });
-            }
-            let w = Self::find_in_band(ctx.ocr, "单场比赛", 0.40, 0.65)
-                .or_else(|| Self::find_in_band(ctx.ocr, "單場比賽", 0.40, 0.65));
-            self.click_word(w, FALLBACK_SINGLE_MATCH, "单场比赛");
-            self.cooldown = 6;
             return StepOutcome::Wait;
         }
 
@@ -932,23 +904,10 @@ impl Scenario for CnLadder {
             }
             self.foreign_escapes = 0;
             self.phase = LadderPhase::LadderHome;
-            if self.attempt < MOUSE_FALLBACK_ATTEMPT {
-                let act = if self.attempt == 1 {
-                    ActionKind::Confirm
-                } else {
-                    ActionKind::Next
-                };
-                self.effects.push(SideEffect::Log {
-                    level: "Info",
-                    text: format!(
-                        "检测到教练主页「前往比赛」，动作：{}",
-                        if self.attempt == 1 { "🎮A" } else { "🎮RT" }
-                    ),
-                });
-                return StepOutcome::Act(act);
-            }
+            // 只发一次定点点击。主页切换有延迟，紧跟的 RT 可能落到新弹窗的取消上。
             let w = Self::find_in_band(ctx.ocr, "前往比赛", 0.10, 0.45);
             self.click_word(w, FALLBACK_GO_MATCH, "前往比赛");
+            self.cooldown = 2;
             return StepOutcome::Wait;
         }
 
@@ -1292,53 +1251,88 @@ mod tests {
     }
 
     #[test]
-    fn ladder_home_header_uses_pad_first_and_fallback_clicks_go_match() {
-        // 教练主页：优先手柄 A/RT，兜底点「前往比赛」而不是标题
-        let o = ocr(vec![
-            ("教练天梯巅峰赛", 0.114, 0.093),
-            ("前往比赛", 0.105, 0.247),
-            ("本周可参赛场次:40", 0.106, 0.285),
+    fn first_entry_clicks_home_once_then_single_match_without_pad_confirmation() {
+        let home = ocr(vec![
+            ("教练天梯巅峰赛", 0.210, 0.075),
+            ("前往比赛", 0.129, 0.228),
+            ("本周可参赛场次：20", 0.162, 0.265),
         ]);
+        let dialog = ocr(vec![
+            ("前往比赛", 0.129, 0.228),
+            ("本周可参赛场次：0", 0.151, 0.265),
+            ("请选择参赛模式", 0.500, 0.281),
+            ("当前剩余参赛场次：20", 0.500, 0.412),
+            ("单场比赛", 0.500, 0.515),
+            ("连续比赛", 0.500, 0.614),
+            ("取消", 0.500, 0.715),
+        ]);
+        assert_eq!(parse_playable_count(&dialog), Some(20));
         let mut m = CnLadder::new();
-        assert_eq!(
-            m.step(&ctx_streak(Screen::MainMenu, &o, cfg(), 1)),
-            StepOutcome::Act(ActionKind::Confirm)
-        );
-        assert_eq!(
-            m.step(&ctx_streak(Screen::MainMenu, &o, cfg(), 2)),
-            StepOutcome::Act(ActionKind::Next)
-        );
-        m.step(&ctx_streak(Screen::MainMenu, &o, cfg(), MOUSE_FALLBACK_ATTEMPT));
-        assert_eq!(clicks(&mut m), vec![(0.105, 0.247)]);
-        assert!(foreground_clicks(&mut m).is_empty());
+        for (i, o) in [&home, &home, &dialog, &dialog, &dialog, &home].into_iter().enumerate() {
+            let screen = if is_mode_dialog(o) { Screen::HasConfirm } else { Screen::MainMenu };
+            assert_eq!(m.step(&ctx_with(screen, o, cfg())), StepOutcome::Wait);
+            let expected = match i {
+                0 => vec![(0.129, 0.228)],
+                3 => vec![(0.500, 0.515)],
+                _ => vec![],
+            };
+            assert_eq!(clicks(&mut m), expected);
+        }
     }
 
     #[test]
-    fn mode_dialog_uses_pad_first_then_background_click_single_match() {
-        let o = ocr(vec![
-            ("请选择参赛模式", 0.500, 0.400),
-            ("单场比赛", 0.500, 0.512),
-            ("连续比赛", 0.500, 0.630),
-            ("取消", 0.500, 0.727),
-        ]);
+    fn mode_dialog_rechecks_zero_and_never_clicks_cancel_or_background() {
         let mut m = CnLadder::new();
-        assert_eq!(
-            m.step(&ctx_streak(Screen::HasConfirm, &o, cfg(), 1)),
-            StepOutcome::Act(ActionKind::Up)
-        );
-        assert_eq!(
-            m.step(&ctx_streak(Screen::HasConfirm, &o, cfg(), 2)),
-            StepOutcome::Act(ActionKind::Up)
-        );
-        assert_eq!(
-            m.step(&ctx_streak(Screen::HasConfirm, &o, cfg(), 3)),
-            StepOutcome::Act(ActionKind::Confirm)
-        );
+        let mut dialog = ocr(vec![
+            ("请选择参赛模式", 0.5, 0.28),
+            ("本周可参赛场次：0", 0.16, 0.26),
+            ("前往比赛", 0.13, 0.23),
+            ("连续比赛", 0.5, 0.61),
+            ("取消", 0.5, 0.71),
+        ]);
+        assert_eq!(parse_playable_count(&dialog), None);
+        assert_eq!(m.step(&ctx_with(Screen::HasConfirm, &dialog, cfg())), StepOutcome::Wait);
+        assert!(clicks(&mut m).is_empty());
+        dialog.words.push(OcrWord::new("单场比赛", 0.5, 0.51, 0.06, 0.03));
+        dialog.words.push(OcrWord::new("当前剩余参赛场次：0", 0.5, 0.41, 0.14, 0.03));
+        assert_eq!(m.step(&ctx_with(Screen::HasConfirm, &dialog, cfg())), StepOutcome::Wait);
+        assert!(clicks(&mut m).is_empty());
+        dialog.words.last_mut().unwrap().text = "当前剩余参赛场次：20".into();
+        assert_eq!(m.step(&ctx_with(Screen::HasConfirm, &dialog, cfg())), StepOutcome::Wait);
+        assert_eq!(clicks(&mut m), vec![(0.5, 0.51)]);
+    }
 
-        let mut m2 = CnLadder::new();
-        m2.step(&ctx_streak(Screen::HasConfirm, &o, cfg(), MOUSE_FALLBACK_ATTEMPT));
-        assert_eq!(clicks(&mut m2), vec![(0.500, 0.512)]);
-        assert!(foreground_clicks(&mut m2).is_empty());
+    #[test]
+    fn modal_count_rejects_scores_and_decimals() {
+        for (value, expected) in [("20", Some(20)), ("0", Some(0)), ("0.00", None), ("2-0", None)] {
+            let o = ocr(vec![
+                ("2-0", 0.10, 0.52),
+                ("当前剩余参赛场次：", 0.45, 0.52),
+                (value, 0.54, 0.52),
+                ("场均失球：0.00", 0.79, 0.52),
+            ]);
+            assert_eq!(parse_playable_count(&o), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn numeric_fields_do_not_consume_other_columns() {
+        let mut o = ocr(vec![
+            ("本周可参赛场次：", 0.15, 0.265),
+            ("20", 0.215, 0.266),
+            ("球员评分：0", 0.80, 0.266),
+            ("全服排名", 0.167, 0.742),
+            ("天梯积分：", 0.47, 0.741),
+            ("２６４４", 0.54, 0.741),
+            ("巅峰联赛2700分段位奖励", 0.736, 0.747),
+            ("还差56分", 0.925, 0.749),
+        ]);
+        assert_eq!(parse_playable_count(&o), Some(20));
+        assert_eq!(parse_ladder_points(&o), Some(2644));
+        assert_eq!(parse_global_rank(&o), None);
+        o.words.retain(|w| !matches!(w.text.as_str(), "20" | "２６４４"));
+        assert_eq!(parse_playable_count(&o), None);
+        assert_eq!(parse_ladder_points(&o), None);
     }
 
     #[test]
@@ -1536,6 +1530,8 @@ mod tests {
         ]);
         assert_eq!(parse_playable_count(&o), Some(0));
         let mut m = CnLadder::new();
+        assert_eq!(m.step(&ctx_with(Screen::MainMenu, &o, cfg())), StepOutcome::Wait);
+        assert!(m.effects.contains(&SideEffect::RefreshNavigation));
         let step = m.step(&ctx_with(Screen::MainMenu, &o, cfg()));
         match step {
             StepOutcome::Done(msg) => assert!(msg.contains("已用尽")),
@@ -1611,6 +1607,7 @@ mod tests {
         let mut m = CnLadder::new();
         let mut points = std::collections::BTreeSet::new();
         for streak in NUDGE_FROM_ATTEMPT..(NUDGE_FROM_ATTEMPT + 6) {
+            m.cooldown = 0; // 独立检查每一档偏移。
             m.step(&ctx_streak(Screen::MainMenu, &o, cfg(), streak));
             for (x, y) in clicks(&mut m) {
                 assert!((x - 0.105).abs() <= 0.02, "x 偏移过大：{x}");
@@ -1672,6 +1669,7 @@ mod tests {
             ("连续比赛", 0.500, 0.610),
             ("取消", 0.500, 0.715),
         ]);
+        assert_eq!(m.step(&ctx_with(Screen::HasConfirm, &dialog_zero, cfg())), StepOutcome::Wait);
         let step1 = m.step(&ctx_with(Screen::HasConfirm, &dialog_zero, cfg()));
         assert_eq!(step1, StepOutcome::Act(ActionKind::Back));
 

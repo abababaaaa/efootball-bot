@@ -886,6 +886,27 @@ pub fn classify_prepared(
         hit!(Screen::GachaPage, "抽取界面");
     }
 
+    // 国际服活动中心发奖只有标题、收件箱、数量、OK 四个词，常常没有 YOLO 弹窗框。
+    // 先认盖在活动页上的收件箱结果，再认带右下角「下一步」的奖励进度页。
+    if !ctx.cn && !contains_any(j, &["取消", "支付", "付款", "购买", "消耗", "兑换确认"]) {
+        if contains_any(j, &["活动中心奖励", "我的联赛奖励"])
+            && contains_any(j, &["已发送至收件箱", "已发放至收件箱", "已送至收件箱"])
+            && has_ok_button(j, ws)
+        {
+            hit!(Screen::HasConfirm, "奖励已发送至收件箱 + OK");
+        }
+        let campaign = lines.iter().any(|(y, t)| *y < 0.24 && t.contains("campaign"));
+        let next = probe.campaign_next || ws.iter().any(|w| {
+            w.x > 0.65 && w.y > 0.80 && w.norm.contains("下一步")
+        });
+        if campaign && next && !dets.center_dialog_panel && !dets.center_confirm
+            && !contains(j, "当前位置")
+            && contains_any(j, &["活动期间", "主要奖励", "小型奖励", "奖励的格子数"])
+        {
+            hit!(Screen::CampaignGridPage, "活动奖励进度 + 右下下一步");
+        }
+    }
+
     // ---- 1. 难度选择页：置顶判定 ----
     // 该页覆盖在联赛主页上，画面同时含「前往比赛/赛程表」等主页词，
     // 不先判会被 LeaguePage 抢走盲按 A（实机 difficulty_2~4）。
@@ -1667,6 +1688,28 @@ mod tests {
 
     fn run(words: Vec<OcrSnapshotWord>, probe: ProbeInput, ctx: ClassifyContext) -> Screen {
         classify(&ocr(words), &probe, DetCounts::default(), ctx, Thresholds::default()).screen
+    }
+
+    #[test]
+    fn festive_rewards_and_receipt_beat_generic_button_and_background() {
+        let p = ProbeInput { badge_ratio: 1.0, corner_content_ratio: 1.0,
+            mean_luma: 0.265, ..Default::default() };
+        let receipt = vec![w("活动中心奖励", 0.50, 0.24), w("奖励已发送至收件箱", 0.50, 0.33),
+            w("×1", 0.50, 0.58), w("OK", 0.50, 0.936)];
+        assert_eq!(run(receipt.clone(), p, Default::default()), Screen::HasConfirm);
+        let mut track = vec![w("Festive Season Campaign", 0.2, 0.09),
+            w("距离下一个主要奖励的格子数:52", 0.78, 0.24),
+            w("机会交易", 0.77, 0.33), w("下一步", 0.89, 0.94)];
+        let with_button = |words| classify(&ocr(words), &p,
+            DetCounts { btn_confirm: 1, ..Default::default() },
+            Default::default(), Thresholds::default()).screen;
+        assert_eq!(with_button(track.clone()), Screen::CampaignGridPage);
+        track.extend(receipt);
+        assert_eq!(with_button(track.clone()), Screen::HasConfirm);
+        track.push(w("付款确认", 0.5, 0.25));
+        assert_eq!(with_button(track), Screen::PaymentConfirmDialog);
+        assert_ne!(run(vec![w("活动中心奖励", 0.5, 0.24), w("OK", 0.5, 0.935)],
+            p, Default::default()), Screen::HasConfirm);
     }
 
     #[test]

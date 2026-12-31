@@ -176,6 +176,10 @@ pub struct ItemPurchase {
     bought: Vec<usize>,
     // 发出购买键后 next_target 已前进，弹窗仍属于原目标。
     pending_exp: Option<usize>,
+    /// 仅记录本轮物品列表明确显示「使用中」的倍率，按过购买键不算。
+    active_exp: Option<u32>,
+    panel_recheck: bool,
+    focus_recheck: bool,
     verify_retries: u32,
     satisfied: bool,
     insufficient_points: bool,
@@ -211,6 +215,9 @@ impl ItemPurchase {
             targets,
             bought: Vec::new(),
             pending_exp: None,
+            active_exp: None,
+            panel_recheck: false,
+            focus_recheck: false,
             verify_retries: 0,
             satisfied: false,
             insufficient_points: false,
@@ -277,6 +284,9 @@ impl ItemPurchase {
     pub fn reset_after_match(&mut self) {
         self.bought.clear();
         self.pending_exp = None;
+        self.active_exp = None;
+        self.panel_recheck = false;
+        self.focus_recheck = false;
         self.verify_retries = 0;
         self.satisfied = false;
         self.insufficient_points = false;
@@ -361,6 +371,10 @@ impl ItemPurchase {
             _ => "经验加成核验失败，已暂停开赛，请检查物品和积分".to_string(),
         });
         self.warn(format!("购买流程退出：{reason}"));
+        self.pending_exp = None;
+        self.active_exp = None;
+        self.focus_recheck = false;
+        self.panel_recheck = false;
         self.phase = PurchasePhase::Idle;
         self.insufficient_points = false;
         self.nav_attempts = 0;
@@ -394,8 +408,8 @@ impl ItemPurchase {
     }
 
     /// 本轮该不该动（队列 + 冷却）。
-    fn gate(&mut self) -> Option<StepOutcome> {
-        if let Some(a) = self.queue.peek_for(self.queue_screen) {
+    fn gate(&mut self, queued: Option<ActionKind>) -> Option<StepOutcome> {
+        if let Some(a) = queued {
             return Some(StepOutcome::Act(a));
         }
         if self.cooldown > 0 {
@@ -436,6 +450,8 @@ impl ItemPurchase {
         ) {
             return None;
         }
+        // peek_for 会标记在途，每拍只读取一次，否则重试的确认键会被提前消费。
+        let mut queued = self.queue.peek_for(screen);
         if self.phase == PurchasePhase::Buying && !items::is_insufficient_points_dialog(ocr) {
             let item_list_now = is_item_list(ocr);
             let has_dialog_words = ocr.joined_contains_any(&["取消", "确认", "确定", "確定"]);
@@ -444,26 +460,38 @@ impl ItemPurchase {
                     screen,
                     Screen::PurchaseDialog | Screen::PaymentConfirmDialog | Screen::HasConfirm
                 ) || ocr.joined_contains("取消"));
-            let retry = self.queue.peek_for(screen) == Some(ActionKind::Confirm);
+            let retry = queued == Some(ActionKind::Confirm);
             if (dialog && self.cooldown == 0) || retry || (dialog && self.pending_exp.is_some()) {
                 let idx = self.pending_exp.or_else(|| self.next_target().map(|(i, _)| i));
                 if let Some(i) = idx.filter(|&i| self.targets[i].kind == items::ItemKind::ExpBoost) {
                     let want = items::exp_digit(&self.targets[i].level);
-                    let actual = detect_focused_item_text(frame, ocr)
-                        .as_deref()
-                        .and_then(items::exp_multiplier)
-                        .or_else(|| {
-                            // 弹窗没有列表高亮时，仅采用页面上唯一的倍率。
-                            if !dialog {
-                                return None;
-                            }
-                            let lines = ocr.lines();
-                            let mut digits = lines.iter().filter_map(|l| items::exp_multiplier(&l.text));
-                            let first = digits.next()?;
-                            digits.all(|n| n == first).then_some(first)
-                        });
+                    let replacing = dialog && self.pending_exp.is_some()
+                        && bot_vision::popup::is_replace_dialog(ocr);
+                    let actual = if replacing {
+                        // 覆盖提示里的「目前」「使用中」和背景列表均不能代表新买的倍率。
+                        // 若正文明确列出新档位，仍然要校验。
+                        ocr.lines().iter().find_map(|line| {
+                            let s = &line.text;
+                            ["替换为", "覆盖为", "购买"].iter()
+                                .find_map(|key| s.split_once(key).and_then(|(_, new)| items::exp_multiplier(new)))
+                        })
+                    } else {
+                        detect_focused_item_text(frame, ocr)
+                            .as_deref()
+                            .and_then(items::exp_multiplier)
+                            .or_else(|| {
+                                if !dialog {
+                                    return None;
+                                }
+                                let lines = ocr.lines();
+                                let mut digits = lines.iter().filter_map(|l| items::exp_multiplier(&l.text));
+                                let first = digits.next()?;
+                                digits.all(|n| n == first).then_some(first)
+                            })
+                    };
                     if actual.is_some_and(|n| n != want) || (retry && !dialog && actual.is_none()) {
                         self.queue.clear();
+                        queued = None;
                         self.cooldown = 0;
                         if self.pending_exp.take().is_some() {
                             self.bought.retain(|&j| j != i);
@@ -476,7 +504,7 @@ impl ItemPurchase {
                 }
             }
         }
-        if let Some(out) = self.gate() {
+        if let Some(out) = self.gate(queued) {
             return Some(out);
         }
 
@@ -574,10 +602,37 @@ impl ItemPurchase {
 
     /// 面板核验（正式版 `EvaluatePanelAsync`）。
     fn evaluate_panel(&mut self, ocr: &OcrResult) -> StepOutcome {
+        let target_exp = self.targets.iter().find(|t| t.kind == items::ItemKind::ExpBoost)
+            .map(|t| items::exp_digit(&t.level));
+        let panel_exp = target_exp.and_then(|_| items::panel_exp_multiplier(ocr));
+        if let Some(want) = target_exp {
+            if !self.panel_recheck && panel_exp.is_none_or(|n| n < want) {
+                // 下一帧即使丢了面板标题也留在核验阶段，避免退回主页直接开赛。
+                self.phase = PurchasePhase::PanelChecking;
+                self.nav_attempts = 0;
+                self.panel_recheck = true;
+                if panel_exp.is_some() {
+                    self.active_exp = None;
+                }
+                self.effects.push(SideEffect::RefreshNavigation);
+                self.info(format!("未确认 {want}x 经验加成，重新读取使用中的物品"));
+                return StepOutcome::Wait;
+            }
+        }
+        self.panel_recheck = false;
+        let active_exp = self.active_exp.take();
+        // 重新取帧后面板仍缺字时，只接受本次列表中已核实的使用中行。
+        // 面板明确显示较低档时，以最新读数为准。
+        let exp = panel_exp.or(active_exp);
         self.bought.clear();
         let mut missing = Vec::new();
         for (i, t) in self.targets.iter().enumerate() {
-            if is_owned(ocr, t) {
+            let owned = if t.kind == items::ItemKind::ExpBoost {
+                exp.is_some_and(|n| n >= items::exp_digit(&t.level))
+            } else {
+                is_owned(ocr, t)
+            };
+            if owned {
                 self.bought.push(i);
             } else {
                 missing.push(self.describe(t));
@@ -594,8 +649,14 @@ impl ItemPurchase {
         self.verify_retries = self.verify_retries.saturating_add(1);
         if self.verify_retries >= MAX_VERIFY_RETRIES {
             self.phase = PurchasePhase::Idle;
-            if self.targets.iter().enumerate().any(|(i, t)| t.kind == items::ItemKind::ExpBoost && !self.bought.contains(&i)) {
-                return StepOutcome::Error("多次核验仍缺经验加成，已停止开赛，请检查物品和积分".into());
+            if let Some((_, target)) = self.targets.iter().enumerate()
+                .find(|(i, t)| t.kind == items::ItemKind::ExpBoost && !self.bought.contains(i))
+            {
+                let actual = panel_exp.map(|n| format!("{n}x")).unwrap_or_else(|| "未读到倍率".into());
+                let want = items::exp_digit(&target.level);
+                let reason = format!("经验加成核验未通过（目标 {want}x，物品面板：{actual}），已停止开赛，请检查使用中的物品和积分");
+                self.effects.push(SideEffect::Capture { tag: "exp-check".into(), reason: reason.clone() });
+                return StepOutcome::Error(reason);
             }
             self.satisfied = true;
             let n = missing.len();
@@ -872,6 +933,9 @@ impl ItemPurchase {
         // 「使用中」预检：已购、变灰 → 跳过（不移动，光标行不变）。
         if let Some(row) = find_item_row(ocr, &target) {
             if row.in_use {
+                if target.kind == items::ItemKind::ExpBoost {
+                    self.active_exp = items::exp_multiplier(&row.text);
+                }
                 self.info(format!("「{label}」已在使用中，跳过购买"));
                 self.bought.push(idx);
                 return Some(Self::wait(1500));
@@ -888,8 +952,14 @@ impl ItemPurchase {
 
         let focus = detect_focused_item_text(frame, ocr);
         let step = if target.kind == crate::items::ItemKind::ExpBoost {
-            items::item_scan_step_exp_boost(ocr, &target, focus.as_deref())
-                .unwrap_or(ItemScanAction::Down)
+            let scan = items::item_scan_step_exp_boost(ocr, &target, focus.as_deref());
+            if scan.is_none() && !self.focus_recheck {
+                self.focus_recheck = true;
+                self.effects.push(SideEffect::RefreshNavigation);
+                return Some(StepOutcome::Wait);
+            }
+            self.focus_recheck = false;
+            scan.unwrap_or(ItemScanAction::Down)
         } else if focus
             .as_deref()
             .map(|f| item_line_matches(f, &target))
@@ -1357,6 +1427,31 @@ mod tests {
     }
 
     #[test]
+    fn deferred_exp_confirm_is_revalidated_and_sent_once() {
+        let o = items_page(&[("经验值:3x 使用中", 0.40), ("经验值:4x", 0.55)]);
+        let mut pixels = vec![0u8; 300 * 300 * 4];
+        pixels[51 * 3600..59 * 3600].fill(255);
+        let frame = Some((pixels.as_slice(), 300, 300));
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        for receipt in [bot_engine::ActionReceipt::Deferred, bot_engine::ActionReceipt::Failed,
+            bot_engine::ActionReceipt::Sent] {
+            assert_eq!(b.step(Screen::ItemList, &o, frame), Some(StepOutcome::Act(ActionKind::Confirm)));
+            b.on_action_receipt(ActionKind::Confirm, receipt);
+        }
+        assert_eq!(b.step(Screen::ItemList, &o, frame), Some(StepOutcome::Wait));
+        let dialog = ocr(vec![word("是否覆盖目前的物品？", 0.5, 0.35),
+            word("经验值:3x 使用中", 0.5, 0.4), word("取消", 0.5, 0.7)]);
+        b.cooldown = 0;
+        assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), None);
+        assert_eq!(b.pending_exp, Some(0));
+        let wrong = ocr(vec![word("是否覆盖目前的物品？", 0.5, 0.35),
+            word("替换为经验值:2x", 0.5, 0.4), word("取消", 0.5, 0.7)]);
+        assert_eq!(b.step(Screen::PurchaseDialog, &wrong, None), Some(StepOutcome::Act(ActionKind::Back)));
+    }
+
+    #[test]
     fn wrong_exp_dialog_cancels_the_pending_purchase() {
         let mut b = buyer_exp4x();
         b.phase = PurchasePhase::Buying;
@@ -1443,6 +1538,50 @@ mod tests {
         assert_eq!(b.step(Screen::LeaguePage, &home, None), Some(StepOutcome::Wait));
         assert!(matches!(b.step(Screen::LeaguePage, &home, None), Some(StepOutcome::Error(_))));
         assert!(!b.satisfied());
+    }
+
+    #[test]
+    fn exp_missing_rechecks_a_fresh_panel_before_using_a_retry() {
+        let mut b = buyer_exp4x();
+        let o = home_items_missing();
+        assert_eq!(b.step(Screen::LeaguePage, &o, None), Some(StepOutcome::Wait));
+        assert!(b.take_effects().contains(&SideEffect::RefreshNavigation));
+        assert_eq!(b.verify_retries, 0);
+        assert_eq!(b.step(Screen::LeaguePage, &home_items_satisfied(), None),
+            Some(StepOutcome::Act(ActionKind::RsLeft)));
+        assert!(b.satisfied());
+    }
+
+    #[test]
+    fn a_lower_tier_then_missing_text_cannot_reuse_the_old_list_or_start_a_match() {
+        let mut b = buyer_exp4x();
+        b.active_exp = Some(4);
+        assert_eq!(b.step(Screen::LeaguePage, &home_items_missing(), None), Some(StepOutcome::Wait));
+        let lost_panel = ocr(vec![word("前往比赛", 0.1, 0.25)]);
+        assert_eq!(b.step(Screen::LeaguePage, &lost_panel, None), Some(StepOutcome::Wait));
+        let unreadable = ocr(vec![word("前往比赛", 0.1, 0.25), word("使用的物品", 0.8, 0.2)]);
+        assert_eq!(b.step(Screen::LeaguePage, &unreadable, None), Some(StepOutcome::Act(ActionKind::RsLeft)));
+        assert!(!b.satisfied());
+        assert_eq!(b.phase(), PurchasePhase::GoingPoints);
+    }
+
+    #[test]
+    fn only_verified_in_use_row_can_cover_an_unreadable_panel_for_this_match() {
+        let home = ocr(vec![word("前往比赛", 0.1, 0.25), word("使用的物品", 0.8, 0.2)]);
+        let list = items_page(&[("状态:普通+", 0.30), ("经验值:４ × 使用中", 0.40)]);
+        for (panel, expected) in [(&home, true), (&home_items_missing(), false)] {
+            let mut b = buyer_exp4x();
+            b.phase = PurchasePhase::Buying;
+            assert_eq!(b.step(Screen::ItemList, &list, None), Some(StepOutcome::Wait));
+            assert_eq!(b.active_exp, Some(4));
+            b.phase = PurchasePhase::Idle;
+            run(&mut b, Screen::LeaguePage, panel);
+            assert_eq!(b.satisfied(), expected);
+            b.reset_after_match();
+            assert_eq!(b.active_exp, None);
+            run(&mut b, Screen::LeaguePage, &home);
+            assert!(!b.satisfied());
+        }
     }
 
     #[test]

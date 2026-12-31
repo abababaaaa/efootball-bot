@@ -2655,6 +2655,58 @@ mod tests {
         assert_eq!(slot_snapshot(), [true, false, false, false]);
     }
 
+    #[test]
+    #[ignore = "EBOT_LADDER_HOME 和 EBOT_LADDER_DIALOG 指向同一轮国服天梯主页和参赛模式截图"]
+    fn ladder_home_and_mode_capture() {
+        use bot_modules::cn_ladder::{parse_ladder_points, parse_playable_count};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut client = crate::vision_client::VisionClient::new();
+        assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
+        let mut read = |path: &str| {
+            let (pixels, w, h) = bot_capture::load_png_bgra(path).unwrap();
+            let seq = client.upload_frame(&pixels, w, h).unwrap();
+            let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
+            let (words, _, _) = client.wait_ocr_full(id, 5000).expect("OCR 超时");
+            let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
+            crate::brain_adapter::snapshot_to_ocr(&snap)
+        };
+        let home = read(&std::env::var("EBOT_LADDER_HOME").unwrap());
+        let dialog = read(&std::env::var("EBOT_LADDER_DIALOG").unwrap());
+        assert_eq!(parse_playable_count(&home), Some(20));
+        assert_eq!(parse_playable_count(&dialog), Some(20));
+        assert_eq!(parse_ladder_points(&home), Some(2644));
+        assert_eq!(bot_modules::cn_ladder::parse_global_rank(&home).as_deref(), Some("第219名"));
+
+        use bot_engine::{Screen, SideEffect};
+        use bot_modules::{ModuleContext, Scenario, StepOutcome};
+        let mut ladder = bot_modules::cn_ladder::CnLadder::new();
+        let mut clicks = Vec::new();
+        for (ocr, screen) in [
+            (&home, Screen::LeaguePage),
+            (&home, Screen::LeaguePage),
+            (&dialog, Screen::HasConfirm),
+            (&dialog, Screen::HasConfirm),
+            (&dialog, Screen::HasConfirm),
+            (&home, Screen::LeaguePage),
+        ] {
+            let ctx = ModuleContext {
+                screen, ocr, streak: 1, matches_done: 0, key_matches: 0,
+                frame: None, dets: &[], config: Default::default(),
+            };
+            assert_eq!(ladder.step(&ctx), StepOutcome::Wait);
+            for effect in ladder.take_effects() {
+                if let SideEffect::Click { x, y, foreground, .. } = effect {
+                    assert!(!foreground);
+                    clicks.push((x, y));
+                }
+            }
+        }
+        eprintln!("场次 20，天梯积分 2644，后台点击 {clicks:?}");
+        assert_eq!(clicks.len(), 2);
+        assert!((clicks[0].0 - 0.129).abs() < 0.015 && (clicks[0].1 - 0.228).abs() < 0.015);
+        assert!((clicks[1].0 - 0.500).abs() < 0.015 && (clicks[1].1 - 0.515).abs() < 0.015);
+    }
+
     /// 离线全图 OCR + 像素探针，按日期分层抽样。独立截图不能冒充连续视频帧。
     #[test]
     #[ignore = "需要本机 dist/captures 历史截图和模型"]

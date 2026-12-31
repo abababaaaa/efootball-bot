@@ -458,6 +458,8 @@ pub trait ModuleBrain {
 pub enum SideEffect {
     /// 写一条运行日志。`level` 用引擎既有的字符串约定（Info/Warn/Error/Success）。
     Log { level: &'static str, text: String },
+    /// 下一轮强制取新帧并重新识别整屏，避免用缓存的 OCR 重复确认停机条件。
+    RefreshNavigation,
     /// 把当前帧按标签存盘（训练帧采集用）。
     Capture { tag: String, reason: String },
     /// 在游戏客户区内按归一化坐标（0~1）点一下鼠标。
@@ -1729,7 +1731,15 @@ impl<I: EngineIo> Engine<I> {
                     .iter()
                     .any(|kw| joined.contains(kw))
                 });
-        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield && !cn_giftcode_dialog {
+        let ladder_mode_dialog = page == Screen::HasConfirm
+            && self.session.module_id() == Some(bot_core::catalog::ids::CN_DAILY)
+            && self.brain.is_some()
+            && self.io.ocr_result().is_some_and(|ocr| {
+                bot_vision::popup::is_ladder_mode_dialog(ocr.words.iter().map(|w| w.text.as_str()))
+            });
+        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield
+            && !cn_giftcode_dialog && !ladder_mode_dialog
+        {
             self.io.popup_probe()
         } else { None };
         let popup_priority = popup.as_ref().is_some_and(|p| p.action != PopupAction::None);
@@ -1796,6 +1806,7 @@ impl<I: EngineIo> Engine<I> {
                 match effect {
                     SideEffect::Log { level, text } => self.io.log(level, &text),
                     SideEffect::Capture { tag, reason } => self.io.capture_frame(&tag, &reason),
+                    SideEffect::RefreshNavigation => self.io.refresh_navigation(),
                     SideEffect::Click {
                         x,
                         y,
@@ -2830,6 +2841,7 @@ mod tests {
         probes: VecDeque<Option<ReconnectProbe>>,
         /// 每帧返回的弹窗焦点识别结论（队列空了就一直返回 `None`）。
         popups: VecDeque<Option<PopupProbe>>,
+        ocr: Option<OcrSnapshot>,
         /// 每帧返回的「右下角下一步」快通道结论（队列空了就一直返回 `None`）。
         quicks: VecDeque<Option<QuickHint>>,
         /// 每帧返回的页面文字指纹（队列空了就一直返回 `None`，即不参与活性判定）。
@@ -2871,6 +2883,7 @@ mod tests {
                 nav_refreshes: 0,
                 probes: VecDeque::new(),
                 popups: VecDeque::new(),
+                ocr: None,
                 quicks: VecDeque::new(),
                 signatures: VecDeque::new(),
                 probe_alive: None,
@@ -2889,6 +2902,9 @@ mod tests {
     }
 
     impl EngineIo for FakeIo {
+        fn ocr_result(&mut self) -> Option<OcrSnapshot> {
+            self.ocr.clone()
+        }
         fn observe(&mut self) -> anyhow::Result<Observation> {
             self.observe_calls += 1;
             if self.fail_observe {
@@ -4549,6 +4565,28 @@ mod tests {
             "第 1、2 轮按 A，第 3 轮后台点击，第 4 轮试 RT"
         );
         assert_eq!(e.io_mut().clicks, vec![(0.92, 0.93)]);
+    }
+
+    #[test]
+    fn ladder_mode_dialog_bypasses_generic_confirm_on_first_frame() {
+        for (title, expected) in [
+            ("请选择参赛模式", ActionKind::Up),
+            ("挑战失败", ActionKind::Confirm),
+        ] {
+            let mut io = FakeIo::new(vec![obs(Screen::HasConfirm)]);
+            io.ocr = Some(OcrSnapshot {
+                words: vec![OcrSnapshotWord {
+                    text: title.into(), x: 0.5, y: 0.28, w: 0.2, h: 0.05,
+                }],
+                ..Default::default()
+            });
+            io.popups.push_back(Some(popup_probe(PopupAction::PressConfirm, "默认焦点")));
+            let mut e = Engine::new(io, cfg());
+            e.start(bot_core::catalog::ids::CN_DAILY, None).unwrap();
+            e.set_brain(Box::new(UpBrain));
+            e.step();
+            assert_eq!(e.io_mut().actions, vec![expected]);
+        }
     }
 
     #[test]

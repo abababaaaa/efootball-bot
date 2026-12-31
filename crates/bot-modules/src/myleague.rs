@@ -973,6 +973,11 @@ impl Scenario for MyLeague {
         //
         // 放在比赛内早退**之后**是刻意的：地图页永远不该在比赛中出现，
         // 真出现了说明识别出了问题，此时按 Y/↑ 会操控球员。
+        // 节日奖励轨道也有「机会交易」物品，不能被活动地图的消费弹窗抢走。
+        if ctx.screen == Screen::CampaignGridPage && !crate::post_match::is_map(ctx.ocr) {
+            self.nav_queue.clear();
+            return StepOutcome::Act(ActionKind::Confirm);
+        }
         if let Some(out) = self.step_post_match(ctx) {
             self.nav_queue.clear();
             return out;
@@ -1318,6 +1323,14 @@ mod tests {
     use super::*;
     use bot_vision::OcrWord;
     use crate::ModuleConfig;
+
+    #[test]
+    fn festive_track_advances_without_spending_map_steps() {
+        let o = ocr_with(&["Festive Season Campaign", "主要奖励", "获取机会交易", "下一步"]);
+        let mut m = ml();
+        let c = ctx(&o, Screen::CampaignGridPage, ModuleConfig::default());
+        assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Confirm));
+    }
 
     #[test]
     fn arriving_at_hub_revokes_menu_navigation() {
@@ -1974,7 +1987,9 @@ mod tests {
         me.phase = MlPhase::Result;
         let o = ocr_with(&["我的联赛", "前往比赛", "使用的物品", "经验值:2x"]);
         let c = ctx(&o, Screen::MainMenu, ModuleConfig::default());
-        // 复位后「缺项」会被重新发现 → 先收回面板，再走向兑换积分。
+        // 复位后先用新帧复核低档倍率，再收回面板走向兑换积分。
+        assert_eq!(me.step(&c), StepOutcome::Wait);
+        assert!(me.take_effects().contains(&SideEffect::RefreshNavigation));
         assert_eq!(me.step(&c), StepOutcome::Act(ActionKind::RsLeft));
         assert_eq!(me.phase(), MlPhase::Home);
         assert_eq!(me.matches_seen, 1, "同一场只 +1 次");

@@ -246,7 +246,11 @@ pub fn is_advice_panel(ocr: &OcrResult) -> bool {
 
 /// 挑战清单：标题词，或两列卡号特征。
 pub fn is_challenge_list(ocr: &OcrResult) -> bool {
-    ocr.joined_contains("挑战清单") || has_challenge_list_card_numbers(ocr)
+    has_challenge_title(ocr) || has_challenge_list_card_numbers(ocr)
+}
+
+fn has_challenge_title(ocr: &OcrResult) -> bool {
+    ocr.lines().iter().any(|line| line.y < 0.22 && line.text.contains("挑战清单"))
 }
 
 /// 挑战解锁弹窗：★必须先于挑战清单。
@@ -425,6 +429,13 @@ pub fn classify(ocr: &OcrResult, frame: Frame<'_>) -> WkScreen {
         return WkScreen::ChallengeUnlockPopup;
     }
     if is_challenge_list(ocr) {
+        // 半透明提示下仍能读到清单。只认居中按钮，避免把底栏「确认」误当成弹窗。
+        if ocr.words.iter().any(|w| {
+            (0.30..=0.70).contains(&w.x) && (0.40..0.85).contains(&w.y)
+                && matches!(w.norm().norm(), "确认" | "确定" | "继续" | "下一步" | "取消")
+        }) {
+            return WkScreen::EntryPopup;
+        }
         return WkScreen::ChallengeList;
     }
     // 7) 建议面板：★必须先于盖层弹窗。
@@ -508,7 +519,7 @@ pub struct WkChallengeCard {
 /// 挑战清单是否带「两列卡号 + 底栏返回」的特征。
 ///
 /// 判据（C# 原样）：卡号带 `h>=0.08 && 0.15<=y<=0.40 && x<0.72`，归一化后去掉非数字，
-/// 末两位是数字且不是 `00`；左右两列**都有**，且屏上有「返回」。
+/// 左右两列都有独立两位卡号，且底栏有「返回」。
 pub fn has_challenge_list_card_numbers(ocr: &OcrResult) -> bool {
     let (mut left, mut right) = (false, false);
     for w in &ocr.words {
@@ -520,33 +531,39 @@ pub fn has_challenge_list_card_numbers(ocr: &OcrResult) -> bool {
             }
         }
     }
-    left && right && ocr.joined_contains("返回")
+    left && right && any_word_at(ocr, "返回", |w| w.y > 0.80)
 }
 
 /// 从一枚词里读出「挑战卡号」。
 ///
 /// 返回 `(卡号, 列)`；不是卡号返回 `None`。
 fn card_number_of(w: &OcrWord) -> Option<(i64, usize)> {
-    if w.h < 0.08 || !(0.15..=0.40).contains(&w.center_y()) || w.x >= 0.72 {
+    read_card_number(w, false)
+}
+
+/// 标题和返回键同时存在时，允许大号卡号漏掉前导 0、字框略矮或把 01 读成 OI。
+/// 仅在两列卡号区读取独立数字，不从奖励、日期、比分和进度里截取卡号。
+fn read_card_number(w: &OcrWord, titled: bool) -> Option<(i64, usize)> {
+    let min_h = if titled { 0.055 } else { 0.08 };
+    if w.h < min_h || !(0.15..=0.40).contains(&w.y) || !(0.06..0.72).contains(&w.x) {
         return None;
     }
-    let digits: String = w
-        .norm()
-        .norm()
-        .to_uppercase()
-        .replace('O', "0")
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    if digits.len() < 2 {
+    let mut number = String::new();
+    let text = w.text.trim().trim_start_matches('#').trim_end_matches('.');
+    for c in text.chars() {
+        number.push(match c {
+            '0'..='9' => c,
+            '０'..='９' => char::from_u32(c as u32 - 0xfee0)?,
+            'o' | 'O' => '0',
+            'I' | 'l' | '|' if number == "0" => '1',
+            _ => return None,
+        });
+    }
+    if number.len() > 2 || (!titled && number.len() != 2) {
         return None;
     }
-    let tail = &digits[digits.len() - 2..];
-    if tail == "00" {
-        return None;
-    }
-    let n: i64 = tail.parse().ok()?;
-    Some((n, if w.x < 0.33 { 0 } else { 1 }))
+    let n = number.parse::<i64>().ok()?;
+    (n > 0).then_some((n, if w.x < 0.33 { 0 } else { 1 }))
 }
 
 /// 扫描挑战清单上的全部卡（按卡号升序，同号去重）。
@@ -554,8 +571,11 @@ fn card_number_of(w: &OcrWord) -> Option<(i64, usize)> {
 /// 锁与勾都要像素帧；没有帧时两者恒 `false`（宁可多按一次 A，也不误判成「已通关」）。
 pub fn scan_challenge_cards(ocr: &OcrResult, frame: Frame<'_>) -> Vec<WkChallengeCard> {
     let mut out: Vec<WkChallengeCard> = Vec::new();
+    let titled = has_challenge_title(ocr)
+        && ocr.words.iter().any(|w| w.y > 0.80 && w.norm().contains("返回"))
+        && !is_challenge_card_home(ocr);
     for w in &ocr.words {
-        let Some((index, slot)) = card_number_of(w) else {
+        let Some((index, slot)) = read_card_number(w, titled) else {
             continue;
         };
         if out.iter().any(|c| c.index == index) {
@@ -1345,6 +1365,29 @@ mod tests {
             word("返回", 0.05, 0.95),
         ]);
         assert!(!has_challenge_list_card_numbers(&low), "y 超带不算卡号");
+    }
+
+    #[test]
+    fn challenge_title_in_body_and_dates_are_not_a_list() {
+        let o = ocr(vec![word("点击查看挑战清单", 0.50, 0.56),
+            big_word("2026", 0.20, 0.25, 0.10), big_word("OVR 99", 0.50, 0.25, 0.10),
+            word("返回", 0.05, 0.95)]);
+        assert!(!is_challenge_list(&o));
+    }
+
+    #[test]
+    fn titled_challenges_accept_short_card_numbers_without_reward_noise() {
+        for label in ["1", "01", "０１", "OI", "0l", "#01", "01."] {
+            let o = ocr(vec![
+                word("挑战清单", 0.2, 0.09), word("返回", 0.1, 0.92),
+                big_word(label, 0.2, 0.25, 0.065), big_word("02", 0.5, 0.25, 0.065),
+                big_word("1/1", 0.5, 0.32, 0.09), big_word("5000 GP", 0.2, 0.32, 0.09),
+            ]);
+            let cards = scan_challenge_cards(&o, None);
+            assert_eq!(cards.iter().map(|c| (c.index, c.slot)).collect::<Vec<_>>(),
+                vec![(1, 0), (2, 1)], "{label}");
+            assert!(!has_challenge_list_card_numbers(&o));
+        }
     }
 
     #[test]

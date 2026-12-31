@@ -25,6 +25,15 @@
 
 use crate::{OcrResult, OcrWord};
 
+/// 三选一的天梯参赛弹窗由天梯模块选单场，通用弹窗逻辑不能确认默认的「取消」。
+pub fn is_ladder_mode_dialog<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    let text = crate::ocr::normalize(&words.collect::<String>());
+    text.contains("选择参赛模式")
+        || (text.contains("单场比赛") && text.contains("连续比赛"))
+        || (text.contains("当前剩余参赛场次")
+            && (text.contains("单场比赛") || text.contains("即刻进入教练天梯")))
+}
+
 /// 高光判定阈值（0~255 的亮度中位数）。
 pub const FOCUSED_BUTTON_LUMA: i32 = 120;
 /// 最高与次高至少差这么多才认为「读出了焦点」，否则算读不出。
@@ -424,10 +433,16 @@ pub fn decide_with_hints(
     frame: Option<(&[u8], u32, u32)>,
     hints: PopupHints,
 ) -> (PopupAction, String) {
-    if ocr.is_some_and(|o| o.joined_contains("我的联赛奖励")
-        && o.joined_contains("收件箱") && o.joined_contains("OK")
-        && !o.joined_contains_any(&["取消", "支付", "购买"])) {
-        return (PopupAction::PressConfirm, "我的联赛奖励已发送至收件箱，确认领取提示".into());
+    if ocr.is_some_and(|o| {
+        o.joined_contains_any(&["我的联赛奖励", "活动中心奖励"])
+            && o.joined_contains("收件箱")
+            && (o.words.iter().any(|w| matches!(w.norm().norm(), "ok" | "0k"))
+                || o.words.windows(2).any(|pair| {
+                    matches!(pair[0].norm().norm(), "o" | "0") && pair[1].norm().norm() == "k"
+                }))
+            && !o.joined_contains_any(&["取消", "支付", "付款", "购买", "消耗", "兑换确认"])
+    }) {
+        return (PopupAction::PressConfirm, "奖励已发送至收件箱，确认领取提示".into());
     }
     // 若 YOLO 框出了弹窗大框，优先只看弹窗内部的 OCR 文字，彻底隔离半透明背景的「返回/取消」干扰。
     let scoped_ocr = match (ocr, hints.dialog_box) {
@@ -727,6 +742,14 @@ mod tests {
             decide(Some(&stats), Some((&buf, 1280, 720))).0,
             PopupAction::None
         );
+    }
+
+    #[test]
+    fn activity_inbox_ok_below_popup_band() {
+        let o = ocr(vec![("活动中心奖励", 0.5, 0.24), ("奖励已发送至收件箱", 0.5, 0.33),
+            ("x1", 0.5, 0.58), ("0K", 0.5, 0.94)]);
+        let hints = PopupHints { dialog_box: Some([0.5, 0.45, 0.5, 0.5]), ..Default::default() };
+        assert_eq!(decide_with_hints(Some(&o), None, hints).0, PopupAction::PressConfirm);
     }
 
     #[test]

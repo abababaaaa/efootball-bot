@@ -329,9 +329,10 @@ pub fn is_insufficient_points_dialog(ocr: &bot_vision::OcrResult) -> bool {
 pub fn level_digit(text: &str) -> Option<u32> {
     let norm: String = text
         .chars()
+        .filter(|c| !c.is_whitespace())
         .map(|c| match c {
-            '×' | '✕' | '╳' => 'x',
-            'X' | 'Ｘ' => 'x',
+            '×' | '✕' | '╳' | 'X' | 'Ｘ' | 'ｘ' | '倍' => 'x',
+            '０'..='９' => char::from_u32(c as u32 - 0xfee0).unwrap(),
             other => other,
         })
         .collect();
@@ -342,12 +343,17 @@ pub fn level_digit(text: &str) -> Option<u32> {
         }
         if i > 0 {
             if let Some(d) = chars[i - 1].to_digit(10) {
+                if i >= 2 && chars[i - 2].is_ascii_digit() {
+                    continue;
+                }
                 return Some(d);
             }
         }
         if let Some(next) = chars.get(i + 1) {
             if let Some(d) = next.to_digit(10) {
-                return Some(d);
+                if !chars.get(i + 2).is_some_and(char::is_ascii_digit) {
+                    return Some(d);
+                }
             }
         }
     }
@@ -385,7 +391,7 @@ pub fn cond_rank(word: &str) -> u32 {
 /// 把 OCR 词表合成物品行（按 Y 升序），并标出「使用中」。
 ///
 /// 「使用中」可能是同一行的独立词，所以判据是「同一条目」：
-/// 行文字含 `使用中`，或有另一行与它中心 Y 相差 < 0.05 且含 `使用中`。
+/// 不向邻行传播，独立标记在 find_item_row 中按距离归属。
 pub fn scan_item_rows(ocr: &bot_vision::OcrResult) -> Vec<MlItemRow> {
     let mut lines: Vec<_> = ocr
         .lines()
@@ -434,7 +440,7 @@ pub fn find_item_row(
             let want = exp_digit(&target.level);
             hit = rows
                 .iter()
-                .position(|r| r.text.contains("经验值") && r.in_use && level_digit(&r.text).map_or(false, |d| d >= want))
+                .position(|r| r.text.contains("经验值") && r.in_use && exp_multiplier(&r.text).is_some_and(|d| d >= want))
                 .or_else(|| {
                     rows.iter().position(|r| {
                         r.text.contains("经验值")
@@ -470,12 +476,14 @@ pub fn find_item_row(
     }
     let idx = hit?;
     let center_y = rows[idx].center_y;
-    // 「使用中」可能是同一条目里另起一行的独立标记（正式版原注释）。
-    let in_use = rows[idx].in_use
-        || rows
-            .iter()
-            .enumerate()
-            .any(|(i, r)| i != idx && (r.center_y - center_y).abs() < 0.05 && r.in_use);
+    // 只有独立的「使用中」可以归到最近的唯一物品行，不能借用相邻 3x 的状态。
+    let in_use = rows[idx].in_use || rows.iter().any(|marker| {
+        let gap = (marker.center_y - center_y).abs();
+        marker.text.trim() == "使用中" && gap < 0.05 && rows.iter().all(|other| {
+            other.index == idx || other.text.trim() == "使用中"
+                || (other.center_y - marker.center_y).abs() > gap + 0.002
+        })
+    });
     Some(MlItemRow {
         in_use,
         ..rows[idx].clone()
@@ -635,8 +643,35 @@ pub fn item_scan_step_exp_boost(
 }
 
 pub(crate) fn exp_multiplier(text: &str) -> Option<u32> {
-    let compact: String = text.split_whitespace().collect();
-    level_digit(&compact).filter(|n| (2..=4).contains(n))
+    level_digit(text).filter(|n| (2..=4).contains(n))
+}
+
+/// 主页同时显示赛果、积分和物品，倍率只能取自物品面板的经验行。
+/// 保留原始乘号。OCR 有时将标签和倍率拆开，中心高度也会略有差异。
+pub(crate) fn panel_exp_multiplier(ocr: &bot_vision::OcrResult) -> Option<u32> {
+    let right_panel = ocr.find_all("使用的物品").iter().any(|w| w.x > 0.60);
+    let in_panel = |w: &bot_vision::OcrWord| !right_panel || w.x >= 0.60;
+    for anchor in &ocr.words {
+        if !in_panel(anchor) || !anchor.norm().contains("经验") {
+            continue;
+        }
+        let mut row = vec![anchor];
+        row.extend(ocr.words.iter().filter(|w| {
+            in_panel(w) && w.x > anchor.x && (w.y - anchor.y).abs() <= 0.021
+                && w.left() - anchor.right() <= 0.12
+        }));
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let text: String = row.iter().map(|w| w.text.as_str()).collect();
+        let text = text.replace("經驗", "经验");
+        let Some((_, suffix)) = text.split_once("经验") else { continue };
+        let end = ["有效场数", "剩余", "状态", "教练"].iter()
+            .filter_map(|word| suffix.find(word)).min().unwrap_or(suffix.len());
+        let value = &suffix[..end];
+        if let Some(n) = exp_multiplier(value) {
+            return Some(n);
+        }
+    }
+    None
 }
 
 /// 当前页是否**已经有**满足目标的道具（正式版 `IsOwned`）。
@@ -644,9 +679,7 @@ pub fn is_owned(ocr: &bot_vision::OcrResult, target: &ItemTarget) -> bool {
     match target.kind {
         ItemKind::ExpBoost => {
             let want = exp_digit(&target.level);
-            ocr.lines().iter().any(|l| {
-                l.text.contains("经验值") && level_digit(&l.text).map_or(false, |d| d >= want)
-            })
+            panel_exp_multiplier(ocr).is_some_and(|d| d >= want)
         }
         ItemKind::CoachBoost => ocr.lines().iter().any(|l| l.text.contains("教练")),
         ItemKind::ConditionBoost => {
@@ -893,6 +926,18 @@ mod tests {
     }
 
     #[test]
+    fn active_lower_tier_does_not_mark_the_adjacent_upgrade_in_use() {
+        for rows in [
+            vec![("经验值:3x使用中", 0.4, 0.36, 0.03), ("经验值:4x", 0.4, 0.40, 0.03)],
+            vec![("经验值:3x", 0.4, 0.34, 0.03), ("使用中", 0.8, 0.36, 0.03),
+                 ("经验值:4x", 0.4, 0.40, 0.03)],
+        ] {
+            let row = find_item_row(&screen(&rows), &ItemTarget::new(ItemKind::ExpBoost, "4x")).unwrap();
+            assert!(row.text.contains("4x") && !row.in_use);
+        }
+    }
+
+    #[test]
     fn find_item_row_ignores_unrelated_categories() {
         let ocr = screen(&[("租借球员", 0.5, 0.40, 0.03)]);
         assert!(find_item_row(&ocr, &ItemTarget::new(ItemKind::ExpBoost, "4x")).is_none());
@@ -937,6 +982,23 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn panel_exp_uses_its_own_label_and_nearby_multiplier() {
+        let target = ItemTarget::new(ItemKind::ExpBoost, "4x");
+        for value in ["４ ｘ", "4 ×", "×4", "4倍"] {
+            let o = screen(&[("使用的物品", 0.8, 0.22, 0.03),
+                ("3x", 0.2, 0.4, 0.03), ("经验值加成", 0.76, 0.40, 0.03),
+                (value, 0.85, 0.417, 0.03)]);
+            assert!(is_owned(&o, &target), "{value}");
+        }
+        for value in ["3x", "14x", "有效场数4", "x40", ""] {
+            let o = screen(&[("使用的物品", 0.8, 0.22, 0.03),
+                ("4x", 0.2, 0.4, 0.03), ("经验值加成", 0.76, 0.40, 0.03),
+                (value, 0.85, 0.40, 0.03)]);
+            assert!(!is_owned(&o, &target), "{value}");
+        }
     }
 
     #[test]

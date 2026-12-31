@@ -1789,7 +1789,7 @@ impl WeeklyEvent {
                     self.set_phase(WkPhase::Flow);
                     return Some(self.wait(600));
                 }
-                return Some(self.press_confirm("挑战清单弹窗：确认"));
+                return Some(self.handle_popup(ctx, "挑战清单弹窗"));
             }
             S::ChallengeList => {}
             _ => {
@@ -1823,6 +1823,10 @@ impl WeeklyEvent {
                 return Some(self.wait(900));
             }
             self.ch_missing += 1;
+            if self.ch_missing == 1 {
+                // 左移结束后强制重新取整屏，不能连续拿同一份缺字的缓存判卡片消失。
+                self.effects.push(SideEffect::RefreshNavigation);
+            }
             match brain::decide_challenge_vanish(self.ch_missing, self.ch_cursor_done, self.ch_vanish_rescans)
             {
                 brain::ChallengeVanish::WaitFrame => return Some(self.wait(1000)),
@@ -1839,6 +1843,11 @@ impl WeeklyEvent {
                     return Some(self.begin_one(ActionKind::Back, 2200));
                 }
                 brain::ChallengeVanish::Abort => {
+                    let visible: Vec<_> = cards.iter().map(|c| c.index).collect();
+                    let reason = format!("挑战清单未读到卡 {}，可见卡号 {visible:?}，OCR {} 词",
+                        self.ch_scan, ctx.ocr.words.len());
+                    self.warn(reason.clone());
+                    self.effects.push(SideEffect::Capture { tag: "challenge-missing".into(), reason });
                     self.ch_retreat_blacklist = true;
                     self.ch_retreat_reenter = false;
                     let slot = self.slot_index;
@@ -2302,6 +2311,11 @@ impl Scenario for WeeklyEvent {
             return StepOutcome::Yield;
         }
         self.in_match = false;
+
+        if ctx.screen == Screen::CampaignGridPage && !crate::post_match::is_map(ctx.ocr) {
+            self.queue.clear();
+            return StepOutcome::Act(ActionKind::Confirm);
+        }
 
         // 赛后活动任务页（活动地图）：不是任何模块的流程，命中就交出去。
         //
@@ -2826,6 +2840,40 @@ mod tests {
     }
 
     #[test]
+    fn challenge_overlay_interrupts_left_sequence_without_counting_missing_cards() {
+        let mut m = WeeklyEvent::new();
+        m.challenge_mode = true;
+        m.phase = WkPhase::ChallengeList;
+        let mut o = ocr(vec![word("挑战清单", 0.2, 0.09), word("返回", 0.1, 0.92),
+            word("确认", 0.9, 0.92)]);
+        assert_eq!(m.step(&ctx(&o, Screen::HasConfirm)), StepOutcome::Act(ActionKind::Left));
+        o.words.push(word("确认", 0.5, 0.65));
+        assert_eq!(brain::classify(&o, None), WkScreen::EntryPopup);
+        for _ in 0..12 {
+            assert_ne!(m.step(&ctx(&o, Screen::HasConfirm)), StepOutcome::Act(ActionKind::Left));
+        }
+        assert_eq!((m.ch_missing, m.ch_vanish_rescans), (0, 0));
+        assert!(m.done_slots.is_empty());
+    }
+
+    #[test]
+    fn challenge_missing_first_card_refreshes_before_retry() {
+        let mut m = WeeklyEvent::new();
+        m.challenge_mode = true;
+        m.phase = WkPhase::ChallengeList;
+        m.ch_scan_ready = true;
+        let mut o = ocr(vec![word("挑战清单", 0.2, 0.09), word("返回", 0.1, 0.92)]);
+        assert_eq!(m.step(&ctx(&o, Screen::HasConfirm)), StepOutcome::Wait);
+        assert!(m.take_effects().contains(&SideEffect::RefreshNavigation));
+        o.words.push(big("1", 0.20, 0.25, 0.065));
+        for _ in 1..frames(1000) {
+            assert_eq!(m.step(&ctx(&o, Screen::HasConfirm)), StepOutcome::Wait);
+        }
+        assert_eq!(m.step(&ctx(&o, Screen::HasConfirm)), StepOutcome::Act(ActionKind::Confirm));
+        assert!(m.done_slots.is_empty());
+    }
+
+    #[test]
     fn checked_card_moves_right() {
         let o = ocr(vec![
             big("01", 0.20, 0.25, 0.10),
@@ -2961,7 +3009,7 @@ mod tests {
 
     #[test]
     fn reset_clears_the_phase() {
-        let o = texts(&["挑战清单"]);
+        let o = ocr(vec![word("挑战清单", 0.2, 0.09)]);
         let c = ctx(&o, Screen::MainMenu);
         let mut w = WeeklyEvent::new();
         w.challenge_mode = true;
