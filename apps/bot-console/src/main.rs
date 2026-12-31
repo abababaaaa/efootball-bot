@@ -3875,6 +3875,68 @@ impl ConsoleApp {
         self.pending_activate_window = true;
     }
 
+    /// 从错误现场跳转时关闭遮罩，复用正常导航，不改采集开关、不提交反馈。
+    fn open_error_help(&mut self, mode: NavMode, cx: &mut Context<Self>) {
+        self.close_abnormal_stop_modal();
+        self.start_blocked_modal = None;
+        self.proxy_deployed_modal = None;
+        self.proxy_guide_modal = None;
+        self.log_detail_modal = None;
+        self.log_context_menu = None;
+        self.update_dialog = false;
+        self.runs.panel = None;
+        self.runs.toast = None;
+        self.close_search();
+        self.goto(mode, cx);
+    }
+
+    fn update_failed(&self) -> bool {
+        self.update_status.starts_with("检查更新失败")
+            || self.update_status.starts_with("[Error] 更新失败")
+    }
+
+    fn error_help(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let enabled = self.settings.read_with(cx, |s, _| {
+            (s.cfg.FrameDump.Enabled, s.cfg.Learning.CollectSuspicious)
+        });
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap(px(7.))
+            .p(px(10.))
+            .rounded(px(ui::R_MD))
+            .bg(ui::c(ui::BG_APP))
+            .border_1()
+            .border_color(ui::c(ui::BORDER_CARD))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(ui::c(ui::TEXT_STRONG))
+                    .child(screenshot_advice(enabled)),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(ui::clickable(
+                        ui::btn_sm_outline("开发者选项"),
+                        "error-help-dev",
+                        cx,
+                        |me, cx| me.open_error_help(NavMode::DevTools, cx),
+                    ))
+                    .child(ui::clickable(
+                        ui::btn_primary_sm("前往反馈"),
+                        "error-help-feedback",
+                        cx,
+                        |me, cx| me.open_error_help(NavMode::Feedback, cx),
+                    )),
+            )
+            .into_any_element()
+    }
+
     /// 关闭非正常结束弹窗并登记释放其 GPUI sprite atlas 纹理。
     fn close_abnormal_stop_modal(&mut self) {
         if let Some(old_modal) = self.abnormal_stop_modal.take() {
@@ -6465,6 +6527,16 @@ fn find_exe(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 
 // MARK: 渲染
 
+fn screenshot_advice((frames, suspicious): (bool, bool)) -> String {
+    let status = match (frames, suspicious) {
+        (false, false) => "请在开发者选项中开启「训练数据采集（存帧）」和「可疑帧收集（排障）」。",
+        (true, false) => "「训练数据采集（存帧）」已开启，请再开启「可疑帧收集（排障）」。",
+        (false, true) => "「可疑帧收集（排障）」已开启，请再开启「训练数据采集（存帧）」。",
+        (true, true) => "「训练数据采集（存帧）」和「可疑帧收集（排障）」均已开启。",
+    };
+    format!("{status}更改将在下次挂机时生效。为帮助我们定位并修复问题，请在复现后将相关截图和反馈包一起发送。")
+}
+
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 先把上一帧（或上几帧）换下来的预览纹理从 sprite atlas 里摘掉。
@@ -6622,6 +6694,9 @@ impl Render for ConsoleApp {
                     .justify_center()
                     .child(
                         v_flex()
+                            .id("proxy-guide-card")
+                            .max_h(gpui::relative(0.94))
+                            .overflow_y_scrollbar()
                             .w(px(480.))
                             .max_w(px(520.))
                             .p(px(20.))
@@ -6650,6 +6725,7 @@ impl Render for ConsoleApp {
                                 detail,
                             ))
                             .child(ui::tip_row("操作提示", ui::Tone::Info, tip))
+                            .child(self.error_help(cx))
                             .child(
                                 h_flex()
                                     .w_full()
@@ -6705,6 +6781,7 @@ impl Render for ConsoleApp {
                 .child(
                     v_flex()
                         .id("start-blocked-card")
+                        .max_h(gpui::relative(0.94))
                         .w(px(460.))
                         .max_w(px(500.))
                         .p(px(20.))
@@ -6714,6 +6791,7 @@ impl Render for ConsoleApp {
                         .border_1()
                         .border_color(ui::c(ui::WARN))
                         .on_click(|_, _, cx| cx.stop_propagation())
+                        .overflow_y_scrollbar()
                         .child(
                             h_flex()
                                 .gap(px(8.))
@@ -6733,6 +6811,7 @@ impl Render for ConsoleApp {
                             title,
                             detail,
                         ))
+                        .child(self.error_help(cx))
                         .child(
                             h_flex()
                                 .w_full()
@@ -6789,6 +6868,8 @@ impl Render for ConsoleApp {
                 .child(
                     v_flex()
                         .id("log-detail-card")
+                        .max_h(gpui::relative(0.94))
+                        .overflow_y_scrollbar()
                         .w(px(580.))
                         .max_w(px(640.))
                         .p(px(18.))
@@ -6818,7 +6899,9 @@ impl Render for ConsoleApp {
                         .child(
                             div()
                                 .w_full()
+                                .id("log-detail-text")
                                 .max_h(px(300.))
+                                .overflow_y_scrollbar()
                                 .p(px(12.))
                                 .rounded(px(ui::R_MD))
                                 .bg(ui::c(ui::LOG_BOX))
@@ -6829,6 +6912,9 @@ impl Render for ConsoleApp {
                                 .text_color(ui::c(ui::TEXT_STRONG))
                                 .child(line.text.clone()),
                         )
+                        .when(matches!(line.level, bot_sys::LogLevel::Warn | bot_sys::LogLevel::Error), |el| {
+                            el.child(self.error_help(cx))
+                        })
                         .child(
                             h_flex()
                                 .w_full()
@@ -6907,6 +6993,8 @@ impl Render for ConsoleApp {
                 .child(
                     v_flex()
                         .id("proxy-deployed-card")
+                        .max_h(gpui::relative(0.94))
+                        .overflow_y_scrollbar()
                         .w(px(520.))
                         .max_w(px(580.))
                         .p(px(20.))
@@ -6988,7 +7076,7 @@ impl Render for ConsoleApp {
                                     .text_size(px(12.))
                                     .text_color(ui::c(ui::DANGER))
                                     .child(format!("未投放目录失败原因：{err}")),
-                            )
+                            ).child(self.error_help(cx))
                         })
                         .child(
                             h_flex()
@@ -7072,7 +7160,7 @@ impl Render for ConsoleApp {
                         .id("abnormal-stop-card")
                         .w(px(620.))
                         .max_w(px(680.))
-                        .max_h(px(700.))
+                        .max_h((window.viewport_size().height - px(32.)).min(px(790.)))
                         .p(px(20.))
                         .gap(px(12.))
                         .rounded(px(ui::R_LG))
@@ -7213,6 +7301,8 @@ impl Render for ConsoleApp {
                                     )
                                 }),
                         )
+                        // 固定在滚动区外，截图或排查建议很长时也能直接跳转。
+                        .child(self.error_help(cx))
                         // 底部操作按钮
                         .child(
                             h_flex()
@@ -7433,7 +7523,7 @@ impl Render for ConsoleApp {
                                     })
                                     .child(
                                         div()
-                                            .id("page-scroll")
+                                            .id(("page-scroll", mode.index()))
                                             .flex_1()
                                             .min_h_0()
                                             .overflow_y_scrollbar()
@@ -8673,6 +8763,17 @@ mod plan_tests {
 #[cfg(test)]
 mod shell_tests {
     use crate::nav::{NavMode, TopSection};
+
+    #[test]
+    fn error_help_covers_both_screenshot_settings_without_asking_to_reenable() {
+        for flags in [(false, false), (false, true), (true, false), (true, true)] {
+            let text = super::screenshot_advice(flags);
+            assert!(text.contains("训练数据采集（存帧）") && text.contains("可疑帧收集（排障）"));
+            assert_eq!(text.contains("均已开启"), flags.0 && flags.1);
+            assert_eq!(text.contains("请再开启"), flags.0 != flags.1);
+            assert!(text.contains("下次挂机") && text.contains("截图和反馈包"));
+        }
+    }
 
     #[test]
     fn settings_like_pages_share_one_panel() {

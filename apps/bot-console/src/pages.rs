@@ -1301,7 +1301,11 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     )
                     .into_any_element()
                 } else if app.pad_status_is_bad() {
-                    ui::tip_row("执行异常", ui::Tone::Danger, SharedString::from(app.pad_status_text()))
+                    v_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(ui::tip_row("执行异常", ui::Tone::Danger, SharedString::from(app.pad_status_text())))
+                        .child(app.error_help(cx))
                         .into_any_element()
                 } else {
                     ui::tip_row("执行结果", ui::Tone::Success, SharedString::from(app.pad_status_text()))
@@ -1546,6 +1550,7 @@ pub fn update(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     // 进度/结论单独一行：按钮宽度固定，不能在按钮里挤长文案。
                     div().mt(px(8.)).child(ui::note(app.update_status.clone())),
                 )
+                .when(app.update_failed(), |el| el.child(app.error_help(cx)))
                 .into_any_element()
         }
         _ => ui::card()
@@ -2531,6 +2536,16 @@ pub fn feedback(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
             ),
         )
         .child(div().mt(px(10.)).child(ui::note(app.diag_status.clone())))
+        .when(!app.diag_status.starts_with("生成失败"), |el| {
+            el.child(div().mt(px(10.)).child(ui::note(
+                "定时存帧不会自动打包。请在开发者选项中打开存帧目录或可疑帧目录，检查截图中的个人信息后，将相关截图随反馈包发送。",
+            )))
+            .child(ui::clickable(
+                ui::btn_sm_outline("开发者选项"), "feedback-dev", cx,
+                |me, cx| me.goto(NavMode::DevTools, cx),
+            ))
+        })
+        .when(app.diag_status.starts_with("生成失败"), |el| el.child(app.error_help(cx)))
         .into_any_element()
 }
 
@@ -2706,7 +2721,7 @@ pub fn devtools(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                 .gap(px(10.))
                 .child(ui::card_title("训练数据采集（存帧）"))
                 .child(ui::bullet(
-                    "面向开发调试：挂机时按间隔自动保存画面 JPG，积累识别模型训练集，普通用户无需开启",
+                    "挂机时按间隔保存游戏画面 JPG，帮助复现识别问题。反馈时请另附相关截图，排查完可关闭。",
                 ))
                 .child(app.switch_row_with(
                     "启用：挂机时按间隔自动保存画面 JPG",
@@ -2734,7 +2749,14 @@ pub fn devtools(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .child(
             ui::card()
                 .gap(px(10.))
-                .child(ui::card_title("可疑帧收集（排障）"))
+                .child(
+                    h_flex().w_full().items_center().justify_between()
+                        .child(ui::card_title("可疑帧收集（排障）"))
+                        .child(ui::clickable(
+                            ui::btn_sm_outline("前往反馈"), "dev-feedback", cx,
+                            |me, cx| me.goto(NavMode::Feedback, cx),
+                        )),
+                )
                 .child(ui::bullet(
                     "挂机遇到低置信度 / 判定卡住 / 残留页 B 退回，以及路过主菜单、比赛页、周活动/锦标赛卡片、联赛主页等主要页面时，自动保存当前画面 JPG + 原因说明。只写图片，不改变任何挂机动作。",
                 ))

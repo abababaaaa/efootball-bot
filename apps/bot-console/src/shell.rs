@@ -1218,7 +1218,10 @@ pub fn update_dialog(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> gpui::AnyEle
                         .border_color(ui::c(ui::BORDER_LINE))
                         .px(px(22.))
                         .py(px(16.))
-                        .child(notes),
+                        .child(notes)
+                        .when(!done && app.update_failed(), |el| {
+                            el.child(div().mt(px(12.)).child(app.error_help(cx)))
+                        }),
                 )
                 .when(
                     info.is_some()

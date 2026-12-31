@@ -592,6 +592,9 @@ impl ConsoleApp {
                 me.runs.expanded = if open { None } else { Some(i) };
                 cx.notify();
             }));
+            if open && (r.end == End::Interrupted || r.errors > 0) {
+                list = list.child(self.error_help(cx));
+            }
         }
         list
     }
