@@ -44,15 +44,13 @@ const SPECS: &[(&str, &str)] = &[
     ("Net.MaxLatencyMs", ""),
     ("Net.Filter", ""),
     ("Net.NewTarget", "输入 IP 或域名"),
-    // 反馈页的补充说明：只进诊断包，不落配置
-    ("Feedback.Note", "（在此输入补充说明）"),
     // 国服礼包码：手动补充临时礼包码
     ("CnGiftCode.ManualCode", "手动输入礼包码，点右侧「添加并勾选」"),
 ];
 
 /// 纯 UI 状态（不落配置）的键。
 fn is_ui_only(key: &str) -> bool {
-    key == "Search" || key.starts_with("Net.") || key.starts_with("Feedback.") || key == "CnGiftCode.ManualCode"
+    key == "Search" || key.starts_with("Net.") || key == "CnGiftCode.ManualCode"
 }
 
 /// 初始文案：能从配置读就读配置，读不到用这里的默认值。
@@ -74,7 +72,6 @@ fn initial(cfg: &AppConfig, key: &str) -> String {
         "Net.MaxLatencyMs" => "150".into(),
         "Net.Filter" => String::new(),
         "Net.NewTarget" => String::new(),
-        "Feedback.Note" => String::new(),
         _ => String::new(),
     }
 }

@@ -105,8 +105,11 @@ jobs:
           $cur = $env:GITHUB_REF_NAME.TrimStart('v')
           $prevTag = $null
           try {
-            $rels = gh release list --limit 20 --json tagName | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object { $_.tagName -ne $env:GITHUB_REF_NAME } | Select-Object -First 1).tagName
+            $pre = '${{ steps.meta.outputs.prerelease }}' -eq 'true'
+            $rels = gh release list --limit 20 --exclude-drafts --json tagName,isPrerelease | ConvertFrom-Json
+            $prevTag = ($rels | Where-Object {
+              $_.tagName -ne $env:GITHUB_REF_NAME -and ($pre -or !$_.isPrerelease)
+            } | Select-Object -First 1).tagName
           } catch { Write-Host "list releases failed: $_" }
           if (-not $prevTag) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
           $prev = $prevTag.TrimStart('v')
@@ -121,14 +124,8 @@ jobs:
             exit 0
           }
           $name = "Ebot-r-$prev-to-$cur.ebdp"
-          $outPath = "release-artifact\$name"
-          # Ebot-r.exe 是 Windows GUI 子系统程序，必须用 Start-Process -Wait 同步等待其退出。
-          $proc = Start-Process -FilePath '.\release-artifact\Ebot-r.exe' `
-            -ArgumentList @('--make-delta', 'prev\Ebot-r.exe', 'release-artifact\Ebot-r.exe', $outPath) `
-            -Wait -PassThru -NoNewWindow
-          if ($proc.ExitCode -ne 0 -or -not (Test-Path $outPath)) {
-            throw "make-delta failed: exit=$($proc.ExitCode) exists=$(Test-Path $outPath)"
-          }
+          ./tools/make-delta.ps1 -OldExe 'prev\Ebot-r.exe' -NewExe '.\release-artifact\Ebot-r.exe' `
+            -FromVersion $prev -ToVersion $cur -OutDir 'release-artifact' -PatchOnly
           gh release upload $env:GITHUB_REF_NAME "release-artifact/$name" --clobber
           Write-Host "delta patch uploaded: $name"
 

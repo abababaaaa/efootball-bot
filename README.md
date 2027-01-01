@@ -41,3 +41,11 @@
 build.bat           :: Release 构建并部署至 dist\Ebot-r.exe
 build.bat test      :: 运行工作区单元测试
 ```
+
+## 差量更新
+
+使用 `tools\make-delta.ps1`，传入上次发布的原始程序、这次的 Release 程序和各自版本号。脚本根据**来源版本**选格式，合成新版并核对整包 SHA256 后才输出补丁。线上清单由发布工作流签名。
+
+- 来源版本低于 8.7.3 时生成 EBDP1，旧客户端能直接应用。8.7.3 是首个支持两种格式的版本。
+- 从 8.7.3 起使用 EBDP2，对齐新旧程序中的相似片段，按字节计算差值并用 zlib 压缩。常规补丁目标为 5,000,000 字节以内。超标时脚本会告警，补丁不小于整包时只发布整包。
+- 手动对比算法时，`Ebot-r.exe --make-delta old.exe new.exe test.ebdp` 默认生成 EBDP2，追加 `--legacy` 可测旧格式。用 `Ebot-r.exe --apply-delta old.exe test.ebdp replay.exe` 回放。跨编译环境或更换内嵌模型可能明显增大差量。

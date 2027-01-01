@@ -30,6 +30,7 @@ mod perf;
 mod release_notes;
 mod shell;
 mod pages;
+mod feedback;
 mod text_fields;
 mod logview;
 mod abnormal_stop;
@@ -265,14 +266,12 @@ struct ConsoleApp {
     engine_matches: u64,
     engine_key_matches: u64,
     engine_elapsed: u64,
-    /// 盘上待恢复的断点存档（启动时读一次；被消费或主动丢弃后清空）。
+    /// 盘上待恢复的断点存档（启动时读一次；被消费或过期后清空）。
     checkpoint: Option<checkpoint::Checkpoint>,
     runs: runs::Runs,
     /// 本次会话已恢复的场次基线（只用于展示与存档；引擎自己仍从 0 记账）。
     checkpoint_base_matches: u64,
     checkpoint_base_key_matches: u64,
-    /// 用户是否已**手动**确认「当前账号与保存时一致」。未确认时不允许恢复。
-    checkpoint_account_confirmed: bool,
     /// 本次会话是否配置了跨模块接力（接力会话不存不恢复）。
     session_handoff: bool,
     /// 本次会话实际启动的模块 id（存档只认它，不认当前页签）。
@@ -490,6 +489,9 @@ struct ConsoleApp {
     /// 日志页底部状态行文案。
     log_status: String,
     /// 诊断包：是否正在生成 / 状态行文案 / 后台回传通道
+    feedback_window: Option<gpui::AnyWindowHandle>,
+    last_abnormal_summary: Option<String>,
+    diag_include_frames: bool,
     diag_busy: bool,
     diag_status: String,
     diag_tx: std::sync::mpsc::Sender<DiagMsg>,
@@ -841,6 +843,9 @@ impl ConsoleApp {
             log_page_scroll: gpui::UniformListScrollHandle::new(),
             log_total: 0,
             log_status: String::new(),
+            feedback_window: None,
+            last_abnormal_summary: None,
+            diag_include_frames: bot_sys::diag::DEFAULT_INCLUDE_FRAMES,
             diag_busy: false,
             diag_status: String::new(),
             diag_tx,
@@ -869,7 +874,6 @@ impl ConsoleApp {
             runs: runs::Runs::load(&exe_dir),
             checkpoint_base_matches: 0,
             checkpoint_base_key_matches: 0,
-            checkpoint_account_confirmed: false,
             session_handoff: false,
             session_module_id: String::new(),
             env,
@@ -966,30 +970,9 @@ impl ConsoleApp {
         self.schedule(target_id, false, cx)
     }
 
-    /// 断点续挂：只在用户显式点「按断点续挂」且已手动确认账号时走这条路。
-    ///
-    /// 不自动操作：没有点击就没有恢复；恢复前先消费存档，消费失败直接放弃本次启动。
+    /// 仅在执行记录中主动选择继续时恢复场次。
     pub(crate) fn resume_module(&mut self, target_id: &str, cx: &mut Context<Self>) {
         self.schedule(target_id, true, cx)
-    }
-
-    /// 手动确认/取消确认「当前账号与保存时一致」。
-    pub(crate) fn toggle_checkpoint_confirm(&mut self, cx: &mut Context<Self>) {
-        self.checkpoint_account_confirmed = !self.checkpoint_account_confirmed;
-        cx.notify();
-    }
-
-    /// 丢弃盘上的断点存档（用户明确不要续挂时）。
-    pub(crate) fn discard_checkpoint(&mut self, cx: &mut Context<Self>) {
-        match checkpoint::clear(&self.exe_dir) {
-            Ok(()) => {
-                self.checkpoint = None;
-                self.checkpoint_account_confirmed = false;
-                self.log("[Info] 已丢弃断点存档");
-            }
-            Err(e) => self.log(format!("[Warn] {e}")),
-        }
-        cx.notify();
     }
 
     fn start_module_inner(&mut self, target_id: &str, resume: bool, cx: &mut Context<Self>) {
@@ -1154,7 +1137,6 @@ impl ConsoleApp {
                         cp,
                         target_meta.id,
                         now,
-                        self.checkpoint_account_confirmed,
                         handoff_cfg,
                     ) {
                         Ok(()) => resume_base = Some((cp.matches_done, cp.key_matches)),
@@ -1178,7 +1160,6 @@ impl ConsoleApp {
                 }
             }
             if resume_base.is_none() {
-                self.checkpoint_account_confirmed = false;
                 let _ = self.runtime.stop();
                 cx.notify();
                 return;
@@ -1216,14 +1197,12 @@ impl ConsoleApp {
                 &cp,
                 target_meta.id,
                 checkpoint::now_unix(),
-                true,
                 handoff_cfg,
             ) {
                 Ok(()) => {
                     base_matches = m;
                     base_key = k;
                     self.checkpoint = None;
-                    self.checkpoint_account_confirmed = false;
                     self.log(format!(
                         "[Info] 断点续挂：已恢复 {} 场（关键 {}）为基线，本次上限按剩余数执行；不恢复任何导航或按键状态",
                         m, k
@@ -1245,7 +1224,6 @@ impl ConsoleApp {
             self.session_module_id = module_id.clone();
             self.engine_matches = 0;
             self.engine_key_matches = 0;
-            self.checkpoint_account_confirmed = false;
             self.session_handoff = handoff_cfg;
             self.checkpoint_base_matches = base_matches;
             self.checkpoint_base_key_matches = base_key;
@@ -1349,7 +1327,6 @@ impl ConsoleApp {
                 if self.checkpoint.take().is_some() {
                     self.log("[Info] 本次已正常跑完，断点存档已清除");
                 }
-                self.checkpoint_account_confirmed = false;
             }
             Err(e) => self.log(format!("[Warn] {e}")),
         }
@@ -1641,7 +1618,7 @@ impl ConsoleApp {
                     match result {
                         Ok(rep) => {
                             self.diag_status = if rep.zipped {
-                                format!("完成：{}", rep.path.display())
+                                format!("完成 · {:.2} MB · {}", rep.path.metadata().map_or(0, |m| m.len()) as f64 / 1_000_000., rep.path.display())
                             } else {
                                 format!("打包失败，报告目录：{}", rep.path.display())
                             };
@@ -2803,9 +2780,6 @@ impl ConsoleApp {
     /// 选模块（首页卡片 / 挂机页都走这里，无条件同步挂机页二级页签下标）。
     pub fn select_module(&mut self, id: &str) {
         if let Some(module) = catalog::find(id) {
-            if self.selected_module.as_ref() != module.id {
-                self.checkpoint_account_confirmed = false;
-            }
             self.selected_module = module.id.into();
             if self.region != module.server {
                 self.game_hwnd = 0;
@@ -3840,6 +3814,7 @@ impl ConsoleApp {
 
     /// 展示非正常结束弹窗，并将 Bot 主窗口从最小化/后台拉回前台。
     fn show_abnormal_stop_modal(&mut self, mut report: abnormal_stop::AbnormalStopReport) {
+        self.last_abnormal_summary = Some(report.format_summary());
         let frame_size = report.frame.as_ref().map(|(_, w, h)| (*w, *h));
         let image = report.frame.take().and_then(|(bgra, width, height)| {
             let pf = right_panel::PreviewFrame {
@@ -4575,14 +4550,14 @@ impl ConsoleApp {
     /// 采集在后台线程跑：systeminfo + 几条 PowerShell + wevtutil，最坏一分多钟。
     /// 同步做的话窗口会白掉，用户以为死了。进度用单独的通道回主线程，
     /// 因为这里要更新的是「状态行」而不是运行日志。
-    pub(crate) fn diag_report(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn diag_report(&mut self, note: String, include_frames: bool, cx: &mut Context<Self>) {
         if self.diag_busy {
             self.log("[Info] 反馈包正在生成，稍等…");
             cx.notify();
             return;
         }
         self.diag_busy = true;
-        self.diag_status = "正在收集系统信息…（约 1~2 分钟，请勿关闭程序）".into();
+        self.diag_status = "正在准备反馈包，可最小化此窗口。请保持主程序运行。".into();
         self.log("[Info] 开始收集诊断信息…");
         cx.notify();
 
@@ -4593,17 +4568,21 @@ impl ConsoleApp {
             .unwrap_or_else(|| exe_dir.clone());
         let log_dir = self.log_dir();
         let version = APP_VERSION.to_string();
-        let note = self.ui_text_of("Feedback.Note", "");
+        if let Some(logger) = &mut self.filelog {
+            logger.flush();
+        }
+        let snapshot = self.feedback_snapshot(cx);
         let progress_tx = self.diag_tx.clone();
         let done_tx = self.diag_tx.clone();
 
         std::thread::spawn(move || {
-            let result = bot_sys::diag::collect(
+            let result = bot_sys::diag::collect_with_context(
                 &exe_dir,
                 &data_dir,
                 &log_dir,
                 &version,
                 &note,
+                bot_sys::diag::Context { snapshot: &snapshot, include_frames },
                 |step| {
                     let _ = progress_tx.send(DiagMsg::Progress(step.to_string()));
                 },
@@ -8066,7 +8045,7 @@ fn main() {
         std::process::exit(0);
     }
 
-    // `--make-delta <old.exe> <new.exe> <out.ebdp>` / `--apply-delta <old.exe> <patch.ebdp> <out.exe>`：
+    // `--make-delta <old.exe> <new.exe> <out.ebdp> [--legacy]` / `--apply-delta <old.exe> <patch.ebdp> <out.exe>`：
     // 发布侧一键制作差量补丁 & 本地验证差量合成（无需额外工具）。
     if let Some(mode) = std::env::args().find(|a| a == "--make-delta" || a == "--apply-delta") {
         let rest: Vec<String> = std::env::args()
@@ -8076,7 +8055,7 @@ fn main() {
             .collect();
         if rest.len() < 3 {
             if mode == "--make-delta" {
-                eprintln!("用法：Ebot-r.exe --make-delta <旧版.exe> <新版.exe> <输出.ebdp>");
+                eprintln!("用法：Ebot-r.exe --make-delta <旧版.exe> <新版.exe> <输出.ebdp> [--legacy]");
             } else {
                 eprintln!("用法：Ebot-r.exe --apply-delta <旧版.exe> <补丁.ebdp> <输出.exe>");
             }
@@ -8102,7 +8081,12 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match bot_sys::deltapatch::create_patch(&old_bytes, &new_bytes, &p3) {
+            let generate = if std::env::args().any(|arg| arg == "--legacy") {
+                bot_sys::deltapatch::create_legacy_patch
+            } else {
+                bot_sys::deltapatch::create_patch
+            };
+            match generate(&old_bytes, &new_bytes, &p3) {
                 Ok(()) => {
                     let old_sha = bot_sys::applier::sha256_file(&p1).unwrap_or_default();
                     let new_sha = bot_sys::applier::sha256_file(&p2).unwrap_or_default();

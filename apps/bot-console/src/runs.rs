@@ -153,7 +153,6 @@ pub(super) struct Runs {
     pub search_scroll: gpui::ScrollHandle,
     pub direction: f32,
     last_save: Option<Instant>,
-    pub confirm: bool,
 }
 impl Runs {
     pub fn load(exe: &std::path::Path) -> Self {
@@ -185,7 +184,6 @@ impl ConsoleApp {
     pub(super) fn reset_plan_progress(&mut self) {
         self.runs.book.cursor = 0;
         self.runs.book.saved = 0;
-        self.runs.confirm = false;
         self.save_book();
     }
     pub(super) fn save_book(&mut self) {
@@ -299,14 +297,13 @@ impl ConsoleApp {
             return;
         }
         if resume {
-            if !self.runs.confirm || !b.resumable(plan_region, checkpoint::now_unix()) {
+            if !b.resumable(plan_region, checkpoint::now_unix()) {
                 return;
             }
         } else {
             b.cursor = 0;
             b.saved = 0;
         }
-        self.runs.confirm = false;
         self.runs.panel = None;
         self.runs.queued = true;
         self.save_book();

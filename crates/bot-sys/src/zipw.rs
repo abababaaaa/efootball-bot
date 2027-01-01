@@ -1,9 +1,4 @@
-//! 最小 ZIP 打包器（只做 store，不压缩）。
-//!
-//! 为什么不引 `zip` crate：整条依赖链会拖进 flate2 / miniz_oxide / crc32fast，
-//! 编译时间换不来收益 —— 诊断包里最大的是日志文本与 dxdiag.txt，加起来通常只有几 MB，
-//! 存而不压完全够用，而且「打开压缩包能直接看内容」对远程分析反而更省事。
-//!
+//! 反馈包 ZIP 写入器。优先压缩文本，已压缩图片和无收益的条目原样存储。
 //! 支持：文件名 UTF-8（通用标志位 bit 11）、单个文件 < 4 GB、条目数 < 65535。
 
 use std::io::{self, Write};
@@ -84,6 +79,8 @@ struct Entry {
     name: String,
     crc: u32,
     size: u32,
+    packed_size: u32,
+    method: u16,
     offset: u32,
 }
 
@@ -118,24 +115,39 @@ impl<W: Write> ZipWriter<W> {
         let crc = crc32(data);
         let size = data.len() as u32;
         let offset = self.offset;
+        let compressed = if data.len() >= 64
+            && ![".png", ".jpg", ".jpeg"]
+                .iter()
+                .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+        {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data)?;
+            Some(encoder.finish()?).filter(|v| v.len() < data.len())
+        } else {
+            None
+        };
+        let method: u16 = if compressed.is_some() { 8 } else { 0 };
+        let payload = compressed.as_deref().unwrap_or(data);
+        let packed_size = payload.len() as u32;
 
         let mut head = Vec::with_capacity(30 + name_bytes.len());
         head.extend_from_slice(&0x0403_4B50u32.to_le_bytes()); // 本地文件头签名
         head.extend_from_slice(&20u16.to_le_bytes()); // 解压所需版本
         head.extend_from_slice(&0x0800u16.to_le_bytes()); // 标志：文件名 UTF-8
-        head.extend_from_slice(&0u16.to_le_bytes()); // 压缩方法：store
+        head.extend_from_slice(&method.to_le_bytes());
         head.extend_from_slice(&self.time.to_le_bytes());
         head.extend_from_slice(&self.date.to_le_bytes());
         head.extend_from_slice(&crc.to_le_bytes());
-        head.extend_from_slice(&size.to_le_bytes()); // 压缩后大小 = 原大小
+        head.extend_from_slice(&packed_size.to_le_bytes());
         head.extend_from_slice(&size.to_le_bytes());
         head.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         head.extend_from_slice(&0u16.to_le_bytes()); // extra 长度
         head.extend_from_slice(name_bytes);
         self.put(&head)?;
-        self.put(data)?;
+        self.put(payload)?;
 
-        self.entries.push(Entry { name, crc, size, offset });
+        self.entries.push(Entry { name, crc, size, packed_size, method, offset });
         Ok(())
     }
 
@@ -156,11 +168,11 @@ impl<W: Write> ZipWriter<W> {
             head.extend_from_slice(&20u16.to_le_bytes()); // 创建者版本
             head.extend_from_slice(&20u16.to_le_bytes()); // 解压所需版本
             head.extend_from_slice(&0x0800u16.to_le_bytes());
-            head.extend_from_slice(&0u16.to_le_bytes());
+            head.extend_from_slice(&e.method.to_le_bytes());
             head.extend_from_slice(&self.time.to_le_bytes());
             head.extend_from_slice(&self.date.to_le_bytes());
             head.extend_from_slice(&e.crc.to_le_bytes());
-            head.extend_from_slice(&e.size.to_le_bytes());
+            head.extend_from_slice(&e.packed_size.to_le_bytes());
             head.extend_from_slice(&e.size.to_le_bytes());
             head.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
             head.extend_from_slice(&0u16.to_le_bytes()); // extra
@@ -192,6 +204,24 @@ impl<W: Write> ZipWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deflate_roundtrip_and_headers_agree() {
+        use std::io::Read;
+        let data = "重复日志行\n".repeat(10000);
+        let mut z = ZipWriter::new(Vec::new());
+        z.add_file("log", data.as_bytes()).unwrap();
+        let bytes = z.finish().unwrap();
+        assert!(bytes.len() < data.len() / 10);
+        let cd = 33 + u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[8..10], &[8, 0]);
+        assert_eq!(&bytes[8..26], &bytes[cd + 10..cd + 28]);
+        let mut decoded = String::new();
+        flate2::read::DeflateDecoder::new(&bytes[33..cd])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, data);
+    }
 
     #[test]
     fn crc32_matches_known_vectors() {

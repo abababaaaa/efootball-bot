@@ -10,7 +10,7 @@
 //! | `Ink Switch`（注墨开关） | [`ink_switch`] | 全站开关（替换原来的细药丸） |
 //! | `Leaf Tabs`（叶片页签） | [`leaf_tab`] / [`leaf_track`] | 三级页签条 |
 //! | `Tide Progress`（潮汐环） | [`tide_ring`] | 右栏「预览未开启」占位 |
-//! | `Hold to Confirm`（长按确认） | [`hold_button`] | 「发现问题手动停止」 |
+//! | `Hold to Confirm`（长按确认） | [`hold_button`] | 预留 |
 //!
 //! ## 设计 token（照抄上游 CSS 变量）
 //!
@@ -287,8 +287,7 @@ pub fn leaf_track() -> Div {
 /// `h` 是药丸高度，调用方按所在按钮行的行高给（主按钮行是 34，小按钮区是 28.8），
 /// 保持与同行其它控件齐平。长按计时本身需要「按住时长」状态，由调用方补。
 ///
-/// 当前界面还没接线：官方「发现问题手动停止」是普通描边按钮，换成这个会改变
-/// 已对齐的按钮行像素。保留实现与测试，等需要「危险操作防误触」时直接用。
+/// 留给需要长按防误触的操作。
 #[allow(dead_code)]
 pub fn hold_button(label: &'static str, holding: bool, h: f32) -> Div {
     if holding {

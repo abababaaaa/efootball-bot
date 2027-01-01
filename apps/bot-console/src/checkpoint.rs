@@ -9,8 +9,7 @@
 //!   续挂时把上一段的场次接到新模块头上就是错账。
 //! - **不恢复导航状态、不恢复按键队列**：续挂只把已完成场次作为基线，
 //!   引擎照常从「识别当前画面」开始，不重放任何历史按键。
-//! - **不自动操作**：续挂必须由用户显式确认「当前账号与保存时一致」后才允许，
-//!   确认之前按钮不可点；恢复时立刻消费掉存档，杜绝同一份存档被重复记账。
+//! - 执行记录中主动选择续挂才恢复场次，消费存档后不能重复恢复。
 //! - 存档 24 小时后失效（跨天活动/每日场次重置后旧账不可信）。
 //!
 //! ## 只保存实际完成场次
@@ -128,10 +127,9 @@ pub fn consume_then_check(
     cp: &Checkpoint,
     module_id: &str,
     now_unix: u64,
-    account_confirmed: bool,
     handoff_configured: bool,
 ) -> Result<(), String> {
-    check_resume(cp, module_id, now_unix, account_confirmed, handoff_configured)?;
+    check_resume(cp, module_id, now_unix, handoff_configured)?;
     if load(exe_dir).as_ref() != Some(cp) {
         return Err("存档已变化或不存在，请重新读取".into());
     }
@@ -140,18 +138,13 @@ pub fn consume_then_check(
 
 /// 恢复前的全部校验。任何一条不满足都不许恢复。
 ///
-/// - `account_confirmed`：用户显式手动确认「当前账号与保存时一致」；
 /// - `handoff_configured`：本次会话配了跨模块接力。
 pub fn check_resume(
     cp: &Checkpoint,
     module_id: &str,
     now_unix: u64,
-    account_confirmed: bool,
     handoff_configured: bool,
 ) -> Result<(), String> {
-    if !account_confirmed {
-        return Err("需要先手动确认当前账号与保存时一致".into());
-    }
     if !is_safe_module(module_id) {
         return Err(format!("模块 {module_id} 不支持断点续挂"));
     }
@@ -245,7 +238,7 @@ mod tests {
         let future = cp(bot_core::catalog::ids::INTL_LEAGUE, 1, 0, now + 10);
         assert!(!is_fresh(&future, now));
         assert!(
-            check_resume(&future, bot_core::catalog::ids::INTL_LEAGUE, now, true, false).is_err(),
+            check_resume(&future, bot_core::catalog::ids::INTL_LEAGUE, now, false).is_err(),
             "未来时间戳的存档不许恢复"
         );
     }
@@ -260,10 +253,10 @@ mod tests {
         save(&dir, &c).unwrap();
 
         // 正常路径：校验通过 + 消费成功。
-        consume_then_check(&dir, &c, bot_core::catalog::ids::INTL_LEAGUE, now, true, false).unwrap();
+        consume_then_check(&dir, &c, bot_core::catalog::ids::INTL_LEAGUE, now, false).unwrap();
         assert!(load(&dir).is_none(), "恢复后存档必须已被消费");
 
-        assert!(consume_then_check(&dir, &c, &c.module_id, now, true, false).is_err());
+        assert!(consume_then_check(&dir, &c, &c.module_id, now, false).is_err());
 
         // 消费失败（把存档路径换成目录，remove_file 删不掉）必须整体拒绝。
         let blocked = std::env::temp_dir()
@@ -273,7 +266,7 @@ mod tests {
         assert!(clear(&blocked).is_err(), "删不掉必须报错，不能静默通过");
         let c2 = cp(bot_core::catalog::ids::INTL_LEAGUE, 4, 1, now);
         assert!(
-            consume_then_check(&blocked, &c2, bot_core::catalog::ids::INTL_LEAGUE, now, true, false)
+            consume_then_check(&blocked, &c2, bot_core::catalog::ids::INTL_LEAGUE, now, false)
                 .is_err(),
             "消费失败时必须放弃恢复"
         );
@@ -283,11 +276,10 @@ mod tests {
     }
 
     #[test]
-    fn resume_requires_explicit_account_confirmation() {
+    fn fresh_matching_checkpoint_can_resume() {
         let now = 500_000u64;
         let c = cp(bot_core::catalog::ids::INTL_LADDER, 12, 0, now);
-        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LADDER, now, false, false).is_err());
-        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LADDER, now, true, false).is_ok());
+        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LADDER, now, false).is_ok());
     }
 
     #[test]
@@ -295,13 +287,13 @@ mod tests {
         let now = 500_000u64;
         let c = cp(bot_core::catalog::ids::INTL_LEAGUE, 5, 1, now);
         // 模块不在白名单
-        assert!(check_resume(&c, bot_core::catalog::ids::CN_WEEKLY, now, true, false).is_err());
+        assert!(check_resume(&c, bot_core::catalog::ids::CN_WEEKLY, now, false).is_err());
         // 配了接力队列
-        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LEAGUE, now, true, true).is_err());
+        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LEAGUE, now, true).is_err());
         // 存档属于别的模块
-        assert!(check_resume(&c, bot_core::catalog::ids::CN_DAILY, now, true, false).is_err());
+        assert!(check_resume(&c, bot_core::catalog::ids::CN_DAILY, now, false).is_err());
         // 过期
-        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LEAGUE, now + TTL_SECS + 1, true, false)
+        assert!(check_resume(&c, bot_core::catalog::ids::INTL_LEAGUE, now + TTL_SECS + 1, false)
             .is_err());
     }
 

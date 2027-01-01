@@ -4,10 +4,7 @@
 //! 把系统信息、驱动状态、日志、配置打包成一个 zip 发过来。全部只读，
 //! 除了自己的输出目录外不改系统任何东西。
 //!
-//! 与正式版的差异（如实标注，不假装等价）：
-//!  - 不跑 `dxdiag`（它要单独起进程写文件、最慢一步，且 Rust 版暂时用不上显卡细节）；
-//!  - 不解析崩溃 dump（Rust 侧没有 ClrMD 等价物，`.dmp` 只按原样打包）；
-//!  - 事件日志用 `wevtutil` 取，比 PowerShell 的 `Get-WinEvent` 快，但输出是英文 XML 片段。
+//! 日志与现场快照优先采集，截图可选，崩溃转储只记录文件名与大小。
 
 use crate::{exec, filelog, zipw};
 use std::io::Write;
@@ -72,6 +69,9 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// 反馈包默认只附带已有的近期异常画面，不会启动新的截图采集。
+pub const DEFAULT_INCLUDE_FRAMES: bool = true;
+
 /// 收集并打包。`data_dir` 通常是 `exe_dir/data-beta`，`log_dir` 是 `exe_dir/logs`。
 pub fn collect(
     exe_dir: &Path,
@@ -79,12 +79,41 @@ pub fn collect(
     log_dir: &Path,
     version: &str,
     user_note: &str,
+    progress: impl FnMut(&str),
+) -> Result<Report, String> {
+    collect_with_context(
+        exe_dir,
+        data_dir,
+        log_dir,
+        version,
+        user_note,
+        Context {
+            snapshot: "",
+            include_frames: DEFAULT_INCLUDE_FRAMES,
+        },
+        progress,
+    )
+}
+
+pub struct Context<'a> {
+    pub snapshot: &'a str,
+    pub include_frames: bool,
+}
+
+pub fn collect_with_context(
+    exe_dir: &Path,
+    data_dir: &Path,
+    log_dir: &Path,
+    version: &str,
+    user_note: &str,
+    ctx: Context<'_>,
     mut progress: impl FnMut(&str),
 ) -> Result<Report, String> {
     let ts = stamp();
     let root = data_dir.join("DiagReport");
     let dir = root.join(format!("报告_{ts}"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败 {}：{e}", dir.display()))?;
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&dir).map_err(|e| format!("建目录失败 {}：{e}", dir.display()))?;
 
     let mut report = String::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -110,6 +139,11 @@ pub fn collect(
         let _ = std::fs::write(dir.join("user_note.txt"), user_note.trim().as_bytes());
     }
 
+    progress("保存运行现场与最近日志…");
+    let index = snapshot_files(exe_dir, data_dir, log_dir, &dir, ctx.include_frames, &mut warnings);
+    let summary = format!("Ebot-r {version} · {}\n问题描述：{}\n\n{}\n{}\n", human_stamp(), user_note.trim(), ctx.snapshot, index);
+    std::fs::write(dir.join("summary.txt"), summary).map_err(|e| format!("写摘要失败：{e}"))?;
+
     // ---- 1. 运行环境 ----
     progress("收集运行环境…");
     head(&mut report, "SECTION 1 - RUN ENVIRONMENT");
@@ -125,9 +159,10 @@ pub fn collect(
     report.push_str(&format!("log enabled    = {}\n", log_dir.is_dir()));
 
     // ---- 2. 系统信息 ----
-    progress("收集系统信息（systeminfo，约 20 秒）…");
-    head(&mut report, "SECTION 2 - SYSTEMINFO");
-    push_cmd(&mut report, &mut warnings, "systeminfo", &[], Duration::from_secs(90));
+    progress("收集系统版本与内存信息…");
+    head(&mut report, "SECTION 2 - OS");
+    push_ps(&mut report, &mut warnings,
+        "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture,TotalVisibleMemorySize,FreePhysicalMemory | Format-List");
 
     // ---- 3. 显卡 ----
     progress("收集显卡信息…");
@@ -180,7 +215,7 @@ pub fn collect(
         "tasklist",
         &["/fo", "csv"],
         Duration::from_secs(40),
-        &["efootball", "steam", "pitchconsole"],
+        &["efootball", "steam", "pitchconsole", "ebot-r"],
     );
 
     // ---- 7. 杀软 ----
@@ -246,16 +281,8 @@ pub fn collect(
     }
 
     // ---- 10. 本程序文件 ----
-    progress("打包本程序日志与配置…");
     head(&mut report, "SECTION 10 - APP FILES");
-    let n_logs = copy_tree(log_dir, &dir.join("app_logs"), &["yml", "log", "txt"], 7 * 24 * 3600);
-    let n_data = copy_tree(data_dir, &dir.join("app_data"), &["json", "log", "txt"], 0);
-    report.push_str(&format!("logs copied    = {n_logs}（{} 天内）\n", 7));
-    report.push_str(&format!("data copied    = {n_data}\n"));
-    if n_logs == 0 {
-        warnings.push("没有可打包的日志文件".into());
-    }
-
+    report.push_str(&index);
     report.push_str("[onnx / vigem dll in app dir]\n");
     for name in [
         "onnxruntime.dll",
@@ -270,14 +297,9 @@ pub fn collect(
         }
     }
 
-    // ---- 11. 认不出的界面帧 ----
-    head(&mut report, "SECTION 11 - LIVE FRAMES (data/dump)");
-    report.push_str(&copy_frames(data_dir, &dir));
-
-    // ---- 12. 崩溃 dump ----
-    head(&mut report, "SECTION 12 - CRASH DUMPS");
-    report.push_str(&copy_dumps(data_dir, &dir, &mut warnings));
-
+    for warning in &warnings {
+        report.push_str(&format!("Warning: {warning}\n"));
+    }
     report.push_str("\nEnd of report.\n");
     let report_path = dir.join("report.txt");
     std::fs::write(&report_path, report.as_bytes())
@@ -359,144 +381,233 @@ fn push_ps(report: &mut String, warnings: &mut Vec<String>, script: &str) {
     }
 }
 
-/// 拷贝一棵目录里指定后缀、指定时间窗内的文件。返回拷贝条数。
-fn copy_tree(src: &Path, dst: &Path, exts: &[&str], max_age_s: u64) -> usize {
-    if !src.is_dir() {
-        return 0;
-    }
-    let now = std::time::SystemTime::now();
-    let mut copied = 0;
-    let mut stack = vec![src.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                // captures / tmp / DiagReport 自己：体积大且无分析价值
-                if matches!(name.as_str(), "captures" | "tmp" | "diagreport" | "dump") {
-                    continue;
-                }
-                stack.push(p);
-                continue;
-            }
-            // 单文件 1 字节 ~ 20 MB：空的没内容，超大的不该进包
-            if meta.len() == 0 || meta.len() > 20 * 1024 * 1024 {
-                continue;
-            }
-            if max_age_s > 0 {
-                if let Ok(modified) = meta.modified() {
-                    if let Ok(age) = now.duration_since(modified) {
-                        if age.as_secs() > max_age_s {
-                            continue;
-                        }
-                    }
-                }
-            }
-            let ext = p
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !exts.contains(&ext.as_str()) {
-                continue;
-            }
-            let Ok(rel) = p.strip_prefix(src) else { continue };
-            let target = dst.join(rel);
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::copy(&p, &target).is_ok() {
-                copied += 1;
-            }
-        }
-    }
-    copied
+const MIB: usize = 1024 * 1024;
+
+fn regular(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !linked(&m))
 }
 
-/// 附带最近「认不出的界面」实机帧：最多 12 张、单张 ≤6 MB、总量 ≤40 MB。
-fn copy_frames(data_dir: &Path, dir: &Path) -> String {
-    let dump = data_dir.join("dump");
-    if !dump.is_dir() {
-        return "(no live frames — 还没有转存过认不出的界面)\n".into();
+fn linked(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
     }
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dump) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().map(|x| x.eq_ignore_ascii_case("png")) != Some(true) {
-                continue;
-            }
-            if let Ok(m) = e.metadata() {
-                files.push((p, m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
-            }
-        }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
     }
-    if files.is_empty() {
-        return "(no live frames)\n".into();
-    }
-    files.sort_by(|a, b| b.2.cmp(&a.2));
-    let dst = dir.join("app_frames");
-    let mut total = 0u64;
-    let mut copied = 0;
-    for (p, len, _) in files.iter().take(12) {
-        if *len > 6 * 1024 * 1024 || total + len > 40 * 1024 * 1024 {
+}
+
+// Only walk the specified sources and their date subdirectories, never prior reports.
+fn recent(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        if !std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir() && !linked(&m)) {
             continue;
         }
-        let _ = std::fs::create_dir_all(&dst);
-        let name = p.file_name().unwrap_or_default();
-        if std::fs::copy(p, dst.join(name)).is_ok() {
-            total += len;
-            copied += 1;
-        }
-    }
-    format!("live frames copied: {copied} -> app_frames\\\n")
-}
-
-/// 附带最近崩溃 dump（最多 2 份，单份 ≤100 MB）。
-fn copy_dumps(data_dir: &Path, dir: &Path, warnings: &mut Vec<String>) -> String {
-    let crash = data_dir.join("crash");
-    if !crash.is_dir() {
-        return "(no crash folder — 还没有崩溃记录)\n".into();
-    }
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&crash) {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().map(|x| x.eq_ignore_ascii_case("dmp")) != Some(true) {
+            let Ok(m) = e.metadata() else { continue };
+            if linked(&m) {
                 continue;
             }
-            if let Ok(m) = e.metadata() {
-                files.push((p, m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+            if m.is_dir() && d == root {
+                dirs.push(e.path());
+            } else if m.is_file()
+                && m.len() > 0
+                && e.path()
+                    .extension()
+                    .is_some_and(|ext| exts.iter().any(|x| ext.eq_ignore_ascii_case(x)))
+            {
+                let Ok(t) = m.modified() else { continue };
+                if t.elapsed().unwrap_or_default().as_secs() <= 7 * 86400 {
+                    files.push((t, e.path()));
+                }
             }
         }
     }
-    if files.is_empty() {
-        return "(no crash dumps)\n".into();
-    }
-    files.sort_by(|a, b| b.2.cmp(&a.2));
-    let dst = dir.join("app_crash");
-    let mut copied = 0;
-    let mut out = String::new();
-    for (p, len, _) in files.iter().take(2) {
-        if *len > 100 * 1024 * 1024 {
-            out.push_str(&format!("{} 跳过（超过 100 MB）\n", p.display()));
-            warnings.push(format!("{} 超过 100 MB 未打包", p.file_name().unwrap_or_default().to_string_lossy()));
-            continue;
-        }
-        let _ = std::fs::create_dir_all(&dst);
-        let name = p.file_name().unwrap_or_default();
-        if std::fs::copy(p, dst.join(name)).is_ok() {
-            copied += 1;
-        }
-    }
-    out.push_str(&format!("crash dumps copied: {copied} -> app_crash\\\n"));
-    out
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.into_iter().map(|(_, p)| p).collect()
 }
 
-/// 把整个目录按 store 方式打进 zip。
+fn redact(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Array(v) => v.iter_mut().for_each(redact),
+        Value::Object(map) => {
+            for (k, v) in map {
+                let name = k.to_ascii_lowercase();
+                if [
+                    "password",
+                    "token",
+                    "webhook",
+                    "secret",
+                    "cookie",
+                    "apikey",
+                    "api_key",
+                    "url",
+                    "authorization",
+                ]
+                .iter()
+                .any(|key| name.contains(key))
+                {
+                    *v = Value::String("[redacted]".into());
+                } else {
+                    redact(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn snapshot_files(
+    exe: &Path,
+    data: &Path,
+    logs: &Path,
+    dest: &Path,
+    images: bool,
+    warnings: &mut Vec<String>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut index = String::from("近期文件（日志优先保留末尾，截图仅在勾选后附带）\n");
+    for (root, folder, limit, mut budget, count) in [
+        (logs.to_owned(), "app_logs", 2 * MIB, 5 * MIB, 12),
+        (data.join("crash"), "crash", 128 * 1024, 256 * 1024, 3),
+    ] {
+        let mut copied = 0;
+        let mut files = recent(&root, &["log", "txt", "yml", "yaml"]);
+        files.truncate(count);
+        let mut files = files.into_iter();
+        while let Some(p) = files.next() {
+            if budget == 0 {
+                break;
+            }
+            let rel = p.strip_prefix(&root).unwrap();
+            // Keep some evidence from every session even if the newest log is huge.
+            let reserve = files.len() * (limit / 8);
+            let allowance = limit.min(budget.saturating_sub(reserve));
+            match copy_file_tail(&p, &dest.join(folder).join(rel), allowance) {
+                Ok((n, cut)) => {
+                    budget -= n;
+                    copied += 1;
+                    let _ = writeln!(
+                        index,
+                        "{folder}/{} {n} bytes truncated={cut}",
+                        rel.display()
+                    );
+                }
+                Err(e) => warnings.push(format!("{} 读取失败：{e}", rel.display())),
+            }
+        }
+        if folder == "app_logs" && copied == 0 {
+            warnings.push("未找到近 7 天的程序日志".into());
+        }
+    }
+    for file in [
+        "config.json",
+        "runs.json",
+        "checkpoint.json",
+        "capture-backend.json",
+    ] {
+        let path = data.join(file);
+        if !regular(&path) {
+            continue;
+        }
+        let save = || -> std::io::Result<()> {
+            use std::io::Read;
+            let f = std::fs::File::open(&path)?;
+            if f.metadata()?.len() > (2 * MIB) as u64 {
+                return Err(std::io::Error::other("文件超过 2 MiB"));
+            }
+            let mut value = serde_json::from_reader(f.take((2 * MIB) as u64))?;
+            redact(&mut value);
+            let dst = dest.join("app_data");
+            std::fs::create_dir_all(&dst)?;
+            std::fs::write(dst.join(file), serde_json::to_vec(&value)?)
+        };
+        match save() {
+            Ok(()) => {
+                let _ = writeln!(index, "app_data/{file}");
+            }
+            Err(e) => warnings.push(format!("跳过 {file}：{e}")),
+        }
+    }
+    for p in recent(&data.join("crash"), &["dmp"]).into_iter().take(3) {
+        let _ = writeln!(
+            index,
+            "崩溃转储（仅记录大小）{} {} bytes",
+            p.file_name().unwrap().to_string_lossy(),
+            p.metadata().map_or(0, |m| m.len())
+        );
+    }
+    if !images {
+        index.push_str("未勾选截图\n");
+        return index;
+    }
+    let mut remaining = 4 * MIB;
+    let mut seen = std::collections::HashSet::new();
+    for (src, label) in [
+        (data.join("abnormal-stops"), "abnormal-stops"),
+        (exe.join("suspicious"), "suspicious"),
+        (data.join("dump"), "dump"),
+    ] {
+        let mut saved = 0;
+        for path in recent(&src, &["png", "jpg", "jpeg"]).into_iter().take(12) {
+            use sha2::Digest;
+            use std::io::Read;
+            if saved == 2 || remaining == 0 {
+                break;
+            }
+            let Ok(f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if f.metadata().is_ok_and(|m| m.len() > remaining as u64) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if f.take(remaining as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > remaining
+                || bytes.is_empty()
+            {
+                continue;
+            }
+            let hash = sha2::Sha256::digest(&bytes);
+            if seen.contains(&hash) {
+                continue;
+            }
+            let rel = Path::new("frames")
+                .join(label)
+                .join(path.strip_prefix(&src).unwrap());
+            let dst = dest.join(&rel);
+            if let Err(e) = std::fs::create_dir_all(dst.parent().unwrap())
+                .and_then(|_| std::fs::write(&dst, &bytes))
+            {
+                warnings.push(format!("截图写入失败：{e}"));
+                continue;
+            }
+            remaining -= bytes.len();
+            seen.insert(hash);
+            saved += 1;
+            let _ = writeln!(index, "{} {} bytes", rel.display(), bytes.len());
+            let side = path.with_extension("txt");
+            if regular(&side) {
+                let _ = copy_file_tail(&side, &dst.with_extension("txt"), 8192);
+            }
+        }
+        let _ = writeln!(index, "{label} 附带 {saved} 张");
+    }
+    index
+}
+
 fn zip_dir(dir: &Path, zip_path: &Path) -> Result<PathBuf, String> {
-    let file = std::fs::File::create(zip_path).map_err(|e| format!("{}：{e}", zip_path.display()))?;
+    let file = std::fs::File::create_new(zip_path).map_err(|e| format!("{}：{e}", zip_path.display()))?;
     let mut z = zipw::ZipWriter::new(std::io::BufWriter::new(file));
     let base = dir
         .file_name()
@@ -506,12 +617,13 @@ fn zip_dir(dir: &Path, zip_path: &Path) -> Result<PathBuf, String> {
 
     let mut stack = vec![(dir.to_path_buf(), base.clone())];
     while let Some((d, prefix)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.flatten() {
+        for item in std::fs::read_dir(&d).map_err(|e| e.to_string())? {
+            let entry = item.map_err(|e| e.to_string())?;
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             let rel = format!("{prefix}/{name}");
-            let Ok(meta) = entry.metadata() else { continue };
+            let meta = entry.metadata().map_err(|e| e.to_string())?;
+            if linked(&meta) { continue; }
             if meta.is_dir() {
                 z.add_dir(&rel).map_err(|e| e.to_string())?;
                 stack.push((p, rel));
@@ -632,8 +744,20 @@ fn copy_file_tail(src: &Path, dst: &Path, max_bytes: usize) -> std::io::Result<(
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(dst, &buf)?;
-    Ok((buf.len(), truncated))
+    // Start at a complete record where possible. A single long line still gets its tail.
+    let start = if truncated {
+        buf.iter()
+            .position(|&b| b == b'\n')
+            .filter(|i| *i + 1 < buf.len())
+            .map_or_else(
+                || buf.iter().take_while(|&&b| b & 0xc0 == 0x80).count(),
+                |i| i + 1,
+            )
+    } else {
+        0
+    };
+    std::fs::write(dst, &buf[start..])?;
+    Ok((buf.len() - start, truncated))
 }
 
 fn collect_proxy_diag(
@@ -715,20 +839,39 @@ mod tests {
     }
 
     #[test]
-    fn copy_tree_respects_extension_and_age() {
+    fn snapshot_limits_files_and_redacts_config() {
         let root = std::env::temp_dir().join(format!("diagtree_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let src = root.join("src");
-        let dst = root.join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("a.json"), b"{}").unwrap();
-        std::fs::write(src.join("b.png"), b"xx").unwrap();
-        std::fs::write(src.join("empty.txt"), b"").unwrap();
-        let n = copy_tree(&src, &dst, &["json", "txt"], 0);
-        // a.json 进，b.png 后缀不符，empty.txt 零字节跳过
-        assert_eq!(n, 1);
-        assert!(dst.join("a.json").is_file());
-        assert!(!dst.join("b.png").exists());
+        let logs = root.join("logs");
+        let data = root.join("data");
+        let frames = data.join("abnormal-stops");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&frames).unwrap();
+        std::fs::write(
+            data.join("config.json"),
+            br#"{"Notify":{"WebhookUrl":"PRIVATE"},"Enabled":true}"#,
+        )
+        .unwrap();
+        std::fs::write(data.join("other.json"), b"private").unwrap();
+        let mut log = vec![b'a'; 21 * MIB];
+        log.extend_from_slice(b"\nLAST");
+        std::fs::write(logs.join("large.log"), log).unwrap();
+        for name in ["a.png", "b.png"] {
+            std::fs::write(frames.join(name), b"img").unwrap();
+        }
+        for include in [false, true] {
+            let dst = root.join(include.to_string());
+            let mut warnings = vec![];
+            let index = snapshot_files(&root, &data, &logs, &dst, include, &mut warnings);
+            assert!(warnings.is_empty());
+            assert_eq!(index.matches(".png").count(), usize::from(include));
+            assert_eq!(dst.join("frames").exists(), include);
+            assert!(!dst.join("app_data/other.json").exists());
+            let cfg = std::fs::read_to_string(dst.join("app_data/config.json")).unwrap();
+            assert!(!cfg.contains("PRIVATE") && cfg.contains("Enabled"));
+            let tail = std::fs::read(dst.join("app_logs/large.log")).unwrap();
+            assert_eq!(tail, b"LAST");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -768,6 +911,9 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let src = root.join("xinput_proxy.log");
         let dst = root.join("out.log");
+        std::fs::write(&src, "首条\n最新").unwrap();
+        copy_file_tail(&src, &dst, 8).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "最新");
         std::fs::write(&src, b"0123456789abcdef").unwrap();
         let (n, trunc) = copy_file_tail(&src, &dst, 6).unwrap();
         assert_eq!(n, 6);

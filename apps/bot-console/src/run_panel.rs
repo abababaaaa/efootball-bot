@@ -210,7 +210,6 @@ impl ConsoleApp {
         self.close_search();
         self.runs.panel = Some(panel);
         self.runs.toast = None;
-        self.runs.confirm = false;
         if panel == Panel::Check {
             self.check_resources(self.region, cx);
         }
@@ -505,7 +504,7 @@ impl ConsoleApp {
                 let id = cp.module_id.clone();
                 list = list.child(ui::clickable(
                     ui::btn_sm_outline(format!(
-                        "{} · 已完成 {} 场   查看续挂选项 ›",
+                        "{} · 已完成 {} 场   继续挂机 ›",
                         module_name(&id),
                         cp.matches_done
                     )),
@@ -513,9 +512,9 @@ impl ConsoleApp {
                     cx,
                     move |me, cx| {
                         me.runs.panel = None;
-                        me.checkpoint_account_confirmed = false;
                         me.select_module(&id);
                         me.goto(NavMode::Game, cx);
+                        me.resume_module(&id, cx);
                     },
                 ));
             }
@@ -728,7 +727,6 @@ impl ConsoleApp {
                                 me.runs.book.plan.clear();
                                 me.runs.book.cursor = 0;
                                 me.runs.book.saved = 0;
-                                me.runs.confirm = false;
                                 me.save_book();
                                 cx.notify();
                             },
@@ -810,21 +808,6 @@ impl ConsoleApp {
 
         if let Some(plan_region) = locked_region {
             let can_resume = idle && b.resumable(plan_region, checkpoint::now_unix());
-            if can_resume {
-                list = list.child(ui::clickable(
-                    ui::btn_sm_outline(if self.runs.confirm {
-                        "✓ 已确认同一账号"
-                    } else {
-                        "确认当前为上次账号"
-                    }),
-                    "same-account",
-                    cx,
-                    |me, cx| {
-                        me.runs.confirm = !me.runs.confirm;
-                        cx.notify();
-                    },
-                ));
-            }
             if idle && !b.plan.is_empty() {
                 list = list.child(
                     h_flex()
@@ -837,7 +820,7 @@ impl ConsoleApp {
                             cx,
                             |me, cx| me.start_plan(false, cx),
                         ))
-                        .when(self.runs.confirm && can_resume, |el| {
+                        .when(can_resume, |el| {
                             el.child(ui::clickable(
                                 ui::btn_sm_outline(format!("跳过已完成的 {} 项并继续", b.cursor)),
                                 "resume-plan",

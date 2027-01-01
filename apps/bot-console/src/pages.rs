@@ -618,22 +618,6 @@ fn pause_button(state: bot_core::RunState, cx: &Context<ConsoleApp>) -> AnyEleme
     })
 }
 
-/// 「发现问题手动停止」按钮：同样是开始之后才有意义的动作。
-///
-/// 待机态点它只会得到 `RuntimeController::stop()` 的「当前状态不能停止」，
-/// 而且正式版这里还要顺带截游戏画面 + 打包反馈包——没在跑的时候截图纯属浪费。
-fn manual_stop_button(state: bot_core::RunState, cx: &Context<ConsoleApp>) -> AnyElement {
-    if !state.can_stop() {
-        return div()
-            .flex_shrink_0()
-            .child(ui::btn_outline_dim("发现问题手动停止"))
-            .into_any_element();
-    }
-    ui::clickable(ui::btn_outline("发现问题手动停止"), "game-stop", cx, |me, cx| {
-        me.stop(cx)
-    })
-}
-
 /// 挂机页：卡片式运行控制（官方 `shot-game.png` / `shot-game_cn.png`）。
 pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     // 「赛前快捷设置」是**工具**不是挂机场景：正式版这一页只有三个按钮 +
@@ -780,12 +764,16 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     },
                 ))
                 .child(pause_button(state, cx))
-                .child(manual_stop_button(state, cx))
                 .child(ui::clickable(
                     ui::btn_outline(compact_hotkey),
                     "game-hotkey",
                     cx,
                     |me, cx| me.hotkey_record(false, cx),
+                ))
+                .child(div().flex_1())
+                .child(ui::clickable(
+                    ui::btn_danger(if app.diag_busy { "反馈生成中" } else { "一键反馈" }),
+                    "game-feedback", cx, |me, cx| me.open_feedback(cx),
                 )),
         );
 
@@ -827,9 +815,6 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         .min_w_0()
         .gap(px(8.))
         .child(head)
-        .when(state.can_start() && app.runs.pending.is_none() && app.checkpoint.is_some(), |body| {
-            body.child(checkpoint_card(app, state, cx))
-        })
         .child(module_settings_card);
 
     if is_league {
@@ -893,71 +878,6 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     body.into_any_element()
 }
 
-/// 「断点续挂」卡片（可选功能，默认不占位：无存档时整张不渲染）。
-///
-/// 只在安全场次模块上出现，且**必须手动确认账号**后才能点「按断点续挂」——
-/// 不确认就是灰的、点不动。恢复只接续场次，不恢复任何导航或按键状态。
-fn checkpoint_card(
-    app: &ConsoleApp,
-    state: bot_core::RunState,
-    cx: &Context<ConsoleApp>,
-) -> AnyElement {
-    let Some(cp) = app.checkpoint.as_ref() else {
-        return div().into_any_element();
-    };
-    let module_id = app.selected_module.as_ref();
-    let now = crate::checkpoint::now_unix();
-    let fresh = crate::checkpoint::is_fresh(cp, now);
-    let same_module = cp.module_id == module_id;
-    let safe = crate::checkpoint::is_safe_module(&cp.module_id);
-    let confirmed = app.checkpoint_account_confirmed;
-    let can_resume = state.can_start() && fresh && safe && same_module && confirmed;
-    let name = bot_core::catalog::find(&cp.module_id)
-        .map(|m| m.name).unwrap_or(cp.module_id.as_str());
-    let age_min = now.saturating_sub(cp.saved_at_unix) / 60;
-    let mut card = v_flex().w_full().gap(px(6.)).py(px(6.))
-        .child(ui::note(format!(
-            "断点  ·  {name}  ·  {} 场（关键 {}）  ·  {age_min} 分钟前保存",
-            cp.matches_done, cp.key_matches
-        )));
-    if let Some(record) = app.runs.book.records.iter().find(|r| {
-        r.module == cp.module_id && r.at <= cp.saved_at_unix && r.step.is_empty()
-            && r.base.saturating_add(r.matches) == cp.matches_done && !r.reason.is_empty()
-    }) {
-        card = card.child(ui::note(format!("上次停止原因  {}", record.reason)));
-    }
-    let mut actions = h_flex().w_full().gap(px(6.)).flex_wrap();
-    if !fresh || !safe {
-        card = card.child(ui::warn("断点已过期或模块不支持续挂，请重新启动任务。"));
-    } else if !same_module {
-        let id = cp.module_id.clone();
-        actions = actions.child(ui::clickable(ui::btn_sm_outline("切至存档模块"),
-            "ckpt-module", cx, move |me, cx| {
-                me.checkpoint_account_confirmed = false;
-                me.select_module(&id);
-                cx.notify();
-            }));
-    } else {
-        card = card.child(ui::note("24 小时内可接续场次，继续前请确认账号。"));
-        actions = actions.child(ui::clickable(
-            ui::btn_sm_outline(if confirmed { "✓ 已确认同一账号" } else { "确认当前为上次账号" }),
-            "ckpt-confirm", cx, |me, cx| me.toggle_checkpoint_confirm(cx),
-        )).child(if can_resume {
-            ui::clickable(ui::btn_primary_sm("按断点续挂"), "ckpt-resume", cx, |me, cx| {
-                let mid = me.selected_module.to_string();
-                me.resume_module(&mid, cx);
-            })
-        } else {
-            ui::btn_outline_dim("按断点续挂").into_any_element()
-        });
-    }
-    card = card.child(actions.child(ui::clickable(
-        ui::btn_sm_outline("丢弃存档"), "ckpt-discard", cx, |me, cx| me.discard_checkpoint(cx),
-    )));
-
-    card.into_any_element()
-}
-
 fn cn_hints_body() -> AnyElement {
     v_flex()
         .w_full()
@@ -966,7 +886,7 @@ fn cn_hints_body() -> AnyElement {
         .child(ui::tip_row("推荐后端", ui::Tone::Success, "默认使用「进程内代理」，完全后台运行、不占真实手柄槽位、不串流前台应用。"))
         .child(ui::tip_row("管理员权限", ui::Tone::Warn, "国服客户端为提权进程，必须以管理员身份运行本软件，否则抓帧与投放会被系统拦截。"))
         .child(ui::tip_row("自动停机", ui::Tone::Accent, "每日场次或活动进度用尽时会自动停止，刷新后直接再次启动即可。"))
-        .child(ui::tip_row("排查反馈", ui::Tone::Info, "游戏语言需为简体中文；异常卡住时点「发现问题手动停止」，一键打包后发到置顶栏 QQ 群。"))
+        .child(ui::tip_row("排查反馈", ui::Tone::Info, "游戏语言需为简体中文；遇到问题请点「一键反馈」，生成反馈包并检查后发到 QQ 群。"))
         .into_any_element()
 }
 
@@ -2490,55 +2410,21 @@ fn log_file_picker(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
 pub fn feedback(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     ui::card()
         .gap(px(0.))
-        .child(ui::card_title("诊断报告"))
-        .child(
-            div().mt(px(10.8)).child(ui::bullet(
-                "出问题点这里：一键打包系统环境、程序日志与崩溃记录，发到群里即可远程排查",
-            )),
-        )
-        .child(
-            div().mt(px(5.)).child(ui::bullet("全程只读，不改系统设置，生成约 1~2 分钟")),
-        )
-        .child(
-            div().mt(px(12.8)).child(ui::note(
-                "补充说明（可选）：描述遇到的现象，比如卡在哪一步、点了什么没反应、什么时候开始的——会写进反馈包，帮我们更快定位。",
-            )),
-        )
-        .child(
-            div()
-                .w_full()
-                .mt(px(6.))
-                .child(app.text_input("Feedback.Note", None)),
-        )
-        .child(
-            div().mt(px(13.)).child(
-                h_flex()
-                    .gap(px(11.2))
-                    .child(ui::clickable(
-                        if app.diag_busy {
-                            ui::btn_outline_dim("正在生成…")
-                        } else {
-                            ui::btn_outline("生成反馈包")
-                        },
-                        "fb-diag",
-                        cx,
-                        |me, cx| me.diag_report(cx),
-                    ))
-                    .child(ui::clickable(
-                        ui::btn_outline("打开报告目录"),
-                        "fb-open-dir",
-                        cx,
-                        |me, cx| {
-                            let dir = me.diag_root();
-                            me.open_folder(&dir, "诊断报告目录", cx)
-                        },
-                    )),
-            ),
-        )
+        .child(ui::card_title("一键反馈"))
+        .child(div().mt(px(10.)).child(ui::note(
+            "在独立窗口填写问题说明，默认附带近期异常截图和可疑帧，可手动关闭。生成时可置顶或最小化窗口，挂机不受影响。",
+        )))
+        .child(div().mt(px(13.)).child(h_flex().gap(px(10.))
+            .child(ui::clickable(ui::btn_primary(if app.diag_busy { "查看生成进度" } else { "打开反馈窗口" }),
+                "fb-diag", cx, |me,cx| me.open_feedback(cx)))
+            .child(ui::clickable(ui::btn_outline("打开报告目录"), "fb-open-dir", cx, |me,cx| {
+                let dir = me.diag_root();
+                me.open_folder(&dir, "诊断报告目录", cx)
+            }))))
         .child(div().mt(px(10.)).child(ui::note(app.diag_status.clone())))
         .when(!app.diag_status.starts_with("生成失败"), |el| {
             el.child(div().mt(px(10.)).child(ui::note(
-                "定时存帧不会自动打包。请在开发者选项中打开存帧目录或可疑帧目录，检查截图中的个人信息后，将相关截图随反馈包发送。",
+                "定时存帧不会自动打包。分享前请检查日志和截图中的个人信息。",
             )))
             .child(ui::clickable(
                 ui::btn_sm_outline("开发者选项"), "feedback-dev", cx,

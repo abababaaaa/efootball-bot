@@ -1,41 +1,8 @@
-//! 差量补丁。对应 C# `Core/System/DeltaPatch.cs`（222 行）。
-//!
-//! ## 为什么用「内容定义分块」而不是固定偏移
-//!
-//! 单文件 exe 是压缩打包的：**任何一处代码改动都会让后面所有字节整体挪位**，
-//! 固定对齐的块几乎全部失配，补丁大小退化成整包。
-//!
-//! 用 gear hash 按内容切块后，插入/删除只影响切口附近的一两个块，
-//! 其余块仍能命中旧文件并直接拷贝——这才是补丁能变小的原因。
-//!
-//! ## 文件格式（小端）
-//!
-//! ```text
-//! "EBDP1\0"              6B   魔数
-//! int64  newLength            新文件长度
-//! int32  opCount              操作数
-//! op COPY:   byte 1, int64 offset, int32 length
-//! op INSERT: byte 2, int32 length, byte[length]
-//! 32B    SHA256(新文件)       应用端自校验
-//! ```
-//!
-//! ## 安全约束
-//!
-//! **应用失败/校验不过 = 什么都不替换。** 补丁永远只是加速路径，
-//! 不承担正确性——失败就回退整包下载。所以 `apply_patch` 先写到临时文件，
-//! 校验通过才 rename。
-//!
-//! ## 两个哈希各管一件事
-//!
-//! | 哈希 | 位置 | 作用 |
-//! |---|---|---|
-//! | `SHA256(旧文件)` | 补丁头 | **防止把补丁用到错版本的旧文件上** |
-//! | `SHA256(新文件)` | 补丁尾 | 防止补丁本身损坏 |
-//!
-//! 只校验尾部是不够的：旧文件版本不对时，COPY 操作可能**碰巧**落在合法区间里，
-//! 拼出来的字节也许还能通过尾部校验（概率极低但存在），更要命的是
-//! 大多数情况下会拼出一个**损坏但长度正确**的文件。
-//! 实测：不校验旧文件时，用完全无关的旧文件应用补丁，`apply_patch` 会返回成功。
+//! 单文件更新格式，整数均为小端。
+//! 公共结构：6 字节魔数、目标长度 u64、旧文件 SHA256、u32 字段、载荷、新文件 SHA256。
+//! EBDP1 的 u32 为 COPY / INSERT 操作数，保留供旧客户端升级。
+//! EBDP2 的 u32 为 zlib 载荷字节数。解压后重复出现 (旧偏移 u32, 长度 u32, 差值字节串)。
+//! 先验旧文件、再分段合成到临时文件，长度和摘要都正确后才替换输出。
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -44,12 +11,10 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 6] = b"EBDP1\0";
-/// 最小块（太小的块会让补丁头膨胀）。
-const MIN_CHUNK: usize = 2 * 1024;
-/// 最大块。
+const MAGIC_V2: &[u8; 6] = b"EBDP2\0";
+const MAX_IMAGE: usize = 512 * 1024 * 1024;
 const MAX_CHUNK: usize = 64 * 1024;
-/// 平均块 ≈ 8KB（(1<<13)-1 的掩码）。
-const MASK: u64 = (1 << 13) - 1;
+const SAMPLE: usize = 16;
 
 const OP_COPY: u8 = 1;
 const OP_INSERT: u8 = 2;
@@ -67,7 +32,10 @@ pub enum PatchError {
     /// 旧文件的 SHA256 与补丁头记录的不符（旧文件版本不对）。
     OldFileMismatch,
     /// 写入长度与声明不符。
-    LengthMismatch { expected: u64, actual: u64 },
+    LengthMismatch {
+        expected: u64,
+        actual: u64,
+    },
 }
 
 impl std::fmt::Display for PatchError {
@@ -102,111 +70,155 @@ enum Op {
     Insert { start: usize, len: u32 },
 }
 
-/// gear 表（固定种子：生成端与应用端必须完全一致）。
-///
-/// 用 xorshift 而不是 `rand` crate：只需要确定性，不需要统计质量，
-/// 而且少一个依赖。
-fn gear_table() -> [u64; 256] {
-    let mut t = [0u64; 256];
-    let mut state: u64 = 0x5EED_5EED_5EED_5EED;
-    for slot in t.iter_mut() {
-        // xorshift64*
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        *slot = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+/// 仅在制作补丁时建索引。每 8 字节取一个 16 字节样本，索引最大 32 MiB。
+/// 同一位置的大部分字节仍相等时保留对齐，跳过链接器改写的短地址。
+fn align(
+    old: &[u8],
+    new: &[u8],
+    mut emit: impl FnMut(usize, usize, usize) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // 在 80 字节内有至少 59 字节相同时跳过短改动。换位置要多匹配
+    // 12 字节以上，抵消区段头的成本和重复指令带来的抖动。
+    const WINDOW: usize = 80;
+    let slots = (old.len() / 8).clamp(2, 1 << 23).next_power_of_two();
+    let shift = 32 - slots.trailing_zeros();
+    let index = |s: &[u8]| -> usize {
+        let word = |i| u32::from_le_bytes(s[i..i + 4].try_into().unwrap());
+        let h = word(0) ^ word(12).wrapping_mul(0x238ba12b) ^ word(7);
+        (h.wrapping_mul(0x9e3779b1) >> shift) as usize
+    };
+    let mut table = vec![u32::MAX; slots];
+    for (i, sample) in old.windows(SAMPLE).enumerate().step_by(8) {
+        table[index(sample)] = i as u32;
     }
-    t
-}
-
-/// 内容定义分块：返回 (偏移, 长度) 列表。
-fn chunks(data: &[u8], gear: &[u64; 256]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < data.len() {
-        let max_len = MAX_CHUNK.min(data.len() - start);
-        let mut h: u64 = 0;
-        let mut cut = max_len;
-        for i in 0..max_len {
-            h = (h << 1).wrapping_add(gear[data[start + i] as usize]);
-            if i + 1 >= MIN_CHUNK && (h & MASK) == 0 {
-                cut = i + 1;
-                break;
-            }
+    let (mut start, mut base, mut pos) = (0, 0, 0);
+    while pos + SAMPLE <= new.len() {
+        let current = base + (pos - start);
+        if old.get(current) == Some(&new[pos]) {
+            pos += 1;
+            continue;
         }
-        out.push((start, cut));
-        start += cut;
+        let target = &new[pos..(pos + WINDOW).min(new.len())];
+        let score = |offset| -> usize {
+            old.get(offset..)
+                .unwrap_or_default()
+                .iter()
+                .zip(target)
+                .filter(|(a, b)| a == b)
+                .count()
+        };
+        let keep = score(current);
+        if keep > 58 {
+            pos += 24;
+            continue;
+        }
+        let hit = table[index(target)] as usize;
+        if hit == u32::MAX as usize
+            || old[hit..hit + SAMPLE] != target[..SAMPLE]
+            || score(hit) <= keep + 12
+        {
+            pos += 1;
+            continue;
+        }
+        // 索引只采样了部分起点，向左补齐匹配前缀。
+        let mut back = 0;
+        while back < pos - start && back < hit && old[hit - back - 1] == new[pos - back - 1] {
+            back += 1;
+        }
+        if start < pos - back {
+            emit(start, base, pos - back - start)?;
+        }
+        start = pos - back;
+        base = hit - back;
+        pos += SAMPLE;
     }
-    out
+    if start < new.len() {
+        emit(start, base, new.len() - start)?;
+    }
+    Ok(())
 }
 
-/// FNV-1a 64：块索引用的快哈希。
-fn hash_bytes(b: &[u8]) -> u64 {
-    let mut h: u64 = 14695981039346656037;
-    for &x in b {
-        h ^= x as u64;
-        h = h.wrapping_mul(1099511628211);
-    }
-    h
-}
-
-/// 生成把 `old` 变成 `new` 的补丁，写入 `patch_path`。
+/// EBDP2 中一个区段记录旧文件起点、长度和逐字节差值，超出旧文件部分按原文保存。
+/// 调用方限定文件大小，区段长度和偏移都能装入 u32。
 pub fn create_patch(old: &[u8], new: &[u8], patch_path: &Path) -> Result<(), PatchError> {
-    let gear = gear_table();
-
-    // 旧文件索引：块哈希 → 偏移列表
-    // （同一内容可能出现多次，命中时任取其一）
-    use std::collections::HashMap;
-    let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (offset, len) in chunks(old, &gear) {
-        let h = hash_bytes(&old[offset..offset + len]);
-        let entry = index.entry(h).or_default();
-        // 上限：防病态重复数据（比如全零文件）把内存吃光
-        if entry.len() < 8 {
-            entry.push(offset);
-        }
-    }
-
-    let mut ops: Vec<Op> = Vec::new();
-    let mut insert_start: Option<usize> = None;
-
-    for (offset, len) in chunks(new, &gear) {
-        let mut matched: Option<usize> = None;
-        let h = hash_bytes(&new[offset..offset + len]);
-        if let Some(cands) = index.get(&h) {
-            for &cand in cands {
-                if cand + len <= old.len() && old[cand..cand + len] == new[offset..offset + len] {
-                    matched = Some(cand);
-                    break;
-                }
+    check_sizes(old, new)?;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    let mut scratch = vec![0; MAX_CHUNK];
+    align(old, new, |start, base, len| {
+        encoder.write_all(&(base as u32).to_le_bytes())?;
+        encoder.write_all(&(len as u32).to_le_bytes())?;
+        let mut src = base;
+        for part in new[start..start + len].chunks(MAX_CHUNK) {
+            for (i, &byte) in part.iter().enumerate() {
+                scratch[i] = byte.wrapping_sub(old.get(src + i).copied().unwrap_or(0));
             }
+            encoder.write_all(&scratch[..part.len()])?;
+            src += part.len();
         }
+        Ok(())
+    })
+    .map_err(io_err)?;
+    let payload = encoder.finish().map_err(io_err)?;
+    let mut out = fs::File::create(patch_path).map_err(io_err)?;
+    for part in [
+        MAGIC_V2.as_slice(),
+        &(new.len() as u64).to_le_bytes(),
+        &Sha256::digest(old),
+        &(payload.len() as u32).to_le_bytes(),
+        &payload,
+        &Sha256::digest(new),
+    ] {
+        out.write_all(part).map_err(io_err)?;
+    }
+    Ok(())
+}
 
-        match matched {
-            Some(old_off) => {
-                // 先把累积的插入段刷出去
-                if let Some(s) = insert_start.take() {
+fn check_sizes(old: &[u8], new: &[u8]) -> Result<(), PatchError> {
+    if old.len().max(new.len()) > MAX_IMAGE {
+        return Err(PatchError::OutOfRange("文件过大，使用整包更新".into()));
+    }
+    Ok(())
+}
+
+/// 旧客户端只能读 COPY / INSERT。仍按新算法定位，在对齐的区段内复用连续相同字节。
+pub fn create_legacy_patch(old: &[u8], new: &[u8], patch_path: &Path) -> Result<(), PatchError> {
+    check_sizes(old, new)?;
+    let mut ops = Vec::new();
+    let mut pending = 0;
+    align(old, new, |start, base, len| {
+        let limit = len.min(old.len().saturating_sub(base));
+        let mut i = 0;
+        while i < limit {
+            if old[base + i] != new[start + i] {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            while i < limit && old[base + i] == new[start + i] {
+                i += 1;
+            }
+            // COPY 头 13 字节，切开一段 INSERT 另需 5 字节。
+            if i - first > 18 {
+                if start + first > pending {
                     ops.push(Op::Insert {
-                        start: s,
-                        len: (offset - s) as u32,
+                        start: pending,
+                        len: (start + first - pending) as u32,
                     });
                 }
                 ops.push(Op::Copy {
-                    offset: old_off as u64,
-                    len: len as u32,
+                    offset: (base + first) as u64,
+                    len: (i - first) as u32,
                 });
-            }
-            None => {
-                if insert_start.is_none() {
-                    insert_start = Some(offset);
-                }
+                pending = start + i;
             }
         }
-    }
-    if let Some(s) = insert_start {
+        Ok(())
+    })
+    .map_err(io_err)?;
+    if pending < new.len() {
         ops.push(Op::Insert {
-            start: s,
-            len: (new.len() - s) as u32,
+            start: pending,
+            len: (new.len() - pending) as u32,
         });
     }
 
@@ -239,19 +251,76 @@ pub fn create_patch(old: &[u8], new: &[u8], patch_path: &Path) -> Result<(), Pat
     fs::write(patch_path, &buf).map_err(io_err)
 }
 
+/// 从受限的压缩区读取。每段至少产生 1 字节，所有读取和写入都受目标长度约束。
+fn apply_residual(
+    payload: &[u8],
+    old: &mut fs::File,
+    old_len: u64,
+    out: &mut fs::File,
+    new_len: u64,
+    hash: &mut Sha256,
+) -> Result<(), PatchError> {
+    let mut decoder = flate2::bufread::ZlibDecoder::new(payload);
+    let mut remaining = new_len;
+    // 每次切换锚点至少前进一个样本，另有一个起始段。拒绝大量单字节段。
+    let mut segments = new_len / SAMPLE as u64 + 1;
+    let mut base = vec![0; MAX_CHUNK];
+    let mut buf = vec![0; MAX_CHUNK];
+    while remaining > 0 {
+        if segments == 0 {
+            return Err(PatchError::OutOfRange("差值区段过多".into()));
+        }
+        segments -= 1;
+        let mut header = [0u8; 8];
+        decoder.read_exact(&mut header).map_err(io_err)?;
+        let src = u32::from_le_bytes(header[..4].try_into().unwrap()) as u64;
+        let mut len = u32::from_le_bytes(header[4..].try_into().unwrap()) as u64;
+        if src > old_len || len == 0 || len > remaining {
+            return Err(PatchError::OutOfRange("差值区段越界".into()));
+        }
+        remaining -= len;
+        let mut available = old_len - src;
+        old.seek(SeekFrom::Start(src)).map_err(io_err)?;
+        while len != 0 {
+            let take = len.min(MAX_CHUNK as u64) as usize;
+            decoder.read_exact(&mut buf[..take]).map_err(io_err)?;
+            let n = available.min(take as u64) as usize;
+            old.read_exact(&mut base[..n]).map_err(io_err)?;
+            for i in 0..n {
+                buf[i] = buf[i].wrapping_add(base[i]);
+            }
+            out.write_all(&buf[..take]).map_err(io_err)?;
+            hash.update(&buf[..take]);
+            available -= n as u64;
+            len -= take as u64;
+        }
+    }
+    if decoder.read(&mut [0]).map_err(io_err)? != 0 || decoder.total_in() != payload.len() as u64 {
+        return Err(PatchError::Io("差值数据尾部异常".into()));
+    }
+    Ok(())
+}
+
 /// 把补丁应用到旧文件，产出新文件。
 ///
 /// **任何不符都返回错误且不留下半成品**：先写临时文件，校验通过才 rename。
-pub fn apply_patch(
-    old_path: &Path,
-    patch_path: &Path,
-    out_path: &Path,
-) -> Result<(), PatchError> {
-    let patch = fs::read(patch_path).map_err(io_err)?;
+pub fn apply_patch(old_path: &Path, patch_path: &Path, out_path: &Path) -> Result<(), PatchError> {
+    let mut patch = Vec::new();
+    // 压缩补丁偶尔会比原文大。即使手动回放损坏的文件也限制读取量。
+    let limit = (MAX_IMAGE * 2) as u64;
+    fs::File::open(patch_path)
+        .map_err(io_err)?
+        .take(limit + 1)
+        .read_to_end(&mut patch)
+        .map_err(io_err)?;
+    if patch.len() as u64 > limit {
+        return Err(PatchError::OutOfRange("补丁文件过大".into()));
+    }
     let mut cur = 0usize;
 
-    // 读**魔数
-    if patch.len() < MAGIC.len() || &patch[..MAGIC.len()] != MAGIC {
+    // 读取魔数
+    let residual = patch.starts_with(MAGIC_V2);
+    if !residual && !patch.starts_with(MAGIC) {
         return Err(PatchError::BadMagic);
     }
     cur += MAGIC.len();
@@ -277,18 +346,18 @@ pub fn apply_patch(
     let op_count = i32::from_le_bytes(patch[cur..cur + 4].try_into().unwrap());
     cur += 4;
 
-    if new_len < 0 || op_count < 0 {
+    if new_len < 0 || new_len > MAX_IMAGE as i64 || op_count < 0 {
         return Err(PatchError::Io("补丁头字段非法".into()));
+    }
+
+    if residual && patch.len() != cur + op_count as usize + 32 {
+        return Err(PatchError::Io("压缩载荷长度不符".into()));
     }
 
     let mut old = fs::File::open(old_path).map_err(io_err)?;
     let old_len = old.metadata().map_err(io_err)?.len();
 
-    // **先校验旧文件身份**，再动任何 COPY。
-    //
-    // 如果不做这一步：用错版本的旧文件应用补丁时，COPY 可能落在合法区间里，
-    // 拼出一个「长度正确但内容错误」的文件——而且尾部 SHA 也可能碰巧通过。
-    // 实测：不校验旧文件时，用完全无关的 50KB 文件应用补丁会返回成功。
+    // 在创建临时输出前拒绝与补丁不匹配的旧文件。
     {
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; MAX_CHUNK];
@@ -311,61 +380,78 @@ pub fn apply_patch(
     let mut out = fs::File::create(&tmp).map_err(io_err)?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    let mut buffer = vec![0u8; MAX_CHUNK];
 
     let result = (|| -> Result<(), PatchError> {
-        for _ in 0..op_count {
-            need(1, cur)?;
-            let kind = patch[cur];
-            cur += 1;
+        if residual {
+            let end = cur + op_count as usize;
+            apply_residual(
+                &patch[cur..end],
+                &mut old,
+                old_len,
+                &mut out,
+                new_len as u64,
+                &mut hasher,
+            )?;
+            cur = end;
+            written = new_len as u64;
+        } else {
+            let mut buffer = vec![0u8; MAX_CHUNK];
+            for _ in 0..op_count {
+                need(1, cur)?;
+                let kind = patch[cur];
+                cur += 1;
 
-            match kind {
-                OP_COPY => {
-                    need(12, cur)?;
-                    let offset = i64::from_le_bytes(patch[cur..cur + 8].try_into().unwrap());
-                    cur += 8;
-                    let len = i32::from_le_bytes(patch[cur..cur + 4].try_into().unwrap());
-                    cur += 4;
+                match kind {
+                    OP_COPY => {
+                        need(12, cur)?;
+                        let offset = i64::from_le_bytes(patch[cur..cur + 8].try_into().unwrap());
+                        cur += 8;
+                        let len = i32::from_le_bytes(patch[cur..cur + 4].try_into().unwrap());
+                        cur += 4;
 
-                    if offset < 0 || len <= 0 || (offset as u64) + (len as u64) > old_len {
-                        return Err(PatchError::OutOfRange(format!(
-                            "offset={offset} len={len} 旧文件 {old_len} 字节"
-                        )));
-                    }
-
-                    old.seek(SeekFrom::Start(offset as u64)).map_err(io_err)?;
-                    let mut remaining = len as usize;
-                    while remaining > 0 {
-                        let want = buffer.len().min(remaining);
-                        let n = old.read(&mut buffer[..want]).map_err(io_err)?;
-                        if n == 0 {
-                            return Err(PatchError::OutOfRange("读取旧文件提前结束".into()));
+                        if offset < 0 || len <= 0 || (offset as u64) + (len as u64) > old_len {
+                            return Err(PatchError::OutOfRange(format!(
+                                "offset={offset} len={len} 旧文件 {old_len} 字节"
+                            )));
                         }
-                        out.write_all(&buffer[..n]).map_err(io_err)?;
-                        hasher.update(&buffer[..n]);
-                        written += n as u64;
-                        remaining -= n;
+
+                        if written + len as u64 > new_len as u64 {
+                            return Err(PatchError::OutOfRange("COPY 超出目标长度".into()));
+                        }
+                        old.seek(SeekFrom::Start(offset as u64)).map_err(io_err)?;
+                        let mut remaining = len as usize;
+                        while remaining > 0 {
+                            let want = buffer.len().min(remaining);
+                            let n = old.read(&mut buffer[..want]).map_err(io_err)?;
+                            if n == 0 {
+                                return Err(PatchError::OutOfRange("读取旧文件提前结束".into()));
+                            }
+                            out.write_all(&buffer[..n]).map_err(io_err)?;
+                            hasher.update(&buffer[..n]);
+                            written += n as u64;
+                            remaining -= n;
+                        }
                     }
-                }
-                OP_INSERT => {
-                    need(4, cur)?;
-                    let len = i32::from_le_bytes(patch[cur..cur + 4].try_into().unwrap());
-                    cur += 4;
-                    if len < 0 {
-                        return Err(PatchError::Io("插入长度为负".into()));
+                    OP_INSERT => {
+                        need(4, cur)?;
+                        let len = i32::from_le_bytes(patch[cur..cur + 4].try_into().unwrap());
+                        cur += 4;
+                        if len < 0 || written + len as u64 > new_len as u64 {
+                            return Err(PatchError::OutOfRange("INSERT 长度非法".into()));
+                        }
+                        need(len as usize, cur)?;
+                        out.write_all(&patch[cur..cur + len as usize])
+                            .map_err(io_err)?;
+                        hasher.update(&patch[cur..cur + len as usize]);
+                        written += len as u64;
+                        cur += len as usize;
                     }
-                    need(len as usize, cur)?;
-                    out.write_all(&patch[cur..cur + len as usize]).map_err(io_err)?;
-                    hasher.update(&patch[cur..cur + len as usize]);
-                    written += len as u64;
-                    cur += len as usize;
-                }
-                other => {
-                    return Err(PatchError::Io(format!("未知操作码 {other}")));
+                    other => {
+                        return Err(PatchError::Io(format!("未知操作码 {other}")));
+                    }
                 }
             }
         }
-
         if written != new_len as u64 {
             return Err(PatchError::LengthMismatch {
                 expected: new_len as u64,
@@ -375,6 +461,9 @@ pub fn apply_patch(
 
         // 校验尾部 SHA256
         need(32, cur)?;
+        if cur + 32 != patch.len() {
+            return Err(PatchError::Io("补丁含多余数据".into()));
+        }
         let expect = &patch[cur..cur + 32];
         let actual = hasher.finalize();
         if actual.as_slice() != expect {
@@ -386,17 +475,11 @@ pub fn apply_patch(
 
     drop(out);
 
-    match result {
-        Ok(()) => {
-            fs::rename(&tmp, out_path).map_err(io_err)?;
-            Ok(())
-        }
-        Err(e) => {
-            // 校验失败 = 什么都不替换
-            let _ = fs::remove_file(&tmp);
-            Err(e)
-        }
+    let result = result.and_then(|()| fs::rename(&tmp, out_path).map_err(io_err));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    result
 }
 
 /// 补丁大小的人话描述（日志用）。
@@ -443,10 +526,7 @@ mod tests {
 
         let size = fs::metadata(&p).unwrap().len();
         // 完全相同：补丁应该全是 COPY，几乎不占空间
-        assert!(
-            size < 4096,
-            "相同文件的补丁应极小，实际 {size} 字节"
-        );
+        assert!(size < 4096, "相同文件的补丁应极小，实际 {size} 字节");
         let _ = fs::remove_file(&p);
     }
 
@@ -613,28 +693,80 @@ mod tests {
     }
 
     #[test]
-    fn gear_table_is_deterministic() {
-        // 生成端与测试端必须用同一张表，否则补丁不通用
-        let a = gear_table();
-        let b = gear_table();
-        assert_eq!(a, b);
-        assert_ne!(a[0], a[1], "gear 表不该有相邻重复");
+    fn shifted_code_with_frequent_address_changes() {
+        let old = make_data(48, 2_000_000);
+        let mut new = old.clone();
+        for block in new.chunks_exact_mut(48) {
+            block[12] = block[12].wrapping_add(17);
+            block[13] = block[13].wrapping_sub(3);
+        }
+        new.splice(133_000..133_000, b"inserted text".iter().copied());
+        let oldp = tmp_file(&old, "shift.old");
+        let p = tmp("shift.patch");
+        let out = tmp("shift.out");
+        create_legacy_patch(&old, &new, &p).unwrap();
+        let v1_size = fs::metadata(&p).unwrap().len();
+        assert!(fs::read(&p).unwrap().starts_with(MAGIC));
+        apply_patch(&oldp, &p, &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), new);
+        create_patch(&old, &new, &p).unwrap();
+        assert!(fs::read(&p).unwrap().starts_with(MAGIC_V2));
+        assert!(fs::metadata(&p).unwrap().len() < v1_size / 8);
+        apply_patch(&oldp, &p, &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), new);
+        for path in [oldp, p, out] {
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]
-    fn chunks_cover_whole_input() {
-        let data = make_data(40, 100_000);
-        let gear = gear_table();
-        let cs = chunks(&data, &gear);
-        assert!(!cs.is_empty());
-        // 覆盖无空洞
-        let mut expect = 0usize;
-        for (off, len) in &cs {
-            assert_eq!(*off, expect, "分块必须连续");
-            assert!(*len >= 1);
-            expect += len;
+    fn damaged_residual_never_replaces_the_output() {
+        let p = tmp("damaged.patch");
+        let old = tmp_file(b"original", "damaged.old");
+        let out = tmp_file(b"keep", "damaged.out");
+        create_patch(b"original", b"updated", &p).unwrap();
+        let original = fs::read(&p).unwrap();
+        for index in [6, 14, 46, 50, original.len() - 33, original.len() - 1] {
+            let mut patch = original.clone();
+            patch[index] ^= 1;
+            fs::write(&p, patch).unwrap();
+            assert!(apply_patch(&old, &p, &out).is_err(), "{index}");
+            assert_eq!(fs::read(&out).unwrap(), b"keep");
+            assert!(!out.with_extension("partial").exists());
         }
-        assert_eq!(expect, data.len(), "分块必须覆盖全部字节");
+        for path in [old, p, out] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn reject_overlong_or_empty_segments_before_writing() {
+        let old = tmp_file(b"abc", "limits.old");
+        let out = tmp_file(b"preserve", "limits.out");
+        let p = tmp("limits.patch");
+        create_patch(b"abc", b"abc", &p).unwrap();
+        let valid = fs::read(&p).unwrap();
+        for (src, len) in [(4u32, 3u32), (0, 4), (0, 0), (0, 1)] {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            encoder.write_all(&src.to_le_bytes()).unwrap();
+            encoder.write_all(&len.to_le_bytes()).unwrap();
+            encoder.write_all(&[0; 3]).unwrap();
+            let bad = encoder.finish().unwrap();
+            let mut patch = valid[..46].to_vec();
+            patch.extend_from_slice(&(bad.len() as u32).to_le_bytes());
+            patch.extend(bad);
+            patch.extend_from_slice(&valid[valid.len() - 32..]);
+            fs::write(&p, patch).unwrap();
+            assert!(matches!(
+                apply_patch(&old, &p, &out),
+                Err(PatchError::OutOfRange(_))
+            ));
+            assert_eq!(fs::read(&out).unwrap(), b"preserve");
+            assert!(!out.with_extension("partial").exists());
+        }
+        for path in [old, p, out] {
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]
