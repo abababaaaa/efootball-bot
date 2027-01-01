@@ -691,8 +691,10 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         _ => IconName::Medal,
     };
 
+    // 下方设置卡片的外缘对齐操作栏内的首尾按钮。
+    const CONTROL_INSET: f32 = 18.;
     let head = ui::card()
-        .px(px(18.))
+        .px(px(CONTROL_INSET))
         .py(px(16.))
         .gap(px(14.))
         .when(state.can_stop(), |d| d.border_t_2().border_color(ui::c(ui::ACCENT)))
@@ -813,8 +815,8 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
     let mut body = v_flex()
         .w_full()
         .min_w_0()
+        .px(px(CONTROL_INSET))
         .gap(px(8.))
-        .child(head)
         .child(module_settings_card);
 
     if is_league {
@@ -875,7 +877,14 @@ pub fn game(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
         ));
     }
 
-    body.into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(12.))
+        .child(head)
+        .child(ui::divider())
+        .child(body)
+        .into_any_element()
 }
 
 fn cn_hints_body() -> AnyElement {
