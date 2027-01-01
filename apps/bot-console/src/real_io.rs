@@ -1250,6 +1250,29 @@ fn fingerprint(bgra: &[u8]) -> u64 {
 }
 
 impl EngineIo for RealIo {
+    fn clock_ms(&self) -> Option<u64> {
+        Some(self.started.elapsed().as_millis() as u64)
+    }
+
+    fn frame_time_ms(&self) -> Option<u64> { self.last_frame.as_ref().map(|f| f.at_ms) }
+
+    fn rebuild_capture(&mut self) -> bool {
+        let now = self.now_ms();
+        if self.capture_watch.last_rebuild.is_some_and(|t| now.saturating_sub(t)<20_000) {return false;}
+        self.capture_watch.last_rebuild=Some(now);
+        let backend=self.capturer.backend_name();
+        let Ok(mut cap)=Capturer::new_with_warp(backend,self.active_hwnd,self.force_warp) else { return false; };
+        // 只有拿到有效的新帧才替换原捕获器，丢弃建连期间的图像。
+        let Ok(Some(frame))=cap.next_frame(500) else {return false};
+        if frame.w==0 || frame.h==0 || frame.bgra.len()!=frame.w as usize*frame.h as usize*4 ||
+            !frame.bgra.chunks_exact(4).step_by(31).any(|p| p[0].max(p[1]).max(p[2])>24) { return false; }
+        self.capturer=cap;
+        self.last_frame=None;
+        self.last_submit_dhash=None;
+        self.match_motion=Default::default();
+        self.refresh_navigation();
+        true
+    }
     fn refresh_navigation(&mut self) {
         self.cached_probe = None;
         self.peeked_new = false;

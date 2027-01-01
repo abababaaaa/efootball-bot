@@ -133,6 +133,40 @@ impl SettingsPage {
             cnweekly_difficulty,
         }
     }
+
+    /// 应用编辑框输入到配置，返回 `(是否解析合法, 配置是否实际变化)`。
+    /// 只有配置确实改变时才置 `dirty`，避免程序回填或重复相同值触发假脏落盘。
+    pub fn apply_text_value(&mut self, key: &str, raw: &str) -> (bool, bool) {
+        apply_text_to_config(&mut self.cfg, &mut self.dirty, key, raw)
+    }
+
+    /// 单项恢复默认（仅修改目标叶子字段），返回 `Some(true)` 表示有实际变更。
+    pub fn reset_setting(&mut self, key: &str) -> Option<bool> {
+        let changed = crate::settings_tools::reset_single_setting(&mut self.cfg, key)?;
+        if changed {
+            self.dirty = true;
+        }
+        Some(changed)
+    }
+}
+
+/// 纯逻辑入口（便于单元测试直接验证防假脏语义，无需构造 GPUI Window）。
+pub(crate) fn apply_text_to_config(
+    cfg: &mut AppConfig,
+    dirty: &mut bool,
+    key: &str,
+    raw: &str,
+) -> (bool, bool) {
+    let mut probe = cfg.clone();
+    if !crate::text_fields::apply_public(&mut probe, key, raw) {
+        return (false, false);
+    }
+    if probe == *cfg {
+        return (true, false);
+    }
+    *cfg = probe;
+    *dirty = true;
+    (true, true)
 }
 
 // ---------------------------------------------------------------------------

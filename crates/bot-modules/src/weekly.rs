@@ -95,6 +95,11 @@ pub const MAX_PLAN_INVALID_PRESSES: u32 = 5;
 pub const MAX_SQUAD_POPUP_PRESSES: u32 = 6;
 pub const MAX_UNLOCK_POPUP_PRESSES: u32 = 6;
 pub const MAX_ACTIVITY_SLOTS: usize = 4;
+pub const MAX_CHALLENGE_FOCUS_RETRIES: u32 = 3;
+pub const MAX_CHALLENGE_ADJUSTS: u32 = 3;
+pub const MAX_CHALLENGE_OCR_RECOVERIES: u32 = 2;
+pub const MAX_CHALLENGE_HOMINGS: u32 = 2;
+pub const MAX_CHALLENGE_RECOVERY_BUDGET: u32 = 6;
 
 /// C# 的 `NavEscapeStreak`：连续 20 拍同一页就 B 一次。
 pub const NAV_ESCAPE_STREAK: u32 = 20;
@@ -165,6 +170,19 @@ pub struct WeeklyEvent {
     ch_missing: u32,
     ch_cursor_done: bool,
     ch_vanish_rescans: u32,
+    ch_homings: u32,
+    ch_moved_right: bool,
+    ch_focus_unclear: u32,
+    ch_focus_adjusts: u32,
+    ch_window_lefts: u32,
+    ch_ocr_recoveries: u32,
+    ch_recovery_budget: u32,
+    ch_inferred_confirmed: Option<(i64, usize)>,
+    ch_pending_confirm: Option<(i64, usize)>,
+    ch_pending_confirm_refreshed: bool,
+    ch_last_window_min: Option<i64>,
+    ch_last_focus_sig: Option<(i64, usize, usize)>,
+    ch_no_progress_steps: u32,
     ch_current_card: i64,
     ch_reentry: u32,
     ch_contradictions: u32,
@@ -299,6 +317,19 @@ impl WeeklyEvent {
             ch_missing: 0,
             ch_cursor_done: false,
             ch_vanish_rescans: 0,
+            ch_homings: 0,
+            ch_moved_right: false,
+            ch_focus_unclear: 0,
+            ch_focus_adjusts: 0,
+            ch_window_lefts: 0,
+            ch_ocr_recoveries: 0,
+            ch_recovery_budget: 0,
+            ch_inferred_confirmed: None,
+            ch_pending_confirm: None,
+            ch_pending_confirm_refreshed: false,
+            ch_last_window_min: None,
+            ch_last_focus_sig: None,
+            ch_no_progress_steps: 0,
             ch_current_card: 0,
             ch_reentry: 0,
             ch_contradictions: 0,
@@ -399,6 +430,10 @@ impl WeeklyEvent {
                 self.ch_missing = 0;
                 self.ch_cursor_done = false;
                 self.ch_vanish_rescans = 0;
+                self.ch_homings = 0;
+                self.ch_moved_right = false;
+                self.ch_ocr_recoveries = 0;
+                self.reset_challenge_target_recovery();
             }
             _ => {}
         }
@@ -1761,16 +1796,107 @@ impl WeeklyEvent {
         self.wait(1500)
     }
 
+    fn reset_challenge_target_recovery(&mut self) {
+        self.ch_missing = 0;
+        self.ch_focus_unclear = 0;
+        self.ch_focus_adjusts = 0;
+        self.ch_window_lefts = 0;
+        self.ch_recovery_budget = 0;
+        self.ch_inferred_confirmed = None;
+        self.ch_pending_confirm = None;
+        self.ch_pending_confirm_refreshed = false;
+        self.ch_last_window_min = None;
+        self.ch_last_focus_sig = None;
+        self.ch_no_progress_steps = 0;
+    }
+
+    fn challenge_focus(&self, ctx: &ModuleContext<'_>, frame: Frame<'_>) -> brain::WkChallengeFocus {
+        use bot_engine::DetClass::{DialogBox, FocusRing};
+        use brain::WkChallengeFocus as F;
+
+        let dialog_occluded = ctx.dets.iter().any(|d| {
+            d.class == DialogBox
+                && d.score >= 0.55
+                && (0.20..=0.80).contains(&d.cx())
+                && (0.20..=0.85).contains(&d.cy())
+        });
+        if dialog_occluded {
+            return F::Occluded;
+        }
+
+        let mut ring_scores = [0.0f32; 2];
+        for d in ctx.dets {
+            if d.class != FocusRing || d.score < 0.55 || !(0.14..=0.85).contains(&d.cy()) {
+                continue;
+            }
+            for slot in 0..brain::CHALLENGE_SLOT_RIGHTS.len() {
+                if let Some((left, right)) = brain::challenge_slot_bounds(slot) {
+                    if (left as f32..=right as f32).contains(&d.cx()) && d.score > ring_scores[slot]
+                    {
+                        ring_scores[slot] = d.score;
+                    }
+                }
+            }
+        }
+        let det_slot = match (ring_scores[0] >= 0.55, ring_scores[1] >= 0.55) {
+            (true, true) => return F::Ambiguous,
+            (true, false) => Some((0usize, ring_scores[0])),
+            (false, true) => Some((1usize, ring_scores[1])),
+            (false, false) => None,
+        };
+
+        let (pixel_focus, pixel_conflict) = brain::detect_challenge_slot_focus_detail(frame);
+        match (pixel_focus, det_slot) {
+            (F::Occluded, _) => F::Occluded,
+            (F::Slot(p), Some((d, _))) if p == d => F::Slot(p),
+            (F::Slot(_), Some(_)) => F::Ambiguous,
+            (F::Slot(p), None) => F::Slot(p),
+            (F::Unavailable, Some((d, _))) => F::Slot(d),
+            (F::Unavailable, None) => F::Unavailable,
+            (F::Ambiguous, Some((d, score)))
+                if !pixel_conflict
+                    && score >= 0.65
+                    && brain::challenge_slot_has_card_surface(frame, d) =>
+            {
+                F::Slot(d)
+            }
+            (F::Ambiguous, _) => F::Ambiguous,
+        }
+    }
+
+    fn abort_challenge_list(&mut self, tag: &str, reason: String) -> StepOutcome {
+        self.warn(reason.clone());
+        self.effects.push(SideEffect::Capture {
+            tag: tag.into(),
+            reason,
+        });
+        self.ch_retreat_blacklist = true;
+        self.ch_retreat_reenter = false;
+        let slot = self.slot_index;
+        self.done_slots.insert(slot);
+        self.ch_stuck_bouts = 0;
+        self.error(format!(
+            "卡 {} 挑战清单状态无法安全确证，放弃本活动（拉黑槽位 {}）",
+            self.ch_scan,
+            slot + 1
+        ));
+        self.set_phase(WkPhase::ChallengeRetreat);
+        self.begin_one(ActionKind::Back, 2200)
+    }
+
     fn phase_challenge_list(
         &mut self,
         screen: WkScreen,
         ctx: &ModuleContext<'_>,
         frame: Frame<'_>,
     ) -> Option<StepOutcome> {
+        use brain::WkChallengeFocus as F;
         use WkScreen as S;
         match screen {
             S::EventHome => {
                 self.ch_reentry = 0;
+                self.ch_pending_confirm = None;
+                self.ch_pending_confirm_refreshed = false;
                 self.set_phase(WkPhase::AtHome);
                 return Some(self.wait(600));
             }
@@ -1804,77 +1930,270 @@ impl WeeklyEvent {
 
         self.unlock_popup_presses = 0;
 
+        let focus = self.challenge_focus(ctx, frame);
+        if focus == F::Occluded {
+            self.ch_focus_unclear += 1;
+            self.ch_recovery_budget += 1;
+            if self.ch_focus_unclear > MAX_CHALLENGE_FOCUS_RETRIES
+                || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+            {
+                let reason = format!(
+                    "挑战清单持续被弹窗遮挡（目标卡 {}，OCR {} 词）",
+                    self.ch_scan,
+                    ctx.ocr.words.len()
+                );
+                return Some(self.abort_challenge_list("challenge-occluded", reason));
+            }
+            self.effects.push(SideEffect::RefreshNavigation);
+            self.warn(format!(
+                "挑战清单疑似被弹窗遮挡（第 {}/{} 次），暂停按键等待刷新",
+                self.ch_focus_unclear, MAX_CHALLENGE_FOCUS_RETRIES
+            ));
+            return Some(self.wait(1000));
+        }
+
         if !self.ch_scan_ready {
             self.ch_scan_ready = true;
             self.ch_scan = 1;
-            self.ch_missing = 0;
             self.ch_cursor_done = false;
+            self.ch_moved_right = false;
+            self.ch_homings += 1;
+            self.reset_challenge_target_recovery();
             self.info("挑战清单：饱和左移归位到第 1 张卡");
             let seq = Self::rep(ActionKind::Left, 6);
             return Some(self.begin(&seq, 1500));
         }
 
         let cards = brain::scan_challenge_cards(ctx.ocr, frame);
-        let cur = cards.iter().find(|c| c.index == self.ch_scan).copied();
-        let Some(cur) = cur else {
-            if brain::is_challenge_card_home(ctx.ocr) {
-                self.ch_reentry = 0;
-                self.set_phase(WkPhase::AtHome);
-                return Some(self.wait(900));
-            }
-            self.ch_missing += 1;
-            if self.ch_missing == 1 {
-                // 左移结束后强制重新取整屏，不能连续拿同一份缺字的缓存判卡片消失。
+        let visible: Vec<_> = cards.iter().map(|c| (c.index, c.slot)).collect();
+        let target = brain::resolve_challenge_target(ctx.ocr, frame, &cards, self.ch_scan, focus);
+        let (cur, inferred_anchor) = match target {
+            brain::WkChallengeRecover::Direct(c) => (c, None),
+            brain::WkChallengeRecover::Inferred { card, anchor_index } => (card, Some(anchor_index)),
+            brain::WkChallengeRecover::Conflict => {
+                self.ch_inferred_confirmed = None;
+                self.ch_missing += 1;
+                self.ch_recovery_budget += 1;
+                if self.ch_missing > MAX_CHALLENGE_FOCUS_RETRIES
+                    || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+                {
+                    let reason = format!(
+                        "挑战清单卡号冲突（目标卡 {}，可见 {visible:?}，焦点 {focus:?}）",
+                        self.ch_scan
+                    );
+                    return Some(self.abort_challenge_list("challenge-conflict", reason));
+                }
                 self.effects.push(SideEffect::RefreshNavigation);
+                self.warn(format!(
+                    "挑战清单直接卡号冲突（{visible:?}），刷新复核（第 {} 次）",
+                    self.ch_missing
+                ));
+                return Some(self.wait(1000));
             }
-            match brain::decide_challenge_vanish(self.ch_missing, self.ch_cursor_done, self.ch_vanish_rescans)
-            {
-                brain::ChallengeVanish::WaitFrame => return Some(self.wait(1000)),
-                brain::ChallengeVanish::ConfirmTail => {
-                    let slot = self.slot_index;
-                    self.done_slots.insert(slot);
-                    self.ch_stuck_bouts = 0;
-                    self.success(format!(
-                        "卡 {} 之后没有更多卡（重扫确证）：全部挑战已完成，拉黑槽位 {}，B 退出挑战活动",
-                        self.ch_scan,
-                        slot + 1
-                    ));
-                    self.set_phase(WkPhase::ChallengeRetreat);
-                    return Some(self.begin_one(ActionKind::Back, 2200));
+            brain::WkChallengeRecover::WindowRightOfTarget { min_visible } => {
+                self.ch_inferred_confirmed = None;
+                self.ch_pending_confirm = None;
+                self.ch_pending_confirm_refreshed = false;
+                if self.ch_last_window_min == Some(min_visible) {
+                    self.ch_no_progress_steps += 1;
+                    if self.ch_no_progress_steps == 1 {
+                        self.effects.push(SideEffect::RefreshNavigation);
+                        self.warn(format!(
+                            "挑战清单左移后窗口仍停在卡 {min_visible}（目标卡 {}），刷新一帧复核旧帧",
+                            self.ch_scan
+                        ));
+                        return Some(self.wait(1000));
+                    }
+                    let reason = format!(
+                        "挑战清单窗口右偏且左移无进展（目标卡 {}，可见 {visible:?}，焦点 {focus:?}）",
+                        self.ch_scan
+                    );
+                    return Some(self.abort_challenge_list("challenge-wrong-landing", reason));
                 }
-                brain::ChallengeVanish::Abort => {
-                    let visible: Vec<_> = cards.iter().map(|c| c.index).collect();
-                    let reason = format!("挑战清单未读到卡 {}，可见卡号 {visible:?}，OCR {} 词",
-                        self.ch_scan, ctx.ocr.words.len());
-                    self.warn(reason.clone());
-                    self.effects.push(SideEffect::Capture { tag: "challenge-missing".into(), reason });
-                    self.ch_retreat_blacklist = true;
-                    self.ch_retreat_reenter = false;
-                    let slot = self.slot_index;
-                    self.done_slots.insert(slot);
-                    self.ch_stuck_bouts = 0;
-                    self.error(format!(
-                        "卡 {} 反复消失且无法确证清单状态，放弃本活动（拉黑槽位 {}）",
-                        self.ch_scan,
-                        slot + 1
-                    ));
-                    self.set_phase(WkPhase::ChallengeRetreat);
-                    return Some(self.begin_one(ActionKind::Back, 2200));
+                self.ch_last_window_min = Some(min_visible);
+                self.ch_no_progress_steps = 0;
+                self.ch_window_lefts += 1;
+                self.ch_recovery_budget += 1;
+                if self.ch_window_lefts > MAX_CHALLENGE_ADJUSTS
+                    || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+                {
+                    let reason = format!(
+                        "挑战清单窗口右偏恢复达上限（目标卡 {}，可见 {visible:?}，左移 {} 次）",
+                        self.ch_scan, self.ch_window_lefts
+                    );
+                    return Some(self.abort_challenge_list("challenge-wrong-landing", reason));
                 }
-                brain::ChallengeVanish::Rescan => {
-                    self.ch_missing = 0;
-                    self.ch_vanish_rescans += 1;
-                    self.info(format!(
-                        "卡 {} 不可见：重新归位扫描确证（第 {} 次）",
-                        self.ch_scan, self.ch_vanish_rescans
-                    ));
-                    self.ch_scan_ready = false;
-                    return Some(self.wait(1200));
+                self.effects.push(SideEffect::RefreshNavigation);
+                self.warn(format!(
+                    "挑战清单窗口右偏（可见最小卡 {min_visible} > 目标卡 {}），左移 1 格有限恢复（第 {}/{} 次）",
+                    self.ch_scan, self.ch_window_lefts, MAX_CHALLENGE_ADJUSTS
+                ));
+                return Some(self.begin_one(ActionKind::Left, 1100));
+            }
+            brain::WkChallengeRecover::Missing => {
+                self.ch_inferred_confirmed = None;
+                if brain::is_challenge_card_home(ctx.ocr) {
+                    self.ch_reentry = 0;
+                    self.ch_pending_confirm = None;
+                    self.ch_pending_confirm_refreshed = false;
+                    self.set_phase(WkPhase::AtHome);
+                    return Some(self.wait(900));
+                }
+                self.ch_missing += 1;
+                if self.ch_missing == 1 {
+                    // 缺卡时先强制取新帧重读整屏，不能拿旧缓存连续判卡片消失。
+                    self.effects.push(SideEffect::RefreshNavigation);
+                }
+                // 仅当目标 > 1 且当前直接 OCR 仍能看到前置卡、未见后续卡、焦点未落在右侧/不明时，
+                // 才具备末尾完成实证；全漏读绝不能误判成「全部挑战已完成」。
+                let has_prior_card_evidence = self.ch_scan > 1
+                    && !cards.is_empty()
+                    && cards.iter().any(|c| c.index < self.ch_scan)
+                    && !cards.iter().any(|c| c.index >= self.ch_scan)
+                    && !matches!(focus, F::Slot(1) | F::Ambiguous | F::Occluded);
+                match brain::decide_challenge_vanish_safe(
+                    self.ch_missing,
+                    self.ch_cursor_done,
+                    self.ch_vanish_rescans,
+                    has_prior_card_evidence,
+                ) {
+                    brain::ChallengeVanish::WaitFrame => return Some(self.wait(1000)),
+                    brain::ChallengeVanish::ConfirmTail => {
+                        let slot = self.slot_index;
+                        self.done_slots.insert(slot);
+                        self.ch_stuck_bouts = 0;
+                        self.success(format!(
+                            "卡 {} 之后没有更多卡（重扫确证且前置卡可见）：全部挑战已完成，拉黑槽位 {}，B 退出挑战活动",
+                            self.ch_scan,
+                            slot + 1
+                        ));
+                        self.set_phase(WkPhase::ChallengeRetreat);
+                        return Some(self.begin_one(ActionKind::Back, 2200));
+                    }
+                    brain::ChallengeVanish::Abort => {
+                        let reason = format!(
+                            "挑战清单未读到卡 {}，可见 {visible:?}，焦点 {focus:?}，OCR {} 词",
+                            self.ch_scan,
+                            ctx.ocr.words.len()
+                        );
+                        return Some(self.abort_challenge_list("challenge-missing", reason));
+                    }
+                    brain::ChallengeVanish::Rescan => {
+                        self.ch_missing = 0;
+                        self.ch_vanish_rescans += 1;
+                        self.ch_recovery_budget += 1;
+                        if self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET {
+                            let reason = format!(
+                                "挑战清单卡 {} 漏读恢复预算耗尽，可见 {visible:?}，焦点 {focus:?}",
+                                self.ch_scan
+                            );
+                            return Some(self.abort_challenge_list("challenge-missing", reason));
+                        }
+                        let can_rehome = (self.ch_scan > 1 || self.ch_moved_right)
+                            && self.ch_homings < MAX_CHALLENGE_HOMINGS;
+                        if can_rehome {
+                            self.info(format!(
+                                "卡 {} 不可见：有限重新归位扫描确证（第 {} 次）",
+                                self.ch_scan, self.ch_vanish_rescans
+                            ));
+                            self.ch_scan_ready = false;
+                            return Some(self.wait(1200));
+                        }
+                        if self.ch_vanish_rescans >= 2 && !has_prior_card_evidence {
+                            let reason = format!(
+                                "挑战清单卡 {} 多次刷新仍未读出（避免反复左移），可见 {visible:?}，焦点 {focus:?}",
+                                self.ch_scan
+                            );
+                            return Some(self.abort_challenge_list("challenge-missing", reason));
+                        }
+                        self.effects.push(SideEffect::RefreshNavigation);
+                        self.warn(format!(
+                            "卡 {} 不可见且已在首卡位/达归位上限，刷新重读避免反复左移（第 {} 次）",
+                            self.ch_scan, self.ch_vanish_rescans
+                        ));
+                        return Some(self.wait(1200));
+                    }
                 }
             }
         };
 
         self.ch_missing = 0;
+        self.ch_last_window_min = None;
+        if inferred_anchor.is_none() {
+            self.ch_inferred_confirmed = None;
+            self.ch_ocr_recoveries = 0;
+        }
+
+        // 推断卡在执行任何跳过或确认之前，必须先核对焦点并完成一次新帧复核。
+        if let Some(anchor_index) = inferred_anchor {
+            match focus {
+                F::Slot(focused_slot) if focused_slot != cur.slot => {
+                    return Some(self.adjust_challenge_focus_mismatch(
+                        cur.index,
+                        cur.slot,
+                        focused_slot,
+                        &visible,
+                    ));
+                }
+                F::Slot(focused_slot) if focused_slot == cur.slot => {
+                    self.ch_focus_unclear = 0;
+                    self.ch_last_focus_sig = None;
+                    self.ch_no_progress_steps = 0;
+                    if self.ch_inferred_confirmed != Some((cur.index, cur.slot)) {
+                        self.ch_inferred_confirmed = Some((cur.index, cur.slot));
+                        self.effects.push(SideEffect::RefreshNavigation);
+                        self.info(format!(
+                            "卡 {} 卡号漏读（邻卡 {anchor_index} 可见且焦点在槽位 {}），刷新一帧复核",
+                            cur.index,
+                            cur.slot + 1
+                        ));
+                        return Some(self.wait(900));
+                    }
+                    let pending_stale = self.ch_pending_confirm == Some((cur.index, cur.slot))
+                        && !self.ch_pending_confirm_refreshed;
+                    if !pending_stale {
+                        self.ch_ocr_recoveries += 1;
+                        self.ch_recovery_budget += 1;
+                        if self.ch_ocr_recoveries > MAX_CHALLENGE_OCR_RECOVERIES
+                            || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+                        {
+                            let reason = format!(
+                                "挑战清单卡 {} 漏读有限恢复达上限（邻卡 {anchor_index}，可见 {visible:?}）",
+                                cur.index
+                            );
+                            return Some(self.abort_challenge_list("challenge-missing", reason));
+                        }
+                        self.info(format!(
+                            "卡 {} 卡号漏读有限恢复：邻卡 {anchor_index} 与槽位 {} 焦点连续复核通过（第 {}/{} 次）",
+                            cur.index,
+                            cur.slot + 1,
+                            self.ch_ocr_recoveries,
+                            MAX_CHALLENGE_OCR_RECOVERIES
+                        ));
+                    }
+                }
+                _ => {
+                    self.ch_inferred_confirmed = None;
+                    self.ch_focus_unclear += 1;
+                    self.ch_recovery_budget += 1;
+                    if self.ch_focus_unclear > MAX_CHALLENGE_FOCUS_RETRIES
+                        || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+                    {
+                        let reason = format!(
+                            "挑战清单卡 {} 漏读且焦点不明确（{focus:?}，可见 {visible:?}），拒绝盲按确认",
+                            cur.index
+                        );
+                        return Some(self.abort_challenge_list("challenge-focus", reason));
+                    }
+                    self.effects.push(SideEffect::RefreshNavigation);
+                    self.warn(format!(
+                        "卡 {} 卡号漏读且焦点未确证（{focus:?}，第 {}/{} 次），刷新复核",
+                        cur.index, self.ch_focus_unclear, MAX_CHALLENGE_FOCUS_RETRIES
+                    ));
+                    return Some(self.wait(1000));
+                }
+            }
+        }
 
         // 已通关：勾 / 本运行内通关 / 多次进入未生效被拉黑。
         let idx = cur.index;
@@ -1882,6 +2201,12 @@ impl WeeklyEvent {
             if let Some(mark) = card_mark(ctx, right - 0.29, right) {
                 self.ch_cursor_done = mark == bot_engine::DetClass::CheckMark;
                 self.ch_scan += 1;
+                self.reset_challenge_target_recovery();
+                if matches!(focus, F::Slot(s) if s > cur.slot) {
+                    self.info(format!("卡 {idx} 检出 {mark:?} 且焦点已在右槽，直接复核下一张"));
+                    return Some(self.wait(600));
+                }
+                self.ch_moved_right = true;
                 self.info(format!("卡 {idx} 检出 {mark:?}，右移跳过"));
                 return Some(self.begin_one(ActionKind::Right, 1100));
             }
@@ -1899,6 +2224,12 @@ impl WeeklyEvent {
                 "多次进入未生效已拉黑"
             };
             self.ch_scan += 1;
+            self.reset_challenge_target_recovery();
+            if matches!(focus, F::Slot(s) if s > cur.slot) {
+                self.info(format!("卡 {idx} 已完成（{why}）且焦点已在右槽，直接复核下一张"));
+                return Some(self.wait(600));
+            }
+            self.ch_moved_right = true;
             self.info(format!("卡 {idx} 已完成（{why}），右移下一张"));
             return Some(self.begin_one(ActionKind::Right, 1100));
         }
@@ -1931,14 +2262,74 @@ impl WeeklyEvent {
             return Some(self.begin_one(ActionKind::Back, 2200));
         }
 
-        // 待挑战：进卡。连续三次进不去就拉黑跳过。
+        // 待挑战确认前的焦点复核与错误落点处理（无像素/无焦点框单测保持 Unavailable 兼容）。
+        match focus {
+            F::Slot(focused_slot) if focused_slot != cur.slot => {
+                return Some(self.adjust_challenge_focus_mismatch(
+                    idx,
+                    cur.slot,
+                    focused_slot,
+                    &visible,
+                ));
+            }
+            F::Ambiguous => {
+                self.ch_focus_unclear += 1;
+                self.ch_recovery_budget += 1;
+                if self.ch_focus_unclear > MAX_CHALLENGE_FOCUS_RETRIES
+                    || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+                {
+                    let reason = format!(
+                        "挑战清单焦点持续不明确（目标卡 {idx} 槽位 {}，可见 {visible:?}），拒绝盲按确认",
+                        cur.slot + 1
+                    );
+                    return Some(self.abort_challenge_list("challenge-focus", reason));
+                }
+                self.effects.push(SideEffect::RefreshNavigation);
+                self.warn(format!(
+                    "挑战清单焦点不明确（目标卡 {idx} 槽位 {}，第 {}/{} 次），刷新复核并拒绝盲按确认",
+                    cur.slot + 1,
+                    self.ch_focus_unclear,
+                    MAX_CHALLENGE_FOCUS_RETRIES
+                ));
+                return Some(self.wait(1000));
+            }
+            F::Slot(_) => {
+                self.ch_focus_unclear = 0;
+                self.ch_last_focus_sig = None;
+                self.ch_no_progress_steps = 0;
+            }
+            F::Unavailable | F::Occluded => {}
+        }
+
+        // 已发确认但仍见清单：优先刷新一帧，防止在旧帧上连续重复按 A。
+        if self.ch_pending_confirm == Some((idx, cur.slot))
+            && !self.ch_pending_confirm_refreshed
+            && focus != F::Unavailable
+        {
+            self.ch_pending_confirm_refreshed = true;
+            self.effects.push(SideEffect::RefreshNavigation);
+            self.info(format!(
+                "卡 {idx} 确认后仍见挑战清单，先刷新复核防止旧帧重复确认"
+            ));
+            return Some(self.wait(1000));
+        }
+
+        // 待挑战：进卡。连续进入未生效时，直接卡拉黑跳过，推断卡直接安全放弃。
         self.ch_cursor_done = false;
         if self.ch_current_card == idx {
             self.ch_reentry += 1;
             if self.ch_reentry > 2 {
+                if inferred_anchor.is_some() {
+                    let reason = format!(
+                        "推断恢复的卡 {idx} 连续确认未进入，安全放弃（可见 {visible:?}）"
+                    );
+                    return Some(self.abort_challenge_list("challenge-missing", reason));
+                }
                 self.ch_blocked.insert(idx);
                 self.ch_scan += 1;
                 self.ch_cursor_done = false;
+                self.ch_moved_right = true;
+                self.reset_challenge_target_recovery();
                 self.warn(format!("卡 {idx} 连续进入未生效，拉黑跳过"));
                 return Some(self.begin_one(ActionKind::Right, 1100));
             }
@@ -1946,8 +2337,70 @@ impl WeeklyEvent {
             self.ch_current_card = idx;
             self.ch_reentry = 1;
         }
+        self.ch_pending_confirm = Some((idx, cur.slot));
+        self.ch_pending_confirm_refreshed = false;
         self.info(format!("进入卡 {idx}"));
         Some(self.begin_one(ActionKind::Confirm, 2600))
+    }
+
+    fn adjust_challenge_focus_mismatch(
+        &mut self,
+        target_index: i64,
+        target_slot: usize,
+        focused_slot: usize,
+        visible: &[(i64, usize)],
+    ) -> StepOutcome {
+        self.ch_pending_confirm = None;
+        self.ch_pending_confirm_refreshed = false;
+        self.ch_inferred_confirmed = None;
+        let sig = (target_index, target_slot, focused_slot);
+        if self.ch_last_focus_sig == Some(sig) {
+            self.ch_no_progress_steps += 1;
+            if self.ch_no_progress_steps == 1 {
+                self.effects.push(SideEffect::RefreshNavigation);
+                self.warn(format!(
+                    "挑战清单纠偏后焦点仍在槽位 {}（目标卡 {target_index} 槽位 {}），刷新一帧复核旧帧",
+                    focused_slot + 1,
+                    target_slot + 1
+                ));
+                return self.wait(900);
+            }
+            let reason = format!(
+                "挑战清单焦点错位且纠偏无进展（当前槽位 {}，目标卡 {target_index} 槽位 {}，可见 {visible:?}）",
+                focused_slot + 1,
+                target_slot + 1
+            );
+            return self.abort_challenge_list("challenge-focus", reason);
+        }
+        self.ch_last_focus_sig = Some(sig);
+        self.ch_no_progress_steps = 0;
+        self.ch_focus_adjusts += 1;
+        self.ch_recovery_budget += 1;
+        if self.ch_focus_adjusts > MAX_CHALLENGE_ADJUSTS
+            || self.ch_recovery_budget > MAX_CHALLENGE_RECOVERY_BUDGET
+        {
+            let reason = format!(
+                "挑战清单焦点纠偏达上限（当前槽位 {}，目标卡 {target_index} 槽位 {}，可见 {visible:?}）",
+                focused_slot + 1,
+                target_slot + 1
+            );
+            return self.abort_challenge_list("challenge-focus", reason);
+        }
+        let (action, dir) = if focused_slot > target_slot {
+            (ActionKind::Left, "左")
+        } else {
+            self.ch_moved_right = true;
+            (ActionKind::Right, "右")
+        };
+        self.effects.push(SideEffect::RefreshNavigation);
+        self.warn(format!(
+            "挑战清单焦点错位：当前在槽位 {}，目标卡 {target_index} 在槽位 {}，{dir}移 1 格纠偏（第 {}/{} 次）",
+            focused_slot + 1,
+            target_slot + 1,
+            self.ch_focus_adjusts,
+            MAX_CHALLENGE_ADJUSTS
+        ));
+        self.begin_one(action, 1100)
     }
 
     fn handle_challenge_card_home(
@@ -2004,6 +2457,10 @@ impl WeeklyEvent {
             self.ch_reentry = 0;
             self.ch_contradictions = 0;
             self.ch_stuck_bouts = 0;
+            self.ch_homings = 0;
+            self.ch_moved_right = false;
+            self.ch_ocr_recoveries = 0;
+            self.reset_challenge_target_recovery();
             self.ch_local_done.clear();
             self.ch_blocked.clear();
             self.set_phase(WkPhase::Flow);
@@ -2928,6 +3385,366 @@ mod tests {
         assert_eq!(out, StepOutcome::Act(ActionKind::Back), "锁定 → B 重进");
         assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
         assert!(w.ch_retreat_reenter);
+    }
+
+    fn challenge_frame(focused: Option<usize>, both_bright: bool) -> (Vec<u8>, u32, u32) {
+        let (w, h) = (640u32, 360u32);
+        let mut bgra = vec![15u8; (w * h * 4) as usize];
+        for px in bgra.chunks_mut(4) {
+            px[3] = 255;
+        }
+        for slot in 0..2 {
+            let (left, right) = brain::challenge_slot_bounds(slot).unwrap();
+            let val = if both_bright || focused == Some(slot) { 240u8 } else { 60u8 };
+            let xa = (left * w as f64) as u32;
+            let xb = ((right * w as f64) as u32).min(w);
+            let ya = (0.16 * h as f64) as u32;
+            let yb = ((0.85 * h as f64) as u32).min(h);
+            for y in ya..yb {
+                for x in xa..xb {
+                    let i = ((y * w + x) * 4) as usize;
+                    bgra[i] = val;
+                    bgra[i + 1] = val;
+                    bgra[i + 2] = val;
+                    bgra[i + 3] = 255;
+                }
+            }
+        }
+        (bgra, w, h)
+    }
+
+    fn ctx_frame<'a>(
+        o: &'a OcrResult,
+        screen: Screen,
+        frame: Option<(&'a [u8], u32, u32)>,
+        dets: &'a [bot_engine::DetBox],
+    ) -> ModuleContext<'a> {
+        ModuleContext {
+            screen,
+            ocr: o,
+            streak: 1,
+            matches_done: 0,
+            key_matches: 0,
+            frame,
+            dets,
+            config: ModuleConfig::default(),
+        }
+    }
+
+    #[test]
+    fn challenge_focus_mismatch_adjusts_single_step_instead_of_confirming() {
+        let o = ocr(vec![
+            big("01", 0.20, 0.25, 0.10),
+            big("02", 0.55, 0.25, 0.10),
+            word("返回", 0.05, 0.95),
+            word("挑战清单", 0.5, 0.08),
+        ]);
+        let (b1, fw, fh) = challenge_frame(Some(1), false);
+        let c1 = ctx_frame(&o, Screen::MainMenu, Some((&b1, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        assert_eq!(w.step(&c1), StepOutcome::Act(ActionKind::Left), "焦点在槽 2 时先左移 1 格，绝不盲按 A");
+        assert_eq!(w.queue.len(), 1, "方向键与确认禁止同队列预排");
+        assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+
+        w.on_action_receipt(ActionKind::Left, bot_engine::ActionReceipt::Sent);
+        w.cooldown = 0;
+        let (b0, _, _) = challenge_frame(Some(0), false);
+        let c0 = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        assert_eq!(w.step(&c0), StepOutcome::Act(ActionKind::Confirm), "焦点回到槽 1 后确认进入卡 1");
+        assert_eq!(w.ch_current_card, 1);
+    }
+
+    #[test]
+    fn challenge_ambiguous_or_conflicting_focus_refuses_confirm_and_safely_aborts() {
+        let o = ocr(vec![
+            big("01", 0.20, 0.25, 0.10),
+            big("02", 0.55, 0.25, 0.10),
+            word("返回", 0.05, 0.95),
+            word("挑战清单", 0.5, 0.08),
+        ]);
+        let (both, fw, fh) = challenge_frame(None, true);
+        let c_both = ctx_frame(&o, Screen::MainMenu, Some((&both, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        for _ in 0..MAX_CHALLENGE_FOCUS_RETRIES {
+            w.cooldown = 0;
+            assert_eq!(w.step(&c_both), StepOutcome::Wait);
+            assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+        }
+        w.cooldown = 0;
+        assert_eq!(w.step(&c_both), StepOutcome::Act(ActionKind::Back));
+        assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
+        let effects = w.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, SideEffect::Capture { tag, .. } if tag == "challenge-focus")));
+        assert!(!effects.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("全部挑战已完成"))));
+
+        // 像素焦点指槽 1、YOLO FocusRing 指槽 2 的冲突也必须拒绝确认。
+        let (b0, _, _) = challenge_frame(Some(0), false);
+        let conflict_dets = [bot_engine::DetBox {
+            class: bot_engine::DetClass::FocusRing,
+            score: 0.90,
+            x: 0.45,
+            y: 0.40,
+            w: 0.10,
+            h: 0.20,
+        }];
+        let c_conflict = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &conflict_dets);
+        let mut w2 = WeeklyEvent::new();
+        w2.challenge_mode = true;
+        w2.phase = WkPhase::ChallengeList;
+        w2.ch_scan_ready = true;
+        assert_eq!(w2.step(&c_conflict), StepOutcome::Wait);
+        assert!(w2.take_effects().contains(&SideEffect::RefreshNavigation));
+    }
+
+    #[test]
+    fn challenge_dialog_box_occlusion_pauses_without_left_or_confirm_or_missing() {
+        let o = ocr(vec![
+            big("01", 0.20, 0.25, 0.10),
+            big("02", 0.55, 0.25, 0.10),
+            word("返回", 0.05, 0.95),
+            word("挑战清单", 0.5, 0.08),
+        ]);
+        let dets = [bot_engine::DetBox {
+            class: bot_engine::DetClass::DialogBox,
+            score: 0.85,
+            x: 0.30,
+            y: 0.30,
+            w: 0.40,
+            h: 0.30,
+        }];
+        let c = ctx_frame(&o, Screen::MainMenu, None, &dets);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        for _ in 0..MAX_CHALLENGE_FOCUS_RETRIES {
+            w.cooldown = 0;
+            assert_eq!(w.step(&c), StepOutcome::Wait);
+            assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+            assert_eq!(w.ch_missing, 0);
+            assert!(!w.ch_scan_ready, "遮挡期间不得触发左移归位");
+        }
+        w.cooldown = 0;
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Back));
+        assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
+        assert!(w.take_effects().iter().any(|e| matches!(e, SideEffect::Capture { tag, .. } if tag == "challenge-occluded")));
+    }
+
+    #[test]
+    fn challenge_historical_card1_vanished_recovers_via_card2_and_slot0_focus() {
+        let o = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big("02", 0.50, 0.25, 0.065),
+        ]);
+        let (b0, fw, fh) = challenge_frame(Some(0), false);
+        let c = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        w.ch_homings = 1;
+        // 推断卡先刷新一帧复核（防旧帧单帧误确认）。
+        assert_eq!(w.step(&c), StepOutcome::Wait);
+        assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+        w.cooldown = 0;
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Confirm));
+        assert_eq!(w.ch_current_card, 1);
+        assert_eq!(w.ch_ocr_recoveries, 1);
+        assert_eq!(w.ch_homings, 1, "漏读恢复不应额外触发反复左移");
+        assert!(w.done_slots.is_empty());
+    }
+
+    #[test]
+    fn challenge_historical_card1_vanished_wrong_focus_adjusts_left_never_confirms_card2() {
+        let o = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big("02", 0.50, 0.25, 0.065),
+        ]);
+        let (b1, fw, fh) = challenge_frame(Some(1), false);
+        let c1 = ctx_frame(&o, Screen::MainMenu, Some((&b1, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        w.ch_homings = 1;
+        assert_eq!(w.step(&c1), StepOutcome::Act(ActionKind::Left), "卡 1 漏读且焦点落在卡 2 时只左移 1 格纠偏");
+        assert_eq!(w.queue.len(), 1);
+        w.on_action_receipt(ActionKind::Left, bot_engine::ActionReceipt::Sent);
+        w.cooldown = 0;
+
+        let (b0, _, _) = challenge_frame(Some(0), false);
+        let c0 = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        assert_eq!(w.step(&c0), StepOutcome::Wait);
+        w.cooldown = 0;
+        assert_eq!(w.step(&c0), StepOutcome::Act(ActionKind::Confirm));
+        assert_eq!(w.ch_current_card, 1);
+    }
+
+    #[test]
+    fn challenge_historical_card1_all_ocr_missing_no_repeated_left_and_never_marks_all_done() {
+        let o = ocr(vec![word("挑战清单", 0.2, 0.09), word("返回", 0.1, 0.92)]);
+        let (b0, fw, fh) = challenge_frame(Some(0), false);
+        let c = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+
+        // 首次进入只做 1 次饱和左移归位（6 键）。
+        let mut homing_lefts = 0;
+        for _ in 0..6 {
+            assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Left));
+            w.on_action_receipt(ActionKind::Left, bot_engine::ActionReceipt::Sent);
+            homing_lefts += 1;
+        }
+        assert_eq!(homing_lefts, 6);
+        assert_eq!(w.ch_homings, 1);
+
+        let mut post_actions = Vec::new();
+        let mut all_effects = Vec::new();
+        for _ in 0..40 {
+            let out = w.step(&c);
+            all_effects.extend(w.take_effects());
+            if let StepOutcome::Act(act) = out {
+                post_actions.push(act);
+                w.on_action_receipt(act, bot_engine::ActionReceipt::Sent);
+                if w.phase() == WkPhase::ChallengeRetreat {
+                    break;
+                }
+            }
+        }
+        assert_eq!(post_actions, vec![ActionKind::Back], "不得反复左移或盲按确认，必须安全退出");
+        assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
+        assert!(w.done_slots.contains(&0));
+        assert!(all_effects.iter().any(|e| matches!(e, SideEffect::Capture { tag, .. } if tag == "challenge-missing")));
+        assert!(!all_effects.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("全部挑战已完成"))));
+    }
+
+    #[test]
+    fn challenge_all_missing_after_done_card_never_triggers_confirm_tail() {
+        let o = ocr(vec![word("挑战清单", 0.2, 0.09), word("返回", 0.1, 0.92)]);
+        let (b0, fw, fh) = challenge_frame(Some(0), false);
+        let c = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        w.ch_scan = 2;
+        w.ch_cursor_done = true;
+        w.ch_vanish_rescans = 1;
+        w.ch_homings = MAX_CHALLENGE_HOMINGS;
+
+        assert_eq!(w.step(&c), StepOutcome::Wait);
+        assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+        w.cooldown = 0;
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Back));
+        assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
+        let effects = w.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, SideEffect::Capture { tag, .. } if tag == "challenge-missing")));
+        assert!(!effects.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("全部挑战已完成"))));
+    }
+
+    #[test]
+    fn challenge_window_right_of_target_steps_left_with_bounded_no_progress_exit() {
+        let o = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big("02", 0.20, 0.25, 0.065),
+            big("03", 0.50, 0.25, 0.065),
+        ]);
+        let (b0, fw, fh) = challenge_frame(Some(0), false);
+        let c = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        w.ch_homings = 1;
+
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Left));
+        assert_eq!(w.queue.len(), 1, "窗口右偏只单步左移，不重新发左×6");
+        w.on_action_receipt(ActionKind::Left, bot_engine::ActionReceipt::Sent);
+        w.cooldown = 0;
+
+        // 首次仍停在 [2, 3]：先刷新复核旧帧。
+        assert_eq!(w.step(&c), StepOutcome::Wait);
+        assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+        w.cooldown = 0;
+
+        // 刷新后仍无进展：安全退出并保留诊断截图。
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Back));
+        assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
+        assert!(w.take_effects().iter().any(|e| matches!(e, SideEffect::Capture { tag, .. } if tag == "challenge-wrong-landing")));
+    }
+
+    #[test]
+    fn challenge_pending_confirm_refreshes_stale_frame_before_retrying() {
+        let o = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big("01", 0.20, 0.25, 0.065),
+            big("02", 0.50, 0.25, 0.065),
+        ]);
+        let (b0, fw, fh) = challenge_frame(Some(0), false);
+        let c = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Confirm));
+        assert_eq!(w.ch_pending_confirm, Some((1, 0)));
+        assert_eq!(w.ch_reentry, 1);
+        w.on_action_receipt(ActionKind::Confirm, bot_engine::ActionReceipt::Sent);
+        w.cooldown = 0;
+
+        // 确认后若首拍仍返回旧清单帧，先刷新复核而非立刻重按 A。
+        assert_eq!(w.step(&c), StepOutcome::Wait);
+        assert!(w.take_effects().contains(&SideEffect::RefreshNavigation));
+        w.cooldown = 0;
+
+        assert_eq!(w.step(&c), StepOutcome::Act(ActionKind::Confirm));
+        assert_eq!(w.ch_reentry, 2);
+    }
+
+    #[test]
+    fn challenge_true_tail_completion_still_confirms_with_prior_card_evidence() {
+        let o = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big("01", 0.20, 0.25, 0.065),
+        ]);
+        let (b0, fw, fh) = challenge_frame(Some(0), false);
+        let c = ctx_frame(&o, Screen::MainMenu, Some((&b0, fw, fh)), &[]);
+        let mut w = WeeklyEvent::new();
+        w.challenge_mode = true;
+        w.phase = WkPhase::ChallengeList;
+        w.ch_scan_ready = true;
+        w.ch_homings = 1;
+        w.ch_local_done.insert(1);
+
+        let mut all_effects = Vec::new();
+        let mut hit_back = false;
+        for _ in 0..60 {
+            let out = w.step(&c);
+            all_effects.extend(w.take_effects());
+            if let StepOutcome::Act(act) = out {
+                w.on_action_receipt(act, bot_engine::ActionReceipt::Sent);
+                if act == ActionKind::Back {
+                    hit_back = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_back);
+        assert_eq!(w.phase(), WkPhase::ChallengeRetreat);
+        assert!(w.done_slots.contains(&0));
+        assert!(all_effects.iter().any(|e| matches!(e, SideEffect::Log { text, .. } if text.contains("全部挑战已完成"))));
     }
 
     #[test]

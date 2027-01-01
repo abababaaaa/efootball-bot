@@ -57,6 +57,15 @@ pub const MAX_PICK_ESCAPES: u32 = 3;
 
 /// 挑战清单两列卡片右缘（左卡 / 右卡）。锁与勾的探针窗口都以它为基准。
 pub const CHALLENGE_SLOT_RIGHTS: [f64; 2] = [0.352, 0.645];
+/// 挑战清单单张卡的归一化宽度（左缘 = `right - CHALLENGE_SLOT_WIDTH`）。
+pub const CHALLENGE_SLOT_WIDTH: f64 = 0.29;
+
+/// 挑战清单指定列（0 = 左列，1 = 右列）的归一化横向范围 `(left, right)`。
+pub fn challenge_slot_bounds(slot: usize) -> Option<(f64, f64)> {
+    let right = CHALLENGE_SLOT_RIGHTS.get(slot).copied()?;
+    let left = (right - CHALLENGE_SLOT_WIDTH).max(0.0);
+    Some((left, right))
+}
 
 /// 活动列表四张卡的右缘（`ResolveNextEventSlot` 里用不到，留作版式标定）。
 pub const CARD_RIGHT_EDGES: [f64; 4] = [0.352, 0.643, 0.946, 1.24];
@@ -432,7 +441,10 @@ pub fn classify(ocr: &OcrResult, frame: Frame<'_>) -> WkScreen {
         // 半透明提示下仍能读到清单。只认居中按钮，避免把底栏「确认」误当成弹窗。
         if ocr.words.iter().any(|w| {
             (0.30..=0.70).contains(&w.x) && (0.40..0.85).contains(&w.y)
-                && matches!(w.norm().norm(), "确认" | "确定" | "继续" | "下一步" | "取消")
+                && matches!(
+                    w.norm().norm(),
+                    "确认" | "确定" | "继续" | "下一步" | "取消" | "关闭" | "重试"
+                )
         }) {
             return WkScreen::EntryPopup;
         }
@@ -566,14 +578,19 @@ fn read_card_number(w: &OcrWord, titled: bool) -> Option<(i64, usize)> {
     (n > 0).then_some((n, if w.x < 0.33 { 0 } else { 1 }))
 }
 
+/// 是否为同时带顶部「挑战清单」标题与底栏「返回」且非卡详情页的清单画面。
+pub fn is_titled_challenge_list(ocr: &OcrResult) -> bool {
+    has_challenge_title(ocr)
+        && ocr.words.iter().any(|w| w.y > 0.80 && w.norm().contains("返回"))
+        && !is_challenge_card_home(ocr)
+}
+
 /// 扫描挑战清单上的全部卡（按卡号升序，同号去重）。
 ///
 /// 锁与勾都要像素帧；没有帧时两者恒 `false`（宁可多按一次 A，也不误判成「已通关」）。
 pub fn scan_challenge_cards(ocr: &OcrResult, frame: Frame<'_>) -> Vec<WkChallengeCard> {
     let mut out: Vec<WkChallengeCard> = Vec::new();
-    let titled = has_challenge_title(ocr)
-        && ocr.words.iter().any(|w| w.y > 0.80 && w.norm().contains("返回"))
-        && !is_challenge_card_home(ocr);
+    let titled = is_titled_challenge_list(ocr);
     for w in &ocr.words {
         let Some((index, slot)) = read_card_number(w, titled) else {
             continue;
@@ -590,6 +607,208 @@ pub fn scan_challenge_cards(ocr: &OcrResult, frame: Frame<'_>) -> Vec<WkChalleng
     }
     out.sort_by_key(|c| c.index);
     out
+}
+
+/// 挑战清单当前视觉焦点判定结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WkChallengeFocus {
+    /// 无可用像素或焦点框线索（例如无像素帧的单测）。
+    Unavailable,
+    /// 明确聚焦在第 `slot` 列（0 = 左列，1 = 右列）。
+    Slot(usize),
+    /// 有画面或检测线索，但焦点不明确（低对比度、双槽同亮、或像素与检测冲突）。
+    Ambiguous,
+    /// 画面存在弹窗/遮挡，禁止确认与左移。
+    Occluded,
+}
+
+fn slot_white_border_ratio(bgra: &[u8], w: u32, h: u32, left: f64, right: f64) -> f64 {
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return 0.0;
+    }
+    let xa = ((left * w as f64).round() as u32).min(w);
+    let xb = ((right * w as f64).round() as u32).min(w);
+    let ya = ((0.16 * h as f64).round() as u32).min(h);
+    let yb = ((0.85 * h as f64).round() as u32).min(h);
+    let rx = ((w as f64 * 0.008) as u32).max(2);
+    let ry = ((h as f64 * 0.008) as u32).max(2);
+    if xb <= xa.saturating_add(rx * 2) || yb <= ya.saturating_add(ry * 2) {
+        return 0.0;
+    }
+    let mut hits = 0u32;
+    let mut total = 0u32;
+    let mut y = ya;
+    while y < yb {
+        let on_h_edge = y < ya + ry || y >= yb - ry;
+        let mut x = xa;
+        while x < xb {
+            if on_h_edge || x < xa + rx || x >= xb - rx {
+                let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if i + 3 < bgra.len() {
+                    let (b, g, r) = (bgra[i] as i32, bgra[i + 1] as i32, bgra[i + 2] as i32);
+                    let mx = r.max(g).max(b);
+                    let mn = r.min(g).min(b);
+                    total += 1;
+                    if mn >= 195 && mx - mn <= 35 {
+                        hits += 1;
+                    }
+                }
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        hits as f64 / total as f64
+    }
+}
+
+/// 判断挑战清单指定槽位是否呈现真实卡片表面（排除纯黑空槽或严重压暗遮挡）。
+pub fn challenge_slot_has_card_surface(frame: Frame<'_>, slot: usize) -> bool {
+    let Some((bgra, w, h)) = frame else {
+        return false;
+    };
+    let Some((left, right)) = challenge_slot_bounds(slot) else {
+        return false;
+    };
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return false;
+    }
+    let body = median_luma(bgra, w, h, left + 0.04, right - 0.04, 0.32, 0.72);
+    body >= 24 || slot_white_border_ratio(bgra, w, h, left, right) >= 0.15
+}
+
+/// 检测挑战清单两列卡片的像素焦点，同时返回是否存在双槽同亮或多信号冲突。
+///
+/// 结合卡面主体亮度（聚焦白卡 `>= 170` 且领先另一列 `>= 50`）与四周边框白环占比
+/// （`>= 0.35` 且显著领先另一列）。两项结论冲突或双槽均亮时返回 `(Ambiguous, true)`。
+pub fn detect_challenge_slot_focus_detail(frame: Frame<'_>) -> (WkChallengeFocus, bool) {
+    let Some((bgra, w, h)) = frame else {
+        return (WkChallengeFocus::Unavailable, false);
+    };
+    if w < 100 || h < 100 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return (WkChallengeFocus::Ambiguous, true);
+    }
+    let mut lumas = [0i32; 2];
+    let mut rings = [0.0f64; 2];
+    for slot in 0..2 {
+        let (left, right) = challenge_slot_bounds(slot).expect("2 slots");
+        lumas[slot] = median_luma(bgra, w, h, left + 0.04, right - 0.04, 0.32, 0.72);
+        rings[slot] = slot_white_border_ratio(bgra, w, h, left, right);
+    }
+    let luma_winner = if lumas[0] >= 170 && lumas[0] - lumas[1] >= 50 {
+        Some(0)
+    } else if lumas[1] >= 170 && lumas[1] - lumas[0] >= 50 {
+        Some(1)
+    } else {
+        None
+    };
+    let ring_winner = if rings[0] >= 0.35 && rings[0] >= rings[1] * 2.0 && rings[1] < 0.18 {
+        Some(0)
+    } else if rings[1] >= 0.35 && rings[1] >= rings[0] * 2.0 && rings[0] < 0.18 {
+        Some(1)
+    } else {
+        None
+    };
+    let both_lit = (lumas[0] >= 170 && lumas[1] >= 170) || (rings[0] >= 0.35 && rings[1] >= 0.35);
+    match (luma_winner, ring_winner) {
+        (Some(a), Some(b)) if a != b => (WkChallengeFocus::Ambiguous, true),
+        (Some(s), _) => (WkChallengeFocus::Slot(s), false),
+        (None, Some(s)) => (WkChallengeFocus::Slot(s), false),
+        (None, None) => (WkChallengeFocus::Ambiguous, both_lit),
+    }
+}
+
+/// 检测挑战清单两列卡片的像素焦点。
+pub fn detect_challenge_slot_focus(frame: Frame<'_>) -> WkChallengeFocus {
+    detect_challenge_slot_focus_detail(frame).0
+}
+
+/// 挑战清单目标卡解析结论：严格区分直接 OCR 命中、相邻卡有限推断、窗口右偏与冲突/缺失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WkChallengeRecover {
+    /// 直接 OCR 读到了目标卡。
+    Direct(WkChallengeCard),
+    /// 直接 OCR 漏读目标卡号，由相邻槽位直接卡号与版式/卡面/焦点证据有限推断。
+    Inferred {
+        card: WkChallengeCard,
+        anchor_index: i64,
+    },
+    /// 当前直接可见卡号全部大于目标卡（窗口已右偏，需要有限左移恢复）。
+    WindowRightOfTarget { min_visible: i64 },
+    /// 两槽直接卡号冲突（同槽多号、逆序或跨号不连续）。
+    Conflict,
+    /// 未读到目标卡且不满足安全推断前提。
+    Missing,
+}
+
+/// 在不污染 `scan_challenge_cards` 原始结果的前提下，解析目标卡 `target_index`。
+///
+/// 有限恢复条件：
+/// - 仅在带顶部「挑战清单」标题与底栏「返回」的清单页且未遮挡时启用；
+/// - 漏读左槽卡（如历史「卡 1 消失」）：右槽直接读到 `target_index + 1`，且左槽具备焦点或非黑卡面；
+/// - 漏读右槽卡：左槽直接读到 `target_index - 1`，且视觉焦点明确落在右槽（避免把末卡后空位误当新卡）。
+pub fn resolve_challenge_target(
+    ocr: &OcrResult,
+    frame: Frame<'_>,
+    cards: &[WkChallengeCard],
+    target_index: i64,
+    focus: WkChallengeFocus,
+) -> WkChallengeRecover {
+    if target_index <= 0 {
+        return WkChallengeRecover::Missing;
+    }
+    if cards.len() > 2 {
+        return WkChallengeRecover::Conflict;
+    }
+    if cards.len() == 2
+        && (cards[0].slot >= cards[1].slot || cards[1].index != cards[0].index + 1)
+    {
+        return WkChallengeRecover::Conflict;
+    }
+    if let Some(&cur) = cards.iter().find(|c| c.index == target_index) {
+        return WkChallengeRecover::Direct(cur);
+    }
+    if is_titled_challenge_list(ocr) && focus != WkChallengeFocus::Occluded && cards.len() == 1 {
+        let anchor = cards[0];
+        if anchor.slot == 1
+            && anchor.index == target_index + 1
+            && (focus == WkChallengeFocus::Slot(0)
+                || challenge_slot_has_card_surface(frame, 0))
+        {
+            return WkChallengeRecover::Inferred {
+                card: WkChallengeCard {
+                    index: target_index,
+                    slot: 0,
+                    locked: detect_challenge_lock(frame, 0),
+                    checked: detect_challenge_check(frame, 0),
+                },
+                anchor_index: anchor.index,
+            };
+        }
+        if anchor.slot == 0
+            && anchor.index + 1 == target_index
+            && focus == WkChallengeFocus::Slot(1)
+        {
+            return WkChallengeRecover::Inferred {
+                card: WkChallengeCard {
+                    index: target_index,
+                    slot: 1,
+                    locked: detect_challenge_lock(frame, 1),
+                    checked: detect_challenge_check(frame, 1),
+                },
+                anchor_index: anchor.index,
+            };
+        }
+    }
+    if !cards.is_empty() && cards.iter().all(|c| c.index > target_index) {
+        return WkChallengeRecover::WindowRightOfTarget {
+            min_visible: cards[0].index,
+        };
+    }
+    WkChallengeRecover::Missing
 }
 
 /// 卡位左下的灰色锁徽章（实机锁区 44 灰像素，白卡同位 3，阈值 25）。
@@ -664,6 +883,27 @@ pub fn decide_challenge_vanish(
         return ChallengeVanish::WaitFrame;
     }
     if cursor_done && rescans >= 1 {
+        return ChallengeVanish::ConfirmTail;
+    }
+    if rescans >= 3 {
+        return ChallengeVanish::Abort;
+    }
+    ChallengeVanish::Rescan
+}
+
+/// 带前置卡实证保护的「卡消失」决策：
+/// 仅当 `has_prior_card_evidence` 为真（当前仍直接读到目标之前的前置卡，非全漏读/遮挡）时，
+/// 才允许返回 `ConfirmTail`；否则把识别失败导向有限重扫或安全放弃，绝不误判为全部完成。
+pub fn decide_challenge_vanish_safe(
+    missing_frames: u32,
+    cursor_done: bool,
+    rescans: u32,
+    has_prior_card_evidence: bool,
+) -> ChallengeVanish {
+    if missing_frames < 2 {
+        return ChallengeVanish::WaitFrame;
+    }
+    if cursor_done && rescans >= 1 && has_prior_card_evidence {
         return ChallengeVanish::ConfirmTail;
     }
     if rescans >= 3 {
@@ -1449,6 +1689,221 @@ mod tests {
         assert_eq!(decide_challenge_vanish(2, true, 0), ChallengeVanish::Rescan);
         assert_eq!(decide_challenge_vanish(2, true, 1), ChallengeVanish::ConfirmTail);
         assert_eq!(decide_challenge_vanish(2, false, 3), ChallengeVanish::Abort);
+    }
+
+    fn paint_rect(
+        buf: &mut [u8],
+        w: u32,
+        h: u32,
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        bgr: (u8, u8, u8),
+    ) {
+        let xa = (x0 * w as f64) as u32;
+        let xb = ((x1 * w as f64) as u32).min(w);
+        let ya = (y0 * h as f64) as u32;
+        let yb = ((y1 * h as f64) as u32).min(h);
+        for y in ya..yb {
+            for x in xa..xb {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i] = bgr.0;
+                buf[i + 1] = bgr.1;
+                buf[i + 2] = bgr.2;
+                buf[i + 3] = 255;
+            }
+        }
+    }
+
+    fn paint_slot_border(buf: &mut [u8], w: u32, h: u32, slot: usize, bgr: (u8, u8, u8)) {
+        let (left, right) = challenge_slot_bounds(slot).unwrap();
+        let xa = (left * w as f64) as u32;
+        let xb = ((right * w as f64) as u32).min(w);
+        let ya = (0.16 * h as f64) as u32;
+        let yb = ((0.85 * h as f64) as u32).min(h);
+        let rx = ((w as f64 * 0.01) as u32).max(3);
+        let ry = ((h as f64 * 0.01) as u32).max(3);
+        for y in ya..yb {
+            for x in xa..xb {
+                if y < ya + ry || y >= yb - ry || x < xa + rx || x >= xb - rx {
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i] = bgr.0;
+                    buf[i + 1] = bgr.1;
+                    buf[i + 2] = bgr.2;
+                    buf[i + 3] = 255;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn challenge_focus_detects_white_card_border_and_rejects_ambiguous() {
+        assert_eq!(detect_challenge_slot_focus(None), WkChallengeFocus::Unavailable);
+        let (w, h) = (640u32, 360u32);
+        let (l0, r0) = challenge_slot_bounds(0).unwrap();
+        let (l1, r1) = challenge_slot_bounds(1).unwrap();
+
+        // 1) 左槽白卡聚焦、右槽暗卡。
+        let mut buf = vec![20u8; (w * h * 4) as usize];
+        paint_rect(&mut buf, w, h, l0, r0, 0.16, 0.85, (240, 240, 240));
+        paint_rect(&mut buf, w, h, l1, r1, 0.16, 0.85, (60, 60, 60));
+        assert_eq!(
+            detect_challenge_slot_focus(Some((&buf, w, h))),
+            WkChallengeFocus::Slot(0)
+        );
+
+        // 2) 暗卡面 + 右槽白框聚焦。
+        let mut border_only = vec![20u8; (w * h * 4) as usize];
+        paint_rect(&mut border_only, w, h, l0, r0, 0.16, 0.85, (60, 60, 60));
+        paint_rect(&mut border_only, w, h, l1, r1, 0.16, 0.85, (60, 60, 60));
+        paint_slot_border(&mut border_only, w, h, 1, (245, 245, 245));
+        assert_eq!(
+            detect_challenge_slot_focus(Some((&border_only, w, h))),
+            WkChallengeFocus::Slot(1)
+        );
+
+        // 3) 双槽同亮或全暗都必须判 Ambiguous。
+        let mut both_bright = vec![20u8; (w * h * 4) as usize];
+        paint_rect(&mut both_bright, w, h, l0, r0, 0.16, 0.85, (240, 240, 240));
+        paint_rect(&mut both_bright, w, h, l1, r1, 0.16, 0.85, (235, 235, 235));
+        assert_eq!(
+            detect_challenge_slot_focus_detail(Some((&both_bright, w, h))),
+            (WkChallengeFocus::Ambiguous, true)
+        );
+        let dark = vec![10u8; (w * h * 4) as usize];
+        assert_eq!(
+            detect_challenge_slot_focus(Some((&dark, w, h))),
+            WkChallengeFocus::Ambiguous
+        );
+
+        // 4) 亮度指向槽 0、白框指向槽 1 的信号冲突必须判 Ambiguous。
+        let mut conflict = vec![20u8; (w * h * 4) as usize];
+        paint_rect(&mut conflict, w, h, l0 + 0.03, r0 - 0.03, 0.30, 0.74, (235, 235, 235));
+        paint_rect(&mut conflict, w, h, l1, r1, 0.16, 0.85, (60, 60, 60));
+        paint_slot_border(&mut conflict, w, h, 1, (245, 245, 245));
+        assert_eq!(
+            detect_challenge_slot_focus_detail(Some((&conflict, w, h))),
+            (WkChallengeFocus::Ambiguous, true)
+        );
+    }
+
+    #[test]
+    fn resolve_challenge_target_recovers_missing_card1_and_detects_window_shift_and_conflict() {
+        let (w, h) = (640u32, 360u32);
+        let (l0, r0) = challenge_slot_bounds(0).unwrap();
+        let (l1, r1) = challenge_slot_bounds(1).unwrap();
+        let mut buf = vec![15u8; (w * h * 4) as usize];
+        paint_rect(&mut buf, w, h, l0, r0, 0.16, 0.85, (235, 235, 235));
+        paint_rect(&mut buf, w, h, l1, r1, 0.16, 0.85, (65, 65, 65));
+        let frame = Some((buf.as_slice(), w, h));
+
+        // 历史卡 1 漏读：标题 + 返回 + 仅右槽读出 02，左槽有白卡焦点 → 有限推断卡 1（不写回 scan_challenge_cards）。
+        let missed1 = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big_word("02", 0.50, 0.25, 0.065),
+        ]);
+        let raw = scan_challenge_cards(&missed1, frame);
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].index, 2);
+        assert_eq!(
+            resolve_challenge_target(&missed1, frame, &raw, 1, WkChallengeFocus::Slot(0)),
+            WkChallengeRecover::Inferred {
+                card: WkChallengeCard {
+                    index: 1,
+                    slot: 0,
+                    locked: false,
+                    checked: false,
+                },
+                anchor_index: 2,
+            }
+        );
+
+        // 左槽读出 01、右槽漏读：仅当焦点明确在右槽时才推断卡 2；焦点在左槽或不明时绝不凭空造卡 2。
+        let missed2 = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big_word("01", 0.20, 0.25, 0.065),
+        ]);
+        let raw1 = scan_challenge_cards(&missed2, frame);
+        assert_eq!(
+            resolve_challenge_target(&missed2, frame, &raw1, 2, WkChallengeFocus::Slot(1)),
+            WkChallengeRecover::Inferred {
+                card: WkChallengeCard {
+                    index: 2,
+                    slot: 1,
+                    locked: false,
+                    checked: false,
+                },
+                anchor_index: 1,
+            }
+        );
+        assert_eq!(
+            resolve_challenge_target(&missed2, frame, &raw1, 2, WkChallengeFocus::Slot(0)),
+            WkChallengeRecover::Missing
+        );
+        assert_eq!(
+            resolve_challenge_target(&missed2, frame, &raw1, 2, WkChallengeFocus::Ambiguous),
+            WkChallengeRecover::Missing
+        );
+
+        // 窗口右偏：想打卡 1，直接读到 [2, 3]。
+        let shifted = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big_word("02", 0.20, 0.25, 0.065),
+            big_word("03", 0.50, 0.25, 0.065),
+        ]);
+        let raw_shift = scan_challenge_cards(&shifted, frame);
+        assert_eq!(
+            resolve_challenge_target(&shifted, frame, &raw_shift, 1, WkChallengeFocus::Slot(0)),
+            WkChallengeRecover::WindowRightOfTarget { min_visible: 2 }
+        );
+
+        // 卡号冲突：左槽 01、右槽 03（跳号）必须报 Conflict。
+        let conflict = ocr(vec![
+            word("挑战清单", 0.2, 0.09),
+            word("返回", 0.1, 0.92),
+            big_word("01", 0.20, 0.25, 0.065),
+            big_word("03", 0.50, 0.25, 0.065),
+        ]);
+        let raw_conf = scan_challenge_cards(&conflict, frame);
+        assert_eq!(
+            resolve_challenge_target(&conflict, frame, &raw_conf, 1, WkChallengeFocus::Slot(0)),
+            WkChallengeRecover::Conflict
+        );
+    }
+
+    #[test]
+    fn vanish_safe_never_confirms_tail_without_prior_card_evidence() {
+        assert_eq!(
+            decide_challenge_vanish_safe(2, true, 1, false),
+            ChallengeVanish::Rescan,
+            "全漏读或无前置卡证据时绝不能误判全部完成"
+        );
+        assert_eq!(
+            decide_challenge_vanish_safe(2, true, 3, false),
+            ChallengeVanish::Abort,
+            "持续识别失败应安全放弃而非完成"
+        );
+        assert_eq!(
+            decide_challenge_vanish_safe(2, true, 1, true),
+            ChallengeVanish::ConfirmTail,
+            "仅在保留前置卡实证且重扫确证后才确认末尾完成"
+        );
+    }
+
+    #[test]
+    fn challenge_overlay_close_and_retry_buttons_classify_as_entry_popup() {
+        for btn in ["关闭", "重试"] {
+            let o = ocr(vec![
+                word("挑战清单", 0.2, 0.09),
+                word("返回", 0.1, 0.92),
+                word(btn, 0.5, 0.62),
+            ]);
+            assert_eq!(classify(&o, None), WkScreen::EntryPopup, "{btn}");
+        }
     }
 
     // ---------------- 选择页 / 介绍页 ----------------

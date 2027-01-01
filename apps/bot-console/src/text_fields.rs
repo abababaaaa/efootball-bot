@@ -28,6 +28,8 @@ use crate::ConsoleApp;
 /// 键名尽量与 `AppConfig` 的 JSON 路径一致，方便对照配置文件和正式版。
 const SPECS: &[(&str, &str)] = &[
     ("Search", "搜索模块、功能和设置 (Ctrl+K)"),
+    // 设置页筛选框（纯 UI 状态，不落配置）
+    ("Settings.Filter", "筛选设置项（名称、分组、字段名）"),
     // 我的联赛：只打关键比赛时，跳过一场后等多久再重启游戏（秒）
     ("CnMyLeague.SkipNormalMatchDelaySeconds", ""),
     ("MyLeague.SkipNormalMatchDelaySeconds", ""),
@@ -50,7 +52,23 @@ const SPECS: &[(&str, &str)] = &[
 
 /// 纯 UI 状态（不落配置）的键。
 fn is_ui_only(key: &str) -> bool {
-    key == "Search" || key.starts_with("Net.") || key == "CnGiftCode.ManualCode"
+    key == "Search"
+        || key == "Settings.Filter"
+        || key.starts_with("Net.")
+        || key == "CnGiftCode.ManualCode"
+}
+
+/// 是否为绑定到 `AppConfig` 字段的编辑框键。
+pub(crate) fn is_config_key(key: &str) -> bool {
+    SPECS.iter().any(|(k, _)| *k == key) && !is_ui_only(key)
+}
+
+/// 把 `AppConfig` 当前值格式化为编辑框显示文案（纯 UI 键或未知键返回 `None`）。
+pub(crate) fn format_config_value(cfg: &AppConfig, key: &str) -> Option<String> {
+    if !is_config_key(key) {
+        return None;
+    }
+    Some(initial(cfg, key))
 }
 
 /// 初始文案：能从配置读就读配置，读不到用这里的默认值。
@@ -212,6 +230,9 @@ impl TextFields {
                 &state,
                 move |me: &mut ConsoleApp, state, ev: &InputEvent, cx| match ev {
                     InputEvent::Change => {
+                        if me.settings_tools.suppress_text_apply {
+                            return;
+                        }
                         let text = state.read(cx).value().to_string();
                         if is_ui_only(k) {
                             let has_text = !text.is_empty();
@@ -223,14 +244,24 @@ impl TextFields {
                                 me.runs.search_index = 0;
                                 me.runs.search_scroll.scroll_to_item(0);
                                 cx.notify();
+                            } else if k == "Settings.Filter" {
+                                // 切换筛选视图前先落盘未失焦的配置编辑，避免被过滤隐藏后丢失改动。
+                                me.persist_config(cx);
+                                cx.notify();
                             }
                         } else if me.apply_text_field(k, &text, cx) {
                             // 改动过就算脏，但先不落盘（等失焦/回车）
                         }
                     }
                     InputEvent::PressEnter { .. } if k == "Search" => me.search_enter(cx),
-                    InputEvent::Blur if k == "Search" => {}
+                    InputEvent::Blur | InputEvent::PressEnter { .. } if is_ui_only(k) => {}
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        let text = state.read(cx).value().to_string();
+                        if !me.apply_text_field(k, &text, cx) {
+                            // 失焦/回车时若仍为非法草稿，回填当前有效配置值，保证编辑框与存盘一致。
+                            me.queue_text_field_sync(k);
+                            cx.notify();
+                        }
                         me.persist_config(cx);
                     }
                     _ => {}
@@ -253,6 +284,35 @@ impl TextFields {
         if let Some(state) = self.get(key) {
             let v = value.into();
             state.update(cx, |st, cx| st.set_value(v, window, cx));
+        }
+    }
+
+    /// 仅当当前显示文本与目标值不同时才回填，避免无意义重绘和光标跳动。
+    pub fn set_if_diff(
+        &self,
+        key: &str,
+        value: impl Into<String>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        if let Some(state) = self.get(key) {
+            let v = value.into();
+            if state.read(cx).value().to_string() != v {
+                state.update(cx, |st, cx| st.set_value(v, window, cx));
+            }
+        }
+    }
+
+    /// 按当前配置定向回填单个配置编辑框（恢复默认或失焦纠正非法草稿时调用）。
+    pub(crate) fn sync_key(
+        &self,
+        cfg: &AppConfig,
+        key: &str,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        if let Some(val) = format_config_value(cfg, key) {
+            self.set_if_diff(key, val, window, cx);
         }
     }
 }
@@ -295,6 +355,58 @@ mod tests {
     fn ui_only_keys_never_touch_config() {
         let mut cfg = AppConfig::default();
         assert!(is_ui_only("Net.MaxLatencyMs"));
+        assert!(is_ui_only("Settings.Filter"));
+        assert!(!is_config_key("Settings.Filter"));
+        assert_eq!(format_config_value(&cfg, "Settings.Filter"), None);
         assert!(!apply(&mut cfg, "Net.MaxLatencyMs", "200"));
+        assert!(!apply(&mut cfg, "Settings.Filter", "热键"));
+    }
+
+    #[test]
+    fn format_config_value_syncs_and_prevents_false_dirty() {
+        let mut cfg = AppConfig::default();
+        let mut dirty = false;
+
+        // 相同值重复写回不置脏
+        assert_eq!(
+            crate::settings::apply_text_to_config(&mut cfg, &mut dirty, "Notify.DailySendLimit", "50"),
+            (true, false)
+        );
+        assert!(!dirty);
+
+        // 合法新值写回并置脏
+        assert_eq!(
+            crate::settings::apply_text_to_config(&mut cfg, &mut dirty, "Notify.DailySendLimit", "120"),
+            (true, true)
+        );
+        assert!(dirty);
+        assert_eq!(cfg.Notify.DailySendLimit, 120);
+        assert_eq!(
+            format_config_value(&cfg, "Notify.DailySendLimit").as_deref(),
+            Some("120")
+        );
+
+        // 非法草稿不污染配置，格式化仍返回有效配置值用于回填
+        dirty = false;
+        assert_eq!(
+            crate::settings::apply_text_to_config(&mut cfg, &mut dirty, "Notify.DailySendLimit", "abc"),
+            (false, false)
+        );
+        assert!(!dirty);
+        assert_eq!(cfg.Notify.DailySendLimit, 120);
+        assert_eq!(
+            format_config_value(&cfg, "Notify.DailySendLimit").as_deref(),
+            Some("120")
+        );
+
+        // 单项恢复默认后格式化值同步回到出厂默认
+        assert_eq!(
+            crate::settings_tools::reset_single_setting(&mut cfg, "Notify.DailySendLimit"),
+            Some(true)
+        );
+        assert_eq!(
+            format_config_value(&cfg, "Notify.DailySendLimit").as_deref(),
+            Some("50")
+        );
     }
 }

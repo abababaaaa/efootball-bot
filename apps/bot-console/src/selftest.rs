@@ -300,6 +300,11 @@ pub fn run(module_id: &str) -> SelfTestReport {
     let frames = engine.io_mut().frames();
     let log = engine.io_mut().logs.clone();
 
+    let is_non_match_utility = matches!(
+        module_id,
+        bot_core::catalog::ids::CN_SWAP_TEST | bot_core::catalog::ids::CN_GIFT_CODE
+    );
+
     // 检查项
     let mut checks = Vec::new();
 
@@ -313,23 +318,43 @@ pub fn run(module_id: &str) -> SelfTestReport {
         },
     ));
 
-    checks.push((
-        "引擎跑过多帧".to_string(),
-        frames >= 10,
-        format!("实际跑了 {frames} 帧"),
-    ));
+    if is_non_match_utility {
+        checks.push((
+            "引擎跑过至少一帧".to_string(),
+            frames >= 1,
+            format!("实际跑了 {frames} 帧"),
+        ));
+        if module_id == bot_core::catalog::ids::CN_SWAP_TEST {
+            checks.push((
+                "发出过动作".to_string(),
+                !actions.is_empty(),
+                format!("共发出 {} 个动作：{:?}", actions.len(), actions),
+            ));
+        }
+        checks.push((
+            "非对局场景正常收口".to_string(),
+            outcome.starts_with("完成："),
+            outcome.clone(),
+        ));
+    } else {
+        checks.push((
+            "引擎跑过多帧".to_string(),
+            frames >= 10,
+            format!("实际跑了 {frames} 帧"),
+        ));
 
-    checks.push((
-        "发出过动作".to_string(),
-        !actions.is_empty(),
-        format!("共发出 {} 个动作：{:?}", actions.len(), actions),
-    ));
+        checks.push((
+            "发出过动作".to_string(),
+            !actions.is_empty(),
+            format!("共发出 {} 个动作：{:?}", actions.len(), actions),
+        ));
 
-    checks.push((
-        "记录到场次".to_string(),
-        stats.matches_done >= 1,
-        format!("matches_done = {}", stats.matches_done),
-    ));
+        checks.push((
+            "记录到场次".to_string(),
+            stats.matches_done >= 1,
+            format!("matches_done = {}", stats.matches_done),
+        ));
+    }
 
     checks.push((
         "日志非空".to_string(),
@@ -409,6 +434,14 @@ mod tests {
         let r = run(bot_core::catalog::ids::INTL_STUD_BUY);
         assert!(r.brain_attached);
         assert!(r.frames >= 10);
+    }
+
+    #[test]
+    fn selftest_all_modules_pass() {
+        let (sc, tool, fails) = run_all();
+        assert!(sc >= 12, "应覆盖全部场景模块，实际 {sc}");
+        assert!(tool >= 2, "应覆盖工具模块拒绝检查，实际 {tool}");
+        assert!(fails.is_empty(), "全模块自检存在失败项：{fails:?}");
     }
 
     #[test]

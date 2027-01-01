@@ -901,14 +901,386 @@ fn cn_hints_body() -> AnyElement {
 
 // MARK: 设置页
 
-/// 设置页：4 个子页签（防检测 / 画面与性能 / 手柄与输入 / 挂机与日志）。
+/// 设置页：筛选工具栏 + 4 个子页签（防检测 / 画面与性能 / 手柄与输入 / 挂机与日志）。
 pub fn settings(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
-    match app.subtab(NavMode::Settings) {
-        0 => detect_card(app, cx),
-        1 => display_page(app, cx),
-        2 => input_page(app, cx),
-        _ => daily_page(app, cx),
+    let cfg = app.cfg(cx);
+    let query = app.settings_filter_query();
+    let only_modified = app.settings_only_modified();
+    let filter_active = app.settings_filter_active();
+    let content = if filter_active {
+        settings_filtered_view(app, &cfg, &query, only_modified, cx)
+    } else {
+        match app.subtab(NavMode::Settings) {
+            0 => detect_card(app, cx),
+            1 => display_page(app, cx),
+            2 => input_page(app, cx),
+            _ => daily_page(app, cx),
+        }
+    };
+
+    v_flex()
+        .w_full()
+        .gap(px(12.))
+        .child(settings_filter_bar(app, &cfg, &query, only_modified, filter_active, cx))
+        .child(content)
+        .into_any_element()
+}
+
+fn setting_reset_badge(
+    cfg: &AppConfig,
+    key: &'static str,
+    id_prefix: &'static str,
+    cx: &Context<ConsoleApp>,
+) -> Option<AnyElement> {
+    if !crate::settings_tools::is_item_modified(cfg, key) {
+        return None;
     }
+    Some(
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_shrink_0()
+            .child(ui::tag_pill("已修改", ui::Tone::Warn))
+            .child(ui::clickable(
+                ui::btn_sm_outline("恢复默认"),
+                SharedString::from(format!("{id_prefix}-{key}")),
+                cx,
+                move |me, cx| me.reset_setting_item(key, cx),
+            ))
+            .into_any_element(),
+    )
+}
+
+fn setting_reset_compact(
+    cfg: &AppConfig,
+    key: &'static str,
+    id_prefix: &'static str,
+    cx: &Context<ConsoleApp>,
+) -> Option<AnyElement> {
+    if !crate::settings_tools::is_item_modified(cfg, key) {
+        return None;
+    }
+    Some(ui::clickable(
+        div()
+            .h(px(22.))
+            .px(px(7.))
+            .rounded(px(ui::R_XS))
+            .bg(ui::c(ui::BTN_BG))
+            .border_1()
+            .border_color(ui::c(ui::BTN_BORDER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ui::c(ui::WARN))
+            .child("恢复默认"),
+        SharedString::from(format!("{id_prefix}-{key}")),
+        cx,
+        move |me, cx| me.reset_setting_item(key, cx),
+    ))
+}
+
+fn setting_switch_row(
+    app: &ConsoleApp,
+    cfg: &AppConfig,
+    title: &'static str,
+    key: &'static str,
+    id_prefix: &'static str,
+    cx: &Context<ConsoleApp>,
+) -> AnyElement {
+    let reset = setting_reset_badge(cfg, key, id_prefix, cx);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.))
+        .items_center()
+        .child(div().flex_1().min_w_0().child(app.switch_row_with(title, key, cx)))
+        .when_some(reset, |d, el| d.child(el))
+        .into_any_element()
+}
+
+fn settings_filter_bar(
+    app: &ConsoleApp,
+    cfg: &AppConfig,
+    query: &str,
+    only_modified: bool,
+    filter_active: bool,
+    cx: &Context<ConsoleApp>,
+) -> AnyElement {
+    let modified_total = crate::settings_tools::modified_count(cfg);
+    let total_count = crate::settings_tools::all_specs().len();
+    let match_count = if filter_active {
+        crate::settings_tools::filter_specs(cfg, query, only_modified).len()
+    } else {
+        total_count
+    };
+    let display_hit = filter_active && crate::settings_tools::matches_display_info(query, only_modified);
+    let only_mod_label = format!("只看已修改 ({modified_total})");
+
+    ui::card()
+        .p(px(12.))
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .items_center()
+                .flex_wrap()
+                .child(div().flex_1().min_w(px(200.)).child(app.text_input("Settings.Filter", None)))
+                .child(ui::clickable(
+                    if only_modified {
+                        ui::btn_primary_sm(only_mod_label)
+                    } else {
+                        ui::btn_sm_outline(only_mod_label)
+                    },
+                    "settings-only-modified",
+                    cx,
+                    |me, cx| me.toggle_settings_only_modified(cx),
+                ))
+                .when(filter_active, |d| {
+                    let badge_text = if match_count == 0 && display_hit {
+                        "匹配 画面与性能（只读）".to_string()
+                    } else {
+                        format!("匹配 {match_count} / 共 {total_count} 项")
+                    };
+                    d.child(ui::tag_pill(badge_text, ui::Tone::Info)).child(ui::clickable(
+                        ui::btn_sm_outline("清空筛选"),
+                        "settings-clear-filter",
+                        cx,
+                        |me, cx| me.clear_settings_filter(cx),
+                    ))
+                }),
+        )
+        .into_any_element()
+}
+
+fn settings_filtered_view(
+    app: &ConsoleApp,
+    cfg: &AppConfig,
+    query: &str,
+    only_modified: bool,
+    cx: &Context<ConsoleApp>,
+) -> AnyElement {
+    let hits = crate::settings_tools::filter_specs(cfg, query, only_modified);
+    let display_hit = crate::settings_tools::matches_display_info(query, only_modified);
+
+    if hits.is_empty() && !display_hit {
+        let trimmed = query.trim();
+        let (title, desc, btn_label) = if only_modified && trimmed.is_empty() {
+            (
+                "当前全部设置均为出厂默认值",
+                "修改任意设置项后，这里会自动汇总变更项并支持单项恢复默认。",
+                "显示全部设置",
+            )
+        } else {
+            (
+                "未找到匹配的设置项",
+                "可尝试更换关键词（支持名称、分组、字段路径多词筛选）或清空当前筛选条件。",
+                "清空筛选",
+            )
+        };
+        return ui::card()
+            .gap(px(10.))
+            .child(ui::card_title(title))
+            .child(ui::note(desc))
+            .child(
+                h_flex().child(ui::clickable(
+                    ui::btn_sm_outline(btn_label),
+                    "settings-empty-clear",
+                    cx,
+                    |me, cx| me.clear_settings_filter(cx),
+                )),
+            )
+            .into_any_element();
+    }
+
+    // 保持原页面与分组顺序，按 (subtab, group) 聚合，自动隐藏空分组。
+    let mut groups: Vec<(usize, &'static str, &'static str, Vec<&'static crate::settings_tools::SettingSpec>)> =
+        Vec::new();
+    for spec in hits {
+        if let Some(last) = groups.last_mut() {
+            if last.0 == spec.subtab && last.2 == spec.group {
+                last.3.push(spec);
+                continue;
+            }
+        }
+        groups.push((spec.subtab, spec.tab_label, spec.group, vec![spec]));
+    }
+
+    let mut out = v_flex().w_full().gap(px(12.));
+    for (subtab, tab_label, group, specs) in groups {
+        let mut card = ui::card().gap(px(10.)).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(ui::card_title(group))
+                        .child(ui::tag_pill(tab_label, ui::Tone::Info)),
+                )
+                .child(ui::clickable(
+                    ui::btn_sm_outline("定位页签"),
+                    SharedString::from(format!("settings-goto-tab-{subtab}-{group}")),
+                    cx,
+                    move |me, cx| me.jump_to_setting_tab(subtab, cx),
+                )),
+        );
+        for (ix, spec) in specs.into_iter().enumerate() {
+            if ix > 0 {
+                card = card.child(ui::divider());
+            }
+            card = card.child(render_filtered_setting_row(app, cfg, spec, cx));
+        }
+        out = out.child(card);
+    }
+
+    if display_hit {
+        out = out.child(display_page(app, cx));
+    }
+
+    out.into_any_element()
+}
+
+fn render_filtered_setting_row(
+    app: &ConsoleApp,
+    cfg: &AppConfig,
+    spec: &'static crate::settings_tools::SettingSpec,
+    cx: &Context<ConsoleApp>,
+) -> AnyElement {
+    let field_hint = div()
+        .text_size(px(10.5))
+        .text_color(ui::c(ui::TEXT_DIM))
+        .child(spec.field_path);
+
+    if let Some(toggle_key) = spec.toggle_key {
+        return v_flex()
+            .w_full()
+            .gap(px(2.))
+            .child(setting_switch_row(app, cfg, spec.label, toggle_key, "reset-flt", cx))
+            .child(div().pl(px(52.)).child(field_hint))
+            .into_any_element();
+    }
+
+    let reset = setting_reset_badge(cfg, spec.key, "reset-flt", cx);
+    let label_col = v_flex()
+        .flex_1()
+        .min_w(px(160.))
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(ui::c(ui::TEXT))
+                .child(spec.label),
+        )
+        .child(field_hint);
+
+    let control: AnyElement = match spec.key {
+        "Hotkey.Primary" => {
+            let recording = app.hotkey_capturing();
+            let shown = if recording == Some(false) {
+                "按键…".to_string()
+            } else {
+                cfg.Hotkey.display_string()
+            };
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .flex_shrink_0()
+                .child(ui::clickable(
+                    ui::btn_sm_outline(if recording == Some(false) {
+                        "按下目标键…"
+                    } else {
+                        "点击记录按键"
+                    }),
+                    "hotkey-record-flt",
+                    cx,
+                    |me, cx| me.hotkey_record(false, cx),
+                ))
+                .child(ui::tag_pill(shown, ui::Tone::Accent))
+                .into_any_element()
+        }
+        "Pad.Backend" => app.picker(
+            "pick-pad-flt",
+            app.pad_backend_label(cx),
+            crate::PAD_LABELS,
+            match cfg.Pad.Backend {
+                bot_core::config::PadBackendKind::XInputProxy => 0,
+                bot_core::config::PadBackendKind::Vigem => 1,
+            },
+            250.,
+            cx,
+            |me, ix, cx| {
+                let b = if ix == 0 {
+                    bot_core::config::PadBackendKind::XInputProxy
+                } else {
+                    bot_core::config::PadBackendKind::Vigem
+                };
+                me.set_cfg(cx, |c| c.Pad.Backend = b)
+            },
+        ),
+        // 秘密字段在筛选汇总视图中只展示脱敏状态，不暴露明文 URL。
+        "Notify.WebhookUrl" => {
+            let modified = crate::settings_tools::is_item_modified(cfg, spec.key);
+            let subtab = spec.subtab;
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .flex_shrink_0()
+                .child(ui::tag_pill(
+                    crate::settings_tools::safe_summary(cfg, spec),
+                    if modified { ui::Tone::Success } else { ui::Tone::Info },
+                ))
+                .child(ui::clickable(
+                    ui::btn_sm_outline("前往编辑"),
+                    "settings-edit-webhook",
+                    cx,
+                    move |me, cx| me.jump_to_setting_tab(subtab, cx),
+                ))
+                .into_any_element()
+        }
+        "Notify.InstanceName" => app.text_input("Notify.InstanceName", Some(180.)),
+        "Notify.MergeMinutes" => h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_shrink_0()
+            .child(app.text_input("Notify.MergeMinutes", Some(72.)))
+            .child(ui::note("分钟"))
+            .into_any_element(),
+        "Notify.DailySendLimit" => h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_shrink_0()
+            .child(app.text_input("Notify.DailySendLimit", Some(72.)))
+            .child(ui::note("条/天"))
+            .into_any_element(),
+        "Notify.SummaryIntervalMinutes" => h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_shrink_0()
+            .child(app.text_input("Notify.SummaryIntervalMinutes", Some(72.)))
+            .child(ui::note("分钟"))
+            .into_any_element(),
+        _ => ui::tag_pill(crate::settings_tools::safe_summary(cfg, spec), ui::Tone::Info)
+            .into_any_element(),
+    };
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(10.))
+        .items_center()
+        .flex_wrap()
+        .child(label_col)
+        .child(control)
+        .when_some(reset, |d, el| d.child(el))
+        .into_any_element()
 }
 
 /// 防检测。
@@ -922,6 +1294,7 @@ fn detect_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
 }
 
 fn detect_protect_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
+    let cfg = app.cfg(cx);
     ui::card()
         .gap(px(10.0))
         .child(ui::card_title("防检测保护"))
@@ -931,9 +1304,12 @@ fn detect_protect_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement
             "服务端行为检测防护",
             "封号风险主要源于 7×24 恒定机械节奏等行为特征，与窗口摆放无关；建议保持以下保护项全部开启。",
         ))
-        .child(app.switch_row_with(
+        .child(setting_switch_row(
+            app,
+            &cfg,
             "后台停靠：挂机时把游戏窗口移出屏幕",
             "BackgroundParking.Enabled",
+            "reset-detect",
             cx,
         ))
         .child(ui::tip_row(
@@ -946,9 +1322,12 @@ fn detect_protect_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement
             ui::Tone::Warn,
             "独占全屏模式无法移出屏幕，请先在游戏设置中切换为「无边框窗口」；国服天梯巅峰赛走鼠标点击会自动跳过停靠。",
         ))
-        .child(app.switch_row_with(
+        .child(setting_switch_row(
+            app,
+            &cfg,
             "拟人节奏：按键时长与间隔对数正态随机化",
             "Timing.HumanPacingEnabled",
+            "reset-detect",
             cx,
         ))
         .child(ui::tip_row(
@@ -979,7 +1358,14 @@ fn hotkey_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
             ui::Tone::Info,
             "单热键控制挂机启停：运行中第一次按下暂停，第二次按下彻底终止；游戏全屏或前台切到其他软件时同样响应。",
         ))
-        .child(app.switch_row_with("启用全局热键", "Hotkey.Enabled", cx))
+        .child(setting_switch_row(
+            app,
+            &cfg,
+            "启用全局热键",
+            "Hotkey.Enabled",
+            "reset-hotkey",
+            cx,
+        ))
         .child(
             h_flex()
                 .gap(px(10.))
@@ -996,7 +1382,11 @@ fn hotkey_card(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                     cx,
                     |me, cx| me.hotkey_record(false, cx),
                 ))
-                .child(ui::tag_pill(shown, ui::Tone::Accent)),
+                .child(ui::tag_pill(shown, ui::Tone::Accent))
+                .when_some(
+                    setting_reset_badge(&cfg, "Hotkey.Primary", "reset-hotkey", cx),
+                    |d, el| d.child(el),
+                ),
         )
         .child(ui::tip_row(
             "操作提示",
@@ -1034,8 +1424,9 @@ fn display_page(_app: &ConsoleApp, _cx: &Context<ConsoleApp>) -> AnyElement {
 
 /// 手柄与输入（默认/推荐进程内代理 + 首次使用引导 + 对比色风险与状态框）。
 fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
+    let cfg = app.cfg(cx);
     let pad = app.pad_backend_label(cx);
-    let is_proxy = app.cfg(cx).Pad.Backend == bot_core::config::PadBackendKind::XInputProxy;
+    let is_proxy = cfg.Pad.Backend == bot_core::config::PadBackendKind::XInputProxy;
 
     let (intl_found, intl_ok, intl_path) = app.pad_dir_status_parts(true);
     let (cn_found, cn_ok, cn_path) = app.pad_dir_status_parts(false);
@@ -1160,7 +1551,7 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                             "pick-pad-page",
                             pad.clone(),
                             crate::PAD_LABELS,
-                            match app.cfg(cx).Pad.Backend {
+                            match cfg.Pad.Backend {
                                 bot_core::config::PadBackendKind::XInputProxy => 0,
                                 bot_core::config::PadBackendKind::Vigem => 1,
                             },
@@ -1174,11 +1565,18 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                                 };
                                 me.set_cfg(cx, |c| c.Pad.Backend = b)
                             },
-                        )),
+                        ))
+                        .when_some(
+                            setting_reset_badge(&cfg, "Pad.Backend", "reset-input", cx),
+                            |d, el| d.child(el),
+                        ),
                 )
-                .child(app.switch_row_with(
+                .child(setting_switch_row(
+                    app,
+                    &cfg,
                     "ViGEm 争用玩家 1 时临时禁用实体手柄",
                     "Pad.VigemHidePhysical",
+                    "reset-input",
                     cx,
                 ))
                 .child(status_panel)
@@ -1246,6 +1644,7 @@ fn input_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
 
 /// 挂机与日志。
 fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
+    let cfg = app.cfg(cx);
     let hairline = || -> Div {
         div()
             .mt(px(16.6))
@@ -1254,18 +1653,48 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
             .flex_shrink_0()
             .bg(ui::c(ui::HAIRLINE))
     };
-    // 标签 + 可编辑输入框（key 见 `text_fields::SPECS`）
+    // 标签 + 可编辑输入框（key 见 `text_fields::SPECS`），已修改时附带单项恢复默认
     let field = |label: &'static str, key: &'static str| -> AnyElement {
+        let reset = setting_reset_compact(&cfg, key, "reset-daily", cx);
         gpui::base::v_flex()
             .gap(px(5.6))
             .child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(13.))
-                    .text_color(ui::c(ui::TEXT))
-                    .child(label),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(13.))
+                            .text_color(ui::c(ui::TEXT))
+                            .child(label),
+                    )
+                    .when_some(reset, |d, el| d.child(el)),
             )
             .child(app.text_input(key, None))
+            .into_any_element()
+    };
+    let pill_item = |label: &'static str, key: &'static str| -> AnyElement {
+        let reset = setting_reset_compact(&cfg, key, "reset-daily", cx);
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_shrink_0()
+            .child(app.switch_pill(label, key, cx))
+            .when_some(reset, |d, el| d.child(el))
+            .into_any_element()
+    };
+    let num_item = |label: &'static str, key: &'static str| -> AnyElement {
+        let reset = setting_reset_compact(&cfg, key, "reset-daily", cx);
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_shrink_0()
+            .child(ui::note(label))
+            .child(app.text_input(key, Some(59.)))
+            .when_some(reset, |d, el| d.child(el))
             .into_any_element()
     };
     v_flex()
@@ -1280,16 +1709,37 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                         .w_full()
                         .gap(px(24.))
                         .items_center()
-                        .child(div().flex_shrink_0().child(app.switch_row_with(
-                            "全部流程完毕后自动关闭程序",
-                            "AutoCloseWhenDone",
-                            cx,
-                        )))
-                        .child(div().flex_shrink_0().child(app.switch_row_with(
-                            "完成后自动关闭游戏",
-                            "CloseGameOnComplete",
-                            cx,
-                        ))),
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(div().flex_shrink_0().child(app.switch_row_with(
+                                    "全部流程完毕后自动关闭程序",
+                                    "AutoCloseWhenDone",
+                                    cx,
+                                )))
+                                .when_some(
+                                    setting_reset_compact(&cfg, "AutoCloseWhenDone", "reset-daily", cx),
+                                    |d, el| d.child(el),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(div().flex_shrink_0().child(app.switch_row_with(
+                                    "完成后自动关闭游戏",
+                                    "CloseGameOnComplete",
+                                    cx,
+                                )))
+                                .when_some(
+                                    setting_reset_compact(&cfg, "CloseGameOnComplete", "reset-daily", cx),
+                                    |d, el| d.child(el),
+                                ),
+                        ),
                 )
                 .child(ui::tip_row(
                     "电源收尾动作",
@@ -1323,24 +1773,26 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                         .gap(px(12.8))
                         .items_end()
                         .child(div().flex_1().min_w(px(0.)).child(field("Webhook URL", "Notify.WebhookUrl")))
-                        .child(div().w(px(136.)).flex_shrink_0().child(field("实例名", "Notify.InstanceName"))),
+                        .child(div().w(px(176.)).flex_shrink_0().child(field("实例名", "Notify.InstanceName"))),
                 )
                 .child(
                     div().mt(px(13.0)).child(
                         h_flex()
                             .gap(px(18.))
-                            .child(app.switch_pill("正常停止时通知", "Notify.OnStop", cx))
-                            .child(app.switch_pill("异常停止时通知", "Notify.OnError", cx)),
+                            .flex_wrap()
+                            .child(pill_item("正常停止时通知", "Notify.OnStop"))
+                            .child(pill_item("异常停止时通知", "Notify.OnError")),
                     ),
                 )
                 .child(
                     div().mt(px(12.2)).child(
                         h_flex()
                             .gap(px(18.))
-                            .child(app.switch_pill("比赛完成推送", "Notify.OnMatchDone", cx))
-                            .child(app.switch_pill("球员满级推送", "Notify.OnMaxLevel", cx))
-                            .child(app.switch_pill("警告/错误日志推送", "Notify.OnWarnLog", cx))
-                            .child(app.switch_pill("运行中定时摘要", "Notify.OnRunningSummary", cx)),
+                            .flex_wrap()
+                            .child(pill_item("比赛完成推送", "Notify.OnMatchDone"))
+                            .child(pill_item("球员满级推送", "Notify.OnMaxLevel"))
+                            .child(pill_item("警告/错误日志推送", "Notify.OnWarnLog"))
+                            .child(pill_item("运行中定时摘要", "Notify.OnRunningSummary")),
                     ),
                 )
                 .child(
@@ -1348,12 +1800,10 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                         h_flex()
                             .gap(px(10.))
                             .items_center()
-                            .child(ui::note("合并分钟"))
-                            .child(app.text_input("Notify.MergeMinutes", Some(59.)))
-                            .child(ui::note("每日上限"))
-                            .child(app.text_input("Notify.DailySendLimit", Some(59.)))
-                            .child(ui::note("摘要间隔分钟"))
-                            .child(app.text_input("Notify.SummaryIntervalMinutes", Some(59.))),
+                            .flex_wrap()
+                            .child(num_item("合并分钟", "Notify.MergeMinutes"))
+                            .child(num_item("每日上限", "Notify.DailySendLimit"))
+                            .child(num_item("摘要间隔分钟", "Notify.SummaryIntervalMinutes")),
                     ),
                 )
                 .child(
@@ -1367,13 +1817,14 @@ fn daily_page(app: &ConsoleApp, cx: &Context<ConsoleApp>) -> AnyElement {
                         ))),
                 )
                 .child(hairline())
-                .child(
-                    div().mt(px(12.6)).child(app.switch_row_with(
-                        "影子模式（不实际按键，只记录「本来会按什么」）",
-                        "DryRun",
-                        cx,
-                    )),
-                )
+                .child(div().mt(px(12.6)).child(setting_switch_row(
+                    app,
+                    &cfg,
+                    "影子模式（不实际按键，只记录「本来会按什么」）",
+                    "DryRun",
+                    "reset-daily",
+                    cx,
+                )))
                 .child(
                     div().mt(px(11.0)).child(ui::note(
                         "感知与判定照常运行，仅拦截虚拟手柄输出并记录日志，用于版本更新后零风险验证决策（下次开始挂机生效）。",

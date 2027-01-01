@@ -4,20 +4,29 @@
 //! ## 双模块同构（`intlstudbuy` / `intlstudtrain`）
 //!
 //! - **购买档（`intlstudbuy`，`training = false`）**：
-//!   主菜单 → 合约 → 普通球员 → `X` 排序（价格·升序，探针核验箭头朝上确保 0 GP 排首位）
-//!   → 选第 1 张（门将）或第 2 张（外场）→ 签下 → 付款确认（`UpConfirm` 从「取消」移到确认，
-//!   单次扣款门闩防连按）→ 获得弹窗 `A` → 签下后详情 `A` → 回列表循环直到设定数量归零。
+//!   主菜单 → 合约（手柄逐格右移滚动直至露出「普通球员」卡片并核验焦点后 `A`）→ 普通球员列表
+//!   （若顶部已是 0 GP 升序则直接跳过排序，否则 `X` 排序切为价格·升序）→ 像素探针识别当前白底高亮行
+//!   （门将选第 1 行、外场选第 2 行；买完返回列表若焦点已在目标行直接 `A`，否则单步上下对齐）
+//!   → 商品详情 `A` 签下 → 付款确认（核验非 0 GP 拒付保护 + 交易落盘 + `UpConfirm`）
+//!   → 获得弹窗 `A` → 签下后详情 `A` → 回列表循环直到设定数量归零。
 //! - **培训档（`intlstudtrain`，`training = true`）**：
 //!   主菜单 → 我的球队 → 球员 → `X` 动作 → 筛选（`Y` 重设 → 最佳位置勾选除 GK 外 12 类 →
 //!   培育选「未完成培育」→ 球员评价选最低一档 1 星 → 完成应用）→ 逐名球员 → `X` 球员动作 →
 //!   技巧训练（扫描 5 个附加技巧槽蓝色加号，全满自动换下一名）→ 选择随机技巧代币 →
 //!   执行训练课（`UpConfirm`）→ 记录结果技巧名 → 退回列表循环直到设定数量完成。
 
+pub mod ledger;
+
+pub use ledger::{
+    ReconcileOutcome, SteamUserProvider, StudLedger, StudLedgerSnapshot, StudTxKind, StudTxReceipt,
+    StudTxRecord, StudTxStatus,
+};
+
 use std::collections::BTreeMap;
 
 use bot_core::catalog::ids;
 use bot_engine::decide::{ActionKind, Screen};
-use bot_engine::SideEffect;
+use bot_engine::{ActionReceipt, SideEffect};
 use bot_vision::OcrResult;
 
 use crate::pages::{self, match_rule};
@@ -244,7 +253,7 @@ pub fn classify_stud_screen(ocr: &OcrResult) -> StudScreen {
         return StudScreen::MyTeamHome;
     }
     if ocr.joined_contains("合约")
-        && (ocr.joined_contains_any(&["特殊球员名单", "可自定义物品"]))
+        && (ocr.joined_contains_any(&["特殊球员名单", "可自定义物品", "组合包", "普通主教练"]))
     {
         return StudScreen::ContractHome;
     }
@@ -368,6 +377,241 @@ pub fn is_sort_arrow_up(frame: Option<(&[u8], u32, u32)>) -> Option<bool> {
     }
 }
 
+/// 解析价格文本中的纯整数 GP（如 `"0"`、`"G 0"`、`"45,000"`）；不含数字返回 `None`。
+fn parse_gp_value(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(':') {
+        return None;
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 9 {
+        return None;
+    }
+    // 排除球员等级/评分类字符（只允许纯数字或带 G/GP/逗号/空格前缀）
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && !c.is_ascii_digit())
+        .collect();
+    if !cleaned.is_empty() && !matches!(cleaned.to_ascii_uppercase().as_str(), "G" | "GP") {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+/// 判断普通球员列表顶部是否已按 0 GP 升序排列（实机记住排序时无需每次按 X 重排）。
+///
+/// 规则：检查右侧价格列 `x ∈ [0.64, 0.90]`、`y ∈ [0.18, 0.86]`：
+/// - 若前两行（`y < 0.54`）出现任意非 0 价格 → 明确返回 `false`；
+/// - 若至少读到 2 处 0 GP（且前两行中至少 1 处为 0）→ 返回 `true`；
+/// - 否则保守返回 `false`（走排序兜底）。
+pub fn is_contract_list_zero_gp_top(ocr: &OcrResult) -> bool {
+    let mut top_zero = false;
+    let mut zero_count = 0usize;
+    for w in ocr.merged_words() {
+        if !(0.64..=0.90).contains(&w.x) || !(0.18..=0.86).contains(&w.y) {
+            continue;
+        }
+        let Some(gp) = parse_gp_value(&w.text) else {
+            continue;
+        };
+        if gp > 0 {
+            if w.y < 0.54 {
+                return false;
+            }
+            continue;
+        }
+        zero_count += 1;
+        if w.y < 0.54 {
+            top_zero = true;
+        }
+    }
+    top_zero && zero_count >= 2
+}
+
+/// 检测普通球员列表前两行是否明确出现非 0 GP 价格（用于买前防误买付费球员）。
+pub fn has_nonzero_top_gp(ocr: &OcrResult) -> bool {
+    ocr.merged_words().into_iter().any(|w| {
+        (0.64..=0.90).contains(&w.x)
+            && (0.18..=0.54).contains(&w.y)
+            && parse_gp_value(&w.text).is_some_and(|gp| gp > 0)
+    })
+}
+
+/// 检测付款确认弹窗按钮区是否存在非 0 GP 扣费金额（防止买错非 0 GP 球员）。
+///
+/// 排除右上角钱包余额（`y < 0.20`），只看弹窗内按钮带 `x ∈ [0.34, 0.68], y ∈ [0.46, 0.62]`。
+pub fn payment_dialog_nonzero_gp(ocr: &OcrResult) -> Option<u64> {
+    for w in ocr.merged_words() {
+        if !(0.34..=0.68).contains(&w.x) || !(0.46..=0.62).contains(&w.y) {
+            continue;
+        }
+        if let Some(gp) = parse_gp_value(&w.text) {
+            if gp > 0 {
+                return Some(gp);
+            }
+        }
+    }
+    None
+}
+
+/// 识别「普通球员」列表当前白底高亮行（0..=3 对应屏幕可见的 4 行）。
+///
+/// 实机选中行为整条纯白底（RGB≈255），未选中行为深灰底（RGB≈20~35），对比极其鲜明。
+pub fn detect_contract_list_focused_row(frame: Option<(&[u8], u32, u32)>) -> Option<usize> {
+    const ROW_BANDS: [(f64, f64); 4] = [
+        (0.21, 0.32),
+        (0.38, 0.49),
+        (0.55, 0.66),
+        (0.72, 0.83),
+    ];
+    let (bgra, w, h) = frame?;
+    if w < 200 || h < 120 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let x0 = ((w as f64 * 0.36) as u32).min(w);
+    let x1 = ((w as f64 * 0.70) as u32).min(w);
+    if x1 <= x0 {
+        return None;
+    }
+    let step_x = ((x1 - x0) / 32).max(1);
+    let mut shares = [0.0f64; 4];
+    for (idx, (fy0, fy1)) in ROW_BANDS.iter().enumerate() {
+        let y0 = ((h as f64 * fy0) as u32).min(h);
+        let y1 = ((h as f64 * fy1) as u32).min(h);
+        let step_y = ((y1.saturating_sub(y0)) / 10).max(1);
+        let mut bright = 0u32;
+        let mut total = 0u32;
+        let mut y = y0;
+        while y < y1 {
+            let row = (y * w) as usize * 4;
+            let mut x = x0;
+            while x < x1 {
+                let p = row + (x as usize) * 4;
+                let lum = ((bgra[p] as u32) * 29
+                    + (bgra[p + 1] as u32) * 150
+                    + (bgra[p + 2] as u32) * 77)
+                    >> 8;
+                if lum >= 200 {
+                    bright += 1;
+                }
+                total += 1;
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if total > 0 {
+            shares[idx] = bright as f64 / total as f64;
+        }
+    }
+    let mut best_idx = 0usize;
+    let mut best = shares[0];
+    let mut second = 0.0f64;
+    for (i, &s) in shares.iter().enumerate().skip(1) {
+        if s > best {
+            second = best;
+            best = s;
+            best_idx = i;
+        } else if s > second {
+            second = s;
+        }
+    }
+    if best >= 0.55 && second < 0.25 {
+        Some(best_idx)
+    } else {
+        None
+    }
+}
+
+/// 合约首页「普通球员」半高卡片的白框焦点方向判断：
+/// - `Some(ActionKind::Confirm)`：白框明确落在「普通球员」卡片上；
+/// - `Some(ActionKind::Up)`：白框落在下方「普通主教练」卡片上；
+/// - `Some(ActionKind::Right)`：白框落在左侧相邻大卡上；
+/// - `None`：无帧或无法明确区分边框亮度（调用方按保守默认处理）。
+fn detect_contract_normal_focus(
+    frame: Option<(&[u8], u32, u32)>,
+    normal_x: f64,
+) -> Option<ActionKind> {
+    let (bgra, w, h) = frame?;
+    if w < 200 || h < 120 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let border_white_ratio = |rx0: f64, rx1: f64, ry0: f64, ry1: f64| -> f64 {
+        let x0 = ((rx0.clamp(0.01, 0.99) * w as f64) as u32).min(w.saturating_sub(1));
+        let x1 = ((rx1.clamp(0.01, 0.99) * w as f64) as u32).min(w.saturating_sub(1));
+        let y0 = ((ry0.clamp(0.01, 0.99) * h as f64) as u32).min(h.saturating_sub(1));
+        let y1 = ((ry1.clamp(0.01, 0.99) * h as f64) as u32).min(h.saturating_sub(1));
+        if x1 <= x0 + 6 || y1 <= y0 + 6 {
+            return 0.0;
+        }
+        let mut white = 0u32;
+        let mut total = 0u32;
+        let is_white_near = |px: u32, py: u32| -> bool {
+            let y_lo = py.saturating_sub(3);
+            let y_hi = (py + 3).min(h - 1);
+            let x_lo = px.saturating_sub(3);
+            let x_hi = (px + 3).min(w - 1);
+            for yy in y_lo..=y_hi {
+                let row = (yy * w) as usize * 4;
+                for xx in x_lo..=x_hi {
+                    let p = row + (xx as usize) * 4;
+                    if bgra[p] >= 205 && bgra[p + 1] >= 205 && bgra[p + 2] >= 205 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let sx = ((x1 - x0) / 24).max(1);
+        let mut x = x0;
+        while x <= x1 {
+            for &y in &[y0, y1] {
+                if is_white_near(x, y) {
+                    white += 1;
+                }
+                total += 1;
+            }
+            x += sx;
+        }
+        let sy = ((y1 - y0) / 16).max(1);
+        let mut y = y0;
+        while y <= y1 {
+            for &x in &[x0, x1] {
+                if is_white_near(x, y) {
+                    white += 1;
+                }
+                total += 1;
+            }
+            y += sy;
+        }
+        if total == 0 {
+            0.0
+        } else {
+            white as f64 / total as f64
+        }
+    };
+
+    // 「普通球员」卡片约宽 0.30（半宽 0.145），上卡 y 0.175..0.515，下卡「普通主教练」y 0.545..0.880。
+    let nx0 = (normal_x - 0.145).max(0.02);
+    let nx1 = (normal_x + 0.145).min(0.98);
+    let normal_score = border_white_ratio(nx0, nx1, 0.175, 0.515);
+    let coach_score = border_white_ratio(nx0, nx1, 0.545, 0.880);
+    let left_score = if nx0 >= 0.32 {
+        border_white_ratio(nx0 - 0.30, nx0 - 0.02, 0.185, 0.875)
+    } else {
+        0.0
+    };
+
+    if normal_score >= 0.55 && normal_score >= coach_score + 0.15 && normal_score >= left_score + 0.15 {
+        Some(ActionKind::Confirm)
+    } else if coach_score >= 0.55 && coach_score >= normal_score + 0.15 {
+        Some(ActionKind::Up)
+    } else if left_score >= 0.55 && left_score >= normal_score + 0.15 {
+        Some(ActionKind::Right)
+    } else {
+        None
+    }
+}
+
 /// 读取右侧筛选子页当前白底高亮行文字（对齐 `StudTrainingBrain.SelectedRightRowText`）。
 pub fn selected_right_row_text(
     ocr: &OcrResult,
@@ -474,6 +718,15 @@ pub struct Stud {
     buying_gk: bool,
     acquired_counted: bool,
     sort_flips: u32,
+    contract_right_steps: u32,
+    contract_left_steps: u32,
+    list_sorted: bool,
+
+    // 持久化交易保护（可选注入；单测默认 None 不触碰真实磁盘）
+    ledger: Option<StudLedger>,
+    live_tx: Option<(String, StudTxKind, ActionKind)>,
+    live_tx_deferred: bool,
+    skill_confirm_submitted: bool,
 
     // 培训状态
     train_gk: bool,
@@ -534,6 +787,13 @@ impl Stud {
             buying_gk: true,
             acquired_counted: false,
             sort_flips: 0,
+            contract_right_steps: 0,
+            contract_left_steps: 0,
+            list_sorted: false,
+            ledger: None,
+            live_tx: None,
+            live_tx_deferred: false,
+            skill_confirm_submitted: false,
             train_gk: false,
             train_all: false,
             train_remaining: 5,
@@ -556,6 +816,125 @@ impl Stud {
     /// 训练档（`intlstudtrain`）。
     pub fn training() -> Self {
         Self::for_mode(true)
+    }
+
+    /// 绑定本地持久交易账本（生产环境由宿主注入，单测可指向临时目录）。
+    pub fn with_ledger(mut self, ledger: StudLedger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// 检查账本中是否存在阻塞当前运行的未核对交易或损坏文件。
+    fn check_ledger_guard(&mut self) -> Result<(), String> {
+        let Some(ledger) = self.ledger.as_ref() else {
+            return Ok(());
+        };
+        let active_id = self.live_tx.as_ref().map(|(id, _, _)| id.as_str());
+        match ledger.blocking_pending_excluding(active_id) {
+            Ok(None) => Ok(()),
+            Ok(Some(rec)) => {
+                let msg = format!(
+                    "存在未核对交易（{} / {} / {} / {}），已停机防止重复扣费或耗卡；请核对游戏内结果并在界面确认解除",
+                    rec.kind.label(),
+                    rec.detail,
+                    rec.receipt.label(),
+                    rec.id
+                );
+                self.log("Error", format!("[种马交易保护] {msg}"));
+                Err(msg)
+            }
+            Err(e) => {
+                self.log("Error", format!("[种马交易保护] {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn submit_buy_confirm(&mut self, action: ActionKind) -> StepOutcome {
+        if let Some((ref id, kind, prev_action)) = self.live_tx {
+            if kind == StudTxKind::Buy && self.live_tx_deferred {
+                self.live_tx_deferred = false;
+                let tx_id = id.clone();
+                self.log("Info", format!("[种马购买] 重试暂缓的付款确认（{tx_id}）"));
+                return StepOutcome::Act(prev_action);
+            }
+            return StepOutcome::Wait;
+        }
+        if self.paid {
+            return StepOutcome::Wait;
+        }
+        if let Some(ledger) = self.ledger.as_ref() {
+            let detail = if self.buying_gk {
+                format!("门将种马 0GP 购买（待买 {} 名）", self.gk_left)
+            } else {
+                format!("外场种马 0GP 购买（待买 {} 名）", self.outfield_left)
+            };
+            match ledger.begin_pending(StudTxKind::Buy, detail) {
+                Ok(rec) => {
+                    self.live_tx = Some((rec.id.clone(), StudTxKind::Buy, action));
+                    self.live_tx_deferred = false;
+                    self.log("Info", format!("[种马交易] 已落盘购买记录 {}", rec.id));
+                }
+                Err(e) => {
+                    self.log("Error", format!("[种马交易保护] {e}"));
+                    return StepOutcome::Error(e);
+                }
+            }
+        }
+        self.paid = true;
+        self.acquired_counted = false;
+        StepOutcome::Act(action)
+    }
+
+    fn submit_train_confirm(&mut self, action: ActionKind) -> StepOutcome {
+        if let Some((ref id, kind, prev_action)) = self.live_tx {
+            if kind == StudTxKind::Train && self.live_tx_deferred {
+                self.live_tx_deferred = false;
+                let tx_id = id.clone();
+                self.log("Info", format!("[种马培训] 重试暂缓的训练确认（{tx_id}）"));
+                return StepOutcome::Act(prev_action);
+            }
+            return StepOutcome::Wait;
+        }
+        if self.skill_confirm_submitted {
+            return StepOutcome::Wait;
+        }
+        if let Some(ledger) = self.ledger.as_ref() {
+            let detail = format!("第 {} 名候选球员随机技巧培训", self.player_index + 1);
+            match ledger.begin_pending(StudTxKind::Train, detail) {
+                Ok(rec) => {
+                    self.live_tx = Some((rec.id.clone(), StudTxKind::Train, action));
+                    self.live_tx_deferred = false;
+                    self.log("Info", format!("[种马交易] 已落盘培训记录 {}", rec.id));
+                }
+                Err(e) => {
+                    self.log("Error", format!("[种马交易保护] {e}"));
+                    return StepOutcome::Error(e);
+                }
+            }
+        }
+        self.skill_confirm_submitted = true;
+        StepOutcome::Act(action)
+    }
+
+    fn confirm_live_tx(
+        &mut self,
+        expected_kind: StudTxKind,
+        outcome: Option<&str>,
+    ) -> Result<(), String> {
+        let Some((tx_id, kind, _)) = self.live_tx.as_ref().cloned() else {
+            return Ok(());
+        };
+        if kind != expected_kind {
+            return Ok(());
+        }
+        if let Some(ledger) = self.ledger.as_ref() {
+            ledger.confirm(&tx_id, outcome)?;
+        }
+        self.live_tx = None;
+        self.live_tx_deferred = false;
+        self.log("Info", format!("[种马交易] 已自动确认交易 {tx_id}"));
+        Ok(())
     }
 
     pub fn phase(&self) -> StudPhase {
@@ -617,40 +996,44 @@ impl Stud {
             self.paid = false;
         }
 
-        // 任何购买阶段撞见付款确认：统一走单次门闩保护
+        // 任何购买阶段撞见付款确认：统一走 0GP 价格守卫 + 单次门闩 + 交易落盘保护
         if screen == StudScreen::PaymentConfirm {
             self.phase = StudPhase::Payment;
             self.flow = FlowStep::BuyPayment;
-            if self.paid {
-                return Some(StepOutcome::Wait);
+            if let Some(gp) = payment_dialog_nonzero_gp(ctx.ocr) {
+                let msg = format!(
+                    "付款确认金额为 {gp} GP（非 0GP 种马），已拒绝扣费并停机保护"
+                );
+                self.log("Error", format!("[种马购买] {msg}"));
+                return Some(StepOutcome::Error(msg));
             }
-            self.paid = true;
-            self.acquired_counted = false;
             // 实机弹窗带「取消」且默认焦点在下方取消，用 UpConfirm；纯局部单测无「取消」发 Confirm
-            return Some(if ctx.ocr.contains("取消") {
-                self.log("Info", "[种马购买] 付款确认：上移焦点（取消 → 0GP 确认）→ A");
-                StepOutcome::Act(ActionKind::UpConfirm)
+            let action = if ctx.ocr.contains("取消") {
+                if !self.paid && self.live_tx.is_none() {
+                    self.log("Info", "[种马购买] 付款确认：上移焦点（取消 → 0GP 确认）→ A");
+                }
+                ActionKind::UpConfirm
             } else {
-                StepOutcome::Act(ActionKind::Confirm)
-            });
+                ActionKind::Confirm
+            };
+            return Some(self.submit_buy_confirm(action));
         }
 
         match self.flow {
             FlowStep::BuyGoContract => match screen {
                 StudScreen::ContractHome => {
                     self.flow = FlowStep::BuyGoNormal;
-                    Some(self.step_buy_go_normal(screen, ctx.ocr))
+                    Some(self.step_buy_go_normal(screen, ctx))
                 }
-                StudScreen::ContractPlayerList => {
-                    self.flow = FlowStep::BuySortOpen;
-                    Some(self.step_buy_sort_open(screen))
-                }
+                StudScreen::ContractPlayerList => Some(self.enter_contract_player_list(screen, ctx)),
                 StudScreen::MainMenu => {
                     self.phase = StudPhase::Menu;
                     if !self.prepare_next_purchase() {
                         self.phase = StudPhase::Done;
                         return Some(StepOutcome::Done("种马购买数量设定为 0，已完成".into()));
                     }
+                    self.contract_right_steps = 0;
+                    self.contract_left_steps = 0;
                     self.log("Info", "[种马购买] 主菜单：下×2 → 左×6 → 右×2（合约）→ A");
                     let mut seq = vec![ActionKind::Down, ActionKind::Down];
                     seq.extend(std::iter::repeat_n(ActionKind::Left, 6));
@@ -659,7 +1042,7 @@ impl Stud {
                 }
                 _ => None,
             },
-            FlowStep::BuyGoNormal => Some(self.step_buy_go_normal(screen, ctx.ocr)),
+            FlowStep::BuyGoNormal => Some(self.step_buy_go_normal(screen, ctx)),
             FlowStep::BuySortOpen => Some(self.step_buy_sort_open(screen)),
             FlowStep::BuySortNavigate => match screen {
                 StudScreen::ContractPlayerList => {
@@ -678,8 +1061,9 @@ impl Stud {
             },
             FlowStep::BuySortConfirm => match screen {
                 StudScreen::ContractPlayerList => {
+                    self.list_sorted = true;
                     self.flow = FlowStep::BuyPick;
-                    Some(self.step_buy_pick(screen))
+                    Some(self.step_buy_pick(screen, ctx))
                 }
                 StudScreen::SortPopup => {
                     if is_sort_arrow_up(ctx.frame) == Some(false) && self.sort_flips < 2 {
@@ -688,6 +1072,7 @@ impl Stud {
                         return Some(StepOutcome::Act(ActionKind::Y));
                     }
                     self.log("Info", "[种马购买] 已选「价格·升序」，A 应用");
+                    self.list_sorted = true;
                     self.flow = FlowStep::BuySortClose;
                     Some(StepOutcome::Act(ActionKind::Confirm))
                 }
@@ -695,16 +1080,18 @@ impl Stud {
             },
             FlowStep::BuySortClose => match screen {
                 StudScreen::ContractPlayerList => {
+                    self.list_sorted = true;
                     self.flow = FlowStep::BuyPick;
-                    Some(self.step_buy_pick(screen))
+                    Some(self.step_buy_pick(screen, ctx))
                 }
                 StudScreen::SortPopup => {
+                    self.list_sorted = true;
                     self.flow = FlowStep::BuyPick;
                     Some(StepOutcome::Act(ActionKind::Back))
                 }
                 _ => None,
             },
-            FlowStep::BuyPick => Some(self.step_buy_pick(screen)),
+            FlowStep::BuyPick => Some(self.step_buy_pick(screen, ctx)),
             FlowStep::BuyDetail => match screen {
                 StudScreen::ContractDetail => {
                     self.phase = StudPhase::Product;
@@ -718,7 +1105,7 @@ impl Stud {
                 }
                 StudScreen::ContractPlayerList => {
                     self.flow = FlowStep::BuyAfterList;
-                    Some(self.step_buy_after_list(screen))
+                    Some(self.step_buy_after_list(screen, ctx))
                 }
                 _ => None,
             },
@@ -728,6 +1115,9 @@ impl Stud {
                     Some(self.step_buy_acquired())
                 }
                 StudScreen::PostAcquireDetail => {
+                    if let Err(e) = self.confirm_live_tx(StudTxKind::Buy, Some("已签下（详情页确认）")) {
+                        return Some(StepOutcome::Error(e));
+                    }
                     self.flow = FlowStep::BuyPostAcquire;
                     Some(StepOutcome::Act(ActionKind::Confirm))
                 }
@@ -745,7 +1135,7 @@ impl Stud {
                 }
                 StudScreen::ContractPlayerList => {
                     self.flow = FlowStep::BuyAfterList;
-                    Some(self.step_buy_after_list(screen))
+                    Some(self.step_buy_after_list(screen, ctx))
                 }
                 _ => None,
             },
@@ -758,37 +1148,90 @@ impl Stud {
                 StudScreen::AcquiredPopup => Some(self.step_buy_acquired()),
                 StudScreen::ContractPlayerList => {
                     self.flow = FlowStep::BuyAfterList;
-                    Some(self.step_buy_after_list(screen))
+                    Some(self.step_buy_after_list(screen, ctx))
                 }
                 _ => None,
             },
-            FlowStep::BuyAfterList => Some(self.step_buy_after_list(screen)),
+            FlowStep::BuyAfterList => Some(self.step_buy_after_list(screen, ctx)),
             _ => None,
         }
     }
 
-    fn step_buy_go_normal(&mut self, screen: StudScreen, ocr: &OcrResult) -> StepOutcome {
-        match screen {
-            StudScreen::ContractPlayerList => {
-                self.flow = FlowStep::BuySortOpen;
-                self.step_buy_sort_open(screen)
+    fn enter_contract_player_list(
+        &mut self,
+        screen: StudScreen,
+        ctx: &ModuleContext<'_>,
+    ) -> StepOutcome {
+        if self.list_sorted || is_contract_list_zero_gp_top(ctx.ocr) {
+            if !self.list_sorted {
+                self.list_sorted = true;
+                self.log("Info", "[种马购买] 普通球员列表已为 0GP 升序，跳过排序直接选人");
             }
+            self.flow = FlowStep::BuyPick;
+            self.step_buy_pick(screen, ctx)
+        } else {
+            self.flow = FlowStep::BuySortOpen;
+            self.step_buy_sort_open(screen)
+        }
+    }
+
+    fn step_buy_go_normal(
+        &mut self,
+        screen: StudScreen,
+        ctx: &ModuleContext<'_>,
+    ) -> StepOutcome {
+        match screen {
+            StudScreen::ContractPlayerList => self.enter_contract_player_list(screen, ctx),
             StudScreen::ContractHome => {
                 self.phase = StudPhase::PlayerList;
-                // 卡片顺序会随活动变动，仅点击明确的普通球员入口。
-                if self.stall % 5 == 0 {
-                    if let Some(w) = ocr.merged_words().into_iter().find(|w|
-                        matches!(w.text.trim(), "普通球员" | "普通球员名单")
-                        && (0.15..0.9).contains(&w.y)) {
-                        self.log("Info", "[种马购买] 点击普通球员入口，等待列表核验");
-                        self.effects.push(SideEffect::Click {
-                            x: w.x, y: w.y, hold_ms: 70, foreground: false,
-                        });
-                    } else {
-                        self.log("Warn", "[种马购买] 未找到普通球员入口，等待重新识别");
+                let normal_word = ctx.ocr.merged_words().into_iter().find(|w| {
+                    matches!(w.text.trim(), "普通球员" | "普通球员名单")
+                        && (0.08..=0.92).contains(&w.x)
+                        && (0.15..=0.65).contains(&w.y)
+                });
+                if let Some(w) = normal_word {
+                    match detect_contract_normal_focus(ctx.frame, w.x) {
+                        Some(ActionKind::Up) => {
+                            self.log("Info", "[种马购买] 合约页焦点在「普通主教练」，上移到「普通球员」");
+                            self.effects.push(SideEffect::RefreshNavigation);
+                            StepOutcome::Act(ActionKind::Up)
+                        }
+                        Some(ActionKind::Right) => {
+                            self.log("Info", "[种马购买] 合约页焦点仍在左侧卡片，右移到「普通球员」");
+                            self.effects.push(SideEffect::RefreshNavigation);
+                            StepOutcome::Act(ActionKind::Right)
+                        }
+                        _ => {
+                            self.log("Info", "[种马购买] 合约页已定位「普通球员」，按 A 进入");
+                            self.effects.push(SideEffect::RefreshNavigation);
+                            StepOutcome::Act(ActionKind::Confirm)
+                        }
                     }
+                } else if self.contract_right_steps < 8 {
+                    self.contract_right_steps += 1;
+                    self.log(
+                        "Info",
+                        format!(
+                            "[种马购买] 合约页未见「普通球员」，右移查找（第 {} 步）",
+                            self.contract_right_steps
+                        ),
+                    );
+                    self.effects.push(SideEffect::RefreshNavigation);
+                    StepOutcome::Act(ActionKind::Right)
+                } else if self.contract_left_steps < 8 {
+                    self.contract_left_steps += 1;
+                    self.log(
+                        "Info",
+                        format!(
+                            "[种马购买] 合约页右移未见「普通球员」，左移回找（第 {} 步）",
+                            self.contract_left_steps
+                        ),
+                    );
+                    self.effects.push(SideEffect::RefreshNavigation);
+                    StepOutcome::Act(ActionKind::Left)
+                } else {
+                    StepOutcome::Error("合约页往返查找未找到「普通球员」入口，已安全停机".into())
                 }
-                StepOutcome::Wait
             }
             StudScreen::MainMenu => {
                 self.flow = FlowStep::BuyGoContract;
@@ -812,7 +1255,11 @@ impl Stud {
         StepOutcome::Act(ActionKind::X)
     }
 
-    fn step_buy_pick(&mut self, screen: StudScreen) -> StepOutcome {
+    fn step_buy_pick(
+        &mut self,
+        screen: StudScreen,
+        ctx: &ModuleContext<'_>,
+    ) -> StepOutcome {
         if screen != StudScreen::ContractPlayerList {
             return StepOutcome::Wait;
         }
@@ -822,6 +1269,56 @@ impl Stud {
             self.log("Success", "[种马购买] 全部种马买入完成，自动停止挂机");
             return StepOutcome::Done("种马购买已完成".into());
         }
+        // 安全兜底：如果前两行明确出现非 0GP 价格，先去排序，绝不买付费球员
+        if has_nonzero_top_gp(ctx.ocr) {
+            self.list_sorted = false;
+            self.log("Warn", "[种马购买] 列表前两行出现非 0GP 价格，重新按价格升序排序");
+            self.flow = FlowStep::BuySortOpen;
+            return self.step_buy_sort_open(screen);
+        }
+        let target_row = if self.buying_gk { 0usize } else { 1usize };
+        let role_label = if self.buying_gk {
+            format!("门将种马，剩余 {} 名", self.gk_left)
+        } else {
+            format!("外场种马，剩余 {} 名", self.outfield_left)
+        };
+        if let Some(focused) = detect_contract_list_focused_row(ctx.frame) {
+            if focused == target_row {
+                self.log(
+                    "Info",
+                    format!(
+                        "[种马购买] 已聚焦第 {} 行（{role_label}），直接按 A 进入详情",
+                        target_row + 1
+                    ),
+                );
+                self.acquired_counted = false;
+                self.flow = FlowStep::BuyDetail;
+                return StepOutcome::Act(ActionKind::Confirm);
+            }
+            self.effects.push(SideEffect::RefreshNavigation);
+            if focused < target_row {
+                self.log(
+                    "Info",
+                    format!(
+                        "[种马购买] 当前聚焦第 {} 行，下移对齐第 {} 行（{role_label}）",
+                        focused + 1,
+                        target_row + 1
+                    ),
+                );
+                return StepOutcome::Act(ActionKind::Down);
+            }
+            self.log(
+                "Info",
+                format!(
+                    "[种马购买] 当前聚焦第 {} 行，上移对齐第 {} 行（{role_label}）",
+                    focused + 1,
+                    target_row + 1
+                ),
+            );
+            return StepOutcome::Act(ActionKind::Up);
+        }
+
+        // 无像素帧或列表已滚出前 4 行时的兜底：归顶再定位目标行
         let msg = if self.buying_gk {
             format!(
                 "[种马购买] 买入门将种马（剩余 {} 名）：归顶 → 第 1 张 → A",
@@ -845,6 +1342,10 @@ impl Stud {
     }
 
     fn step_buy_acquired(&mut self) -> StepOutcome {
+        let outcome_label = if self.buying_gk { "获得门将种马" } else { "获得外场种马" };
+        if let Err(e) = self.confirm_live_tx(StudTxKind::Buy, Some(outcome_label)) {
+            return StepOutcome::Error(e);
+        }
         if !self.acquired_counted {
             self.acquired_counted = true;
             if self.buying_gk {
@@ -862,9 +1363,16 @@ impl Stud {
         StepOutcome::Act(ActionKind::Confirm)
     }
 
-    fn step_buy_after_list(&mut self, screen: StudScreen) -> StepOutcome {
+    fn step_buy_after_list(
+        &mut self,
+        screen: StudScreen,
+        ctx: &ModuleContext<'_>,
+    ) -> StepOutcome {
         if screen != StudScreen::ContractPlayerList {
             if screen == StudScreen::PostAcquireDetail {
+                if let Err(e) = self.confirm_live_tx(StudTxKind::Buy, Some("已签下（详情页确认）")) {
+                    return StepOutcome::Error(e);
+                }
                 return StepOutcome::Act(ActionKind::Confirm);
             }
             if screen == StudScreen::AcquiredPopup {
@@ -872,13 +1380,18 @@ impl Stud {
             }
             return StepOutcome::Wait;
         }
+        if self.live_tx.is_some() {
+            return StepOutcome::Error(
+                "存在未核对交易（返回列表时未观察到获得结果），已停机防止重复扣费".into(),
+            );
+        }
         if !self.prepare_next_purchase() {
             self.phase = StudPhase::Done;
             self.log("Success", "[种马购买] 全部种马买入完成，自动停止挂机");
             return StepOutcome::Done("种马购买已完成".into());
         }
         self.flow = FlowStep::BuyPick;
-        self.step_buy_pick(screen)
+        self.step_buy_pick(screen, ctx)
     }
 
     // ---------------- 培训流 ----------------
@@ -1059,7 +1572,8 @@ impl Stud {
             FlowStep::TrainSkillItem => match screen {
                 StudScreen::SkillConfirm => {
                     self.flow = FlowStep::TrainSkillConfirm;
-                    Some(StepOutcome::Act(ActionKind::UpConfirm))
+                    self.phase = StudPhase::SkillTraining;
+                    Some(self.submit_train_confirm(ActionKind::UpConfirm))
                 }
                 StudScreen::SkillItemSelect => Some(self.step_train_skill_item()),
                 _ => None,
@@ -1071,9 +1585,14 @@ impl Stud {
                 }
                 StudScreen::SkillConfirm => {
                     self.phase = StudPhase::SkillTraining;
-                    self.log("Info", "[种马培训] 执行训练课：上移焦点 → A 确认");
-                    self.flow = FlowStep::TrainSkillResult;
-                    Some(StepOutcome::Act(ActionKind::UpConfirm))
+                    if !self.skill_confirm_submitted && self.live_tx.is_none() {
+                        self.log("Info", "[种马培训] 执行训练课：上移焦点 → A 确认");
+                    }
+                    let out = self.submit_train_confirm(ActionKind::UpConfirm);
+                    if matches!(out, StepOutcome::Act(_)) {
+                        self.flow = FlowStep::TrainSkillResult;
+                    }
+                    Some(out)
                 }
                 _ => None,
             },
@@ -1351,10 +1870,14 @@ impl Stud {
 
     fn step_train_skill_result(&mut self, ocr: &OcrResult) -> StepOutcome {
         self.phase = StudPhase::SkillTraining;
+        let skill = read_skill_result_name(ocr).unwrap_or_else(|| "未知技巧".into());
+        if let Err(e) = self.confirm_live_tx(StudTxKind::Train, Some(&skill)) {
+            return StepOutcome::Error(e);
+        }
+        self.skill_confirm_submitted = false;
         if !self.skill_result_recorded {
             self.skill_result_recorded = true;
             self.skill_completed = true;
-            let skill = read_skill_result_name(ocr).unwrap_or_else(|| "未知技巧".into());
             *self.skill_results.entry(skill.clone()).or_insert(0) += 1;
             let runs = self.trained_runs + 1;
             self.log(
@@ -1367,6 +1890,12 @@ impl Stud {
     }
 
     fn step_train_back_list(&mut self) -> StepOutcome {
+        if self.live_tx.is_some() {
+            return StepOutcome::Error(
+                "存在未核对交易（返回球员列表时未观察到训练结果），已停机防止重复耗卡".into(),
+            );
+        }
+        self.skill_confirm_submitted = false;
         self.player_index = self.player_index.saturating_add(1);
         if self.skill_completed {
             self.trained_runs = self.trained_runs.saturating_add(1);
@@ -1397,8 +1926,42 @@ impl Stud {
 }
 
 impl Scenario for Stud {
-    fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
+    fn on_action_receipt(&mut self, action: ActionKind, receipt: ActionReceipt) {
         self.queue.on_receipt(action, receipt);
+        if let Some((tx_id, _, expected_action)) = self.live_tx.as_ref().cloned() {
+            if action == expected_action {
+                let mapped = match receipt {
+                    ActionReceipt::Sent => {
+                        self.live_tx_deferred = false;
+                        StudTxReceipt::Sent
+                    }
+                    ActionReceipt::Deferred => {
+                        self.live_tx_deferred = true;
+                        StudTxReceipt::Deferred
+                    }
+                    ActionReceipt::Failed => {
+                        self.live_tx_deferred = false;
+                        StudTxReceipt::Failed
+                    }
+                    ActionReceipt::Invalidated => {
+                        self.live_tx_deferred = false;
+                        StudTxReceipt::Invalidated
+                    }
+                };
+                if let Some(ledger) = self.ledger.as_ref() {
+                    if let Err(e) = ledger.update_receipt(&tx_id, mapped) {
+                        self.log("Warn", format!("[种马交易] 回执写盘失败：{e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_game_restarted(&mut self, _success: bool) {
+        // 游戏重启后清空当前会话内 in-flight 句柄：若盘上仍有 Pending 交易，下一拍立即 fail-closed 停机。
+        self.live_tx = None;
+        self.live_tx_deferred = false;
+        self.skill_confirm_submitted = false;
     }
 
     fn id(&self) -> &'static str {
@@ -1443,6 +2006,9 @@ impl Scenario for Stud {
         };
         self.paid = false;
         self.train_count = 0;
+        self.live_tx = None;
+        self.live_tx_deferred = false;
+        self.skill_confirm_submitted = false;
         self.queue.clear();
         self.effects.clear();
         self.last_stud_screen = StudScreen::Unknown;
@@ -1450,6 +2016,9 @@ impl Scenario for Stud {
         self.rounds = 0;
         self.acquired_counted = false;
         self.sort_flips = 0;
+        self.contract_right_steps = 0;
+        self.contract_left_steps = 0;
+        self.list_sorted = false;
         self.filter_reset = false;
         self.position_started = false;
         self.position_index = 0;
@@ -1464,6 +2033,10 @@ impl Scenario for Stud {
     }
 
     fn step(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        if let Err(e) = self.check_ledger_guard() {
+            return StepOutcome::Error(e);
+        }
+
         if self.phase == StudPhase::Done {
             return StepOutcome::Done("种马流程已完成".into());
         }
@@ -1517,21 +2090,28 @@ impl Scenario for Stud {
         match page {
             Some("付款确认") | Some("签下确认") => {
                 self.phase = StudPhase::Payment;
-                if self.paid {
-                    return StepOutcome::Wait;
+                if let Some(gp) = payment_dialog_nonzero_gp(ctx.ocr) {
+                    let msg = format!(
+                        "付款确认金额为 {gp} GP（非 0GP 种马），已拒绝扣费并停机保护"
+                    );
+                    self.log("Error", format!("[种马购买] {msg}"));
+                    return StepOutcome::Error(msg);
                 }
-                self.paid = true;
-                if ctx.ocr.contains("取消") {
-                    StepOutcome::Act(ActionKind::UpConfirm)
+                let action = if ctx.ocr.contains("取消") {
+                    ActionKind::UpConfirm
                 } else {
-                    StepOutcome::Act(ActionKind::Confirm)
-                }
+                    ActionKind::Confirm
+                };
+                self.submit_buy_confirm(action)
             }
             Some("商品详情") => {
                 self.phase = StudPhase::Product;
                 StepOutcome::Act(ActionKind::Confirm)
             }
             Some("获得确认") => {
+                if let Err(e) = self.confirm_live_tx(StudTxKind::Buy, Some("获得球员")) {
+                    return StepOutcome::Error(e);
+                }
                 self.paid = false;
                 StepOutcome::Act(ActionKind::Confirm)
             }
@@ -1562,13 +2142,20 @@ impl Scenario for Stud {
             }
             Some("技巧确认") => {
                 self.phase = StudPhase::SkillTraining;
-                if ctx.ocr.contains("取消") {
-                    StepOutcome::Act(ActionKind::UpConfirm)
+                let action = if ctx.ocr.contains("取消") {
+                    ActionKind::UpConfirm
                 } else {
-                    StepOutcome::Act(ActionKind::Confirm)
-                }
+                    ActionKind::Confirm
+                };
+                self.submit_train_confirm(action)
             }
-            Some("技巧结果") => StepOutcome::Act(ActionKind::AdvanceResult),
+            Some("技巧结果") => {
+                if let Err(e) = self.confirm_live_tx(StudTxKind::Train, Some("技巧训练结果")) {
+                    return StepOutcome::Error(e);
+                }
+                self.skill_confirm_submitted = false;
+                StepOutcome::Act(ActionKind::AdvanceResult)
+            }
             _ => {
                 if ctx.screen == Screen::FullTime {
                     StepOutcome::Act(ActionKind::AdvanceResult)
@@ -1629,12 +2216,176 @@ mod tests {
     #[test]
     fn contract_targets_normal_players_and_never_the_pack() {
         let mut buy = Stud::new();
-        let pack = ocr(&["组合包"]);
-        assert_eq!(buy.step_buy_go_normal(StudScreen::ContractHome, &pack), StepOutcome::Wait);
-        assert!(!buy.take_effects().iter().any(|x| matches!(x, SideEffect::Click { .. })));
-        let normal = ocr(&["普通球员"]);
-        buy.step_buy_go_normal(StudScreen::ContractHome, &normal);
-        assert!(buy.take_effects().iter().any(|x| matches!(x, SideEffect::Click { .. })));
+        let pack = ocr_layout(&[
+            ("合约", 0.09, 0.11),
+            ("特殊球员名单", 0.18, 0.72),
+            ("组合包", 0.48, 0.72),
+            ("可自定义物品", 0.78, 0.72),
+        ]);
+        // 初始未露出「普通球员」时必须右移滚动，绝不误按确认进组合包或特殊球员名单
+        assert_eq!(
+            buy.step_buy_go_normal(StudScreen::ContractHome, &ctx(&pack, Screen::MainMenu)),
+            StepOutcome::Act(ActionKind::Right)
+        );
+        let normal = ocr_layout(&[
+            ("合约", 0.09, 0.11),
+            ("组合包", 0.18, 0.72),
+            ("可自定义物品", 0.48, 0.72),
+            ("普通球员", 0.78, 0.36),
+            ("普通主教练", 0.78, 0.72),
+        ]);
+        assert_eq!(
+            buy.step_buy_go_normal(StudScreen::ContractHome, &ctx(&normal, Screen::MainMenu)),
+            StepOutcome::Act(ActionKind::Confirm)
+        );
+    }
+
+    fn make_frame(w: u32, h: u32, fill: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for _ in 0..(w as usize * h as usize) {
+            buf.extend_from_slice(&fill);
+        }
+        buf
+    }
+
+    fn fill_rect(buf: &mut [u8], w: u32, h: u32, rx0: f64, rx1: f64, ry0: f64, ry1: f64, bgra: [u8; 4]) {
+        let x0 = ((rx0 * w as f64) as u32).min(w);
+        let x1 = ((rx1 * w as f64) as u32).min(w);
+        let y0 = ((ry0 * h as f64) as u32).min(h);
+        let y1 = ((ry1 * h as f64) as u32).min(h);
+        for y in y0..y1 {
+            let row = (y * w) as usize * 4;
+            for x in x0..x1 {
+                let p = row + (x as usize) * 4;
+                buf[p..p + 4].copy_from_slice(&bgra);
+            }
+        }
+    }
+
+    fn draw_border(buf: &mut [u8], w: u32, h: u32, rx0: f64, rx1: f64, ry0: f64, ry1: f64, bgra: [u8; 4]) {
+        fill_rect(buf, w, h, rx0, rx1, ry0, (ry0 + 0.01).min(1.0), bgra);
+        fill_rect(buf, w, h, rx0, rx1, (ry1 - 0.01).max(0.0), ry1, bgra);
+        fill_rect(buf, w, h, rx0, (rx0 + 0.008).min(1.0), ry0, ry1, bgra);
+        fill_rect(buf, w, h, (rx1 - 0.008).max(0.0), rx1, ry0, ry1, bgra);
+    }
+
+    #[test]
+    fn contract_home_focus_probe_aligns_from_coach_or_left_card_to_normal_players() {
+        let (w, h) = (640u32, 360u32);
+        let o = ocr_layout(&[
+            ("合约", 0.09, 0.11),
+            ("可自定义物品", 0.48, 0.72),
+            ("普通球员", 0.80, 0.36),
+            ("普通主教练", 0.80, 0.72),
+        ]);
+        // 焦点落在下方「普通主教练」→ 应先 Up
+        let mut frame_coach = make_frame(w, h, [20, 20, 20, 255]);
+        draw_border(&mut frame_coach, w, h, 0.655, 0.945, 0.545, 0.880, [245, 245, 245, 255]);
+        let c_coach = ModuleContext {
+            frame: Some((&frame_coach, w, h)),
+            ..ctx(&o, Screen::MainMenu)
+        };
+        let mut buy = Stud::new();
+        assert_eq!(buy.step_buy_go_normal(StudScreen::ContractHome, &c_coach), StepOutcome::Act(ActionKind::Up));
+
+        // 焦点落在「普通球员」上卡 → 直接 Confirm
+        let mut frame_normal = make_frame(w, h, [20, 20, 20, 255]);
+        draw_border(&mut frame_normal, w, h, 0.655, 0.945, 0.175, 0.515, [245, 245, 245, 255]);
+        let c_normal = ModuleContext {
+            frame: Some((&frame_normal, w, h)),
+            ..ctx(&o, Screen::MainMenu)
+        };
+        assert_eq!(buy.step_buy_go_normal(StudScreen::ContractHome, &c_normal), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
+    fn zero_gp_sorted_list_skips_sort_and_uses_white_row_focus_for_repeat_buy() {
+        let (w, h) = (640u32, 360u32);
+        let list_zero = ocr_layout(&[
+            ("普通球员", 0.20, 0.10),
+            ("Gedeon Verlaine", 0.30, 0.24),
+            ("0", 0.77, 0.26),
+            ("Raquel Lombardi", 0.30, 0.41),
+            ("0", 0.77, 0.43),
+            ("排序", 0.30, 0.93),
+            ("筛选", 0.56, 0.93),
+        ]);
+        // 实机 00:09：进入时第 1 行（GK）白底高亮，用户只要买 2 名外场种马（目标第 2 行）
+        let mut frame_row0 = make_frame(w, h, [24, 24, 24, 255]);
+        fill_rect(&mut frame_row0, w, h, 0.14, 0.87, 0.19, 0.34, [248, 248, 248, 255]);
+
+        let mut buy = Stud::new();
+        let mut mc = ModuleConfig::default();
+        mc.stud_buy_gk = 0;
+        mc.stud_buy_outfield = 2;
+        buy.apply_config(&mc);
+
+        // 直接跳过 X 排序，检测到第 1 行高亮而目标为第 2 行 → 单步 Down
+        let c0 = ModuleContext {
+            frame: Some((&frame_row0, w, h)),
+            ..ctx(&list_zero, Screen::MainMenu)
+        };
+        assert_eq!(buy.step(&c0), StepOutcome::Act(ActionKind::Down));
+
+        // 实机 00:12：白底高亮移至第 2 行（Raquel Lombardi）→ 直接 Confirm 进详情（无需 Up×9）
+        let mut frame_row1 = make_frame(w, h, [24, 24, 24, 255]);
+        fill_rect(&mut frame_row1, w, h, 0.14, 0.87, 0.36, 0.51, [248, 248, 248, 255]);
+        let c1 = ModuleContext {
+            frame: Some((&frame_row1, w, h)),
+            ..ctx(&list_zero, Screen::MainMenu)
+        };
+        assert_eq!(buy.step(&c1), StepOutcome::Act(ActionKind::Confirm));
+
+        // 完成第 1 次购买（详情 → 付款 → 获得 → 签下后详情）
+        let detail = ocr_layout(&[("商品详情", 0.30, 0.93), ("签下", 0.90, 0.93)]);
+        assert_eq!(buy.step(&ctx(&detail, Screen::MainMenu)), StepOutcome::Act(ActionKind::Confirm));
+        let pay = ocr_layout(&[
+            ("付款确认", 0.50, 0.36),
+            ("0", 0.51, 0.54),
+            ("取消", 0.50, 0.64),
+        ]);
+        assert_eq!(buy.step(&ctx(&pay, Screen::HasConfirm)), StepOutcome::Act(ActionKind::UpConfirm));
+        let acq = ocr_layout(&[("获得: Raquel Lombardi", 0.50, 0.39), ("OK", 0.50, 0.56)]);
+        assert_eq!(buy.step(&ctx(&acq, Screen::HasConfirm)), StepOutcome::Act(ActionKind::Confirm));
+        let post = ocr_layout(&[
+            ("球员动作", 0.30, 0.93),
+            ("切换显示", 0.56, 0.93),
+            ("下一步", 0.90, 0.93),
+        ]);
+        assert_eq!(buy.step(&ctx(&post, Screen::MainMenu)), StepOutcome::Act(ActionKind::Confirm));
+
+        // 实机 00:24：返回列表后焦点仍在第 2 行 → 直接 1 键 Confirm 买第 2 名外场种马
+        assert_eq!(buy.step(&c1), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
+    fn nonzero_gp_list_still_triggers_sort_and_payment_guard_rejects_paid_player() {
+        // 列表顶部为 450,000 GP → 不跳过排序，按 X 排序
+        let list_paid = ocr_layout(&[
+            ("普通球员", 0.20, 0.10),
+            ("450,000", 0.77, 0.26),
+            ("300,000", 0.77, 0.43),
+            ("排序", 0.30, 0.93),
+            ("筛选", 0.56, 0.93),
+        ]);
+        let mut buy = Stud::new();
+        assert_eq!(
+            buy.step(&ctx(&list_paid, Screen::MainMenu)),
+            StepOutcome::Act(ActionKind::X)
+        );
+
+        // 付款弹窗若出现非 0 GP 金额（例如 45,000），必须拒付并报错停机
+        let pay_nonzero = ocr_layout(&[
+            ("10,190,561", 0.86, 0.08), // 顶部钱包余额应被忽略
+            ("付款确认", 0.50, 0.36),
+            ("45,000", 0.51, 0.54),
+            ("取消", 0.50, 0.64),
+        ]);
+        let out = buy.step(&ctx(&pay_nonzero, Screen::HasConfirm));
+        assert!(
+            matches!(out, StepOutcome::Error(ref m) if m.contains("45000") && m.contains("拒绝扣费")),
+            "非 0GP 付款确认必须拒付停机，实际：{out:?}"
+        );
     }
 
     #[test]
@@ -1900,5 +2651,129 @@ mod tests {
             StepOutcome::Act(ActionKind::AdvanceResult),
             "技巧结果页应连按推进"
         );
+    }
+
+    fn temp_ledger_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "ebot-stud-scenario-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn buy_pending_blocks_restart_until_reconciled_and_confirms_on_acquired() {
+        let dir = temp_ledger_dir("buy-crash");
+        let ledger_path = dir.join(ledger::FILE_NAME);
+
+        // 1. 正常提交付款前写盘 Pending，观察到「获得」后自动确认
+        let mut s1 = Stud::new().with_ledger(StudLedger::open(ledger_path.clone(), Some(42)));
+        let pay_ocr = ocr_layout(&[("付款确认", 0.4, 0.3), ("取消", 0.5, 0.7)]);
+        assert_eq!(
+            s1.step(&ctx(&pay_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::UpConfirm)
+        );
+        s1.on_action_receipt(ActionKind::UpConfirm, ActionReceipt::Sent);
+        assert!(StudLedger::open(ledger_path.clone(), Some(42))
+            .blocking_pending()
+            .unwrap()
+            .is_some());
+
+        let acq_ocr = ocr_layout(&[("获得", 0.4, 0.4), ("OK", 0.5, 0.6)]);
+        assert_eq!(
+            s1.step(&ctx(&acq_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::Confirm)
+        );
+        assert!(StudLedger::open(ledger_path.clone(), Some(42))
+            .blocking_pending()
+            .unwrap()
+            .is_none());
+
+        // 2. 再次提交付款后模拟异常退出（未到获得页），新实例必须返回 Error 停机，绝不返回 Act 或 Done
+        assert_eq!(
+            s1.step(&ctx(&pay_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::UpConfirm)
+        );
+        drop(s1);
+
+        let mut s2 = Stud::new().with_ledger(StudLedger::open(ledger_path.clone(), Some(42)));
+        let err = s2.step(&ctx(&pay_ocr, Screen::HasConfirm));
+        assert!(
+            matches!(err, StepOutcome::Error(ref m) if m.contains("未核对交易")),
+            "异常退出后存在未核对交易必须 Error 停机，实际：{err:?}"
+        );
+
+        // 3. 人工核对解除后恢复正常
+        let ledger = StudLedger::open(ledger_path.clone(), Some(42));
+        let snap = ledger.snapshot(10).unwrap();
+        assert_eq!(snap.pending.len(), 1);
+        ledger
+            .reconcile(
+                &snap.pending[0].id,
+                Some(snap.revision),
+                ReconcileOutcome::ConfirmedInGame,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            s2.step(&ctx(&pay_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::UpConfirm)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn train_pending_blocks_after_reset_and_deferred_does_not_duplicate() {
+        let dir = temp_ledger_dir("train-crash");
+        let ledger_path = dir.join(ledger::FILE_NAME);
+        let ledger = StudLedger::open(ledger_path.clone(), Some(77));
+
+        let mut s = Stud::training().with_ledger(ledger.clone());
+        s.flow = FlowStep::TrainSkillConfirm;
+        let confirm_ocr = ocr_layout(&[("执行训练课", 0.5, 0.4), ("取消", 0.5, 0.7)]);
+        assert_eq!(
+            s.step(&ctx(&confirm_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::UpConfirm)
+        );
+        // 引擎节流暂缓：重发同一动作但不写第二条 Pending
+        s.on_action_receipt(ActionKind::UpConfirm, ActionReceipt::Deferred);
+        s.flow = FlowStep::TrainSkillConfirm;
+        assert_eq!(
+            s.step(&ctx(&confirm_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::UpConfirm)
+        );
+        assert_eq!(ledger.snapshot(10).unwrap().pending.len(), 1);
+
+        // 游戏重启 / reset 复位：盘上仍有 Pending → 下一拍立即 Error 停机
+        s.on_game_restarted(true);
+        let res = s.step(&ctx(&confirm_ocr, Screen::HasConfirm));
+        assert!(matches!(res, StepOutcome::Error(ref m) if m.contains("未核对交易")));
+
+        // 人工核对解除后再进入结果页确认正常推进
+        let snap = ledger.snapshot(10).unwrap();
+        ledger
+            .reconcile_all_blocking(
+                Some(snap.revision),
+                ReconcileOutcome::NotExecutedInGame,
+                None,
+            )
+            .unwrap();
+        s.flow = FlowStep::TrainSkillConfirm;
+        assert_eq!(
+            s.step(&ctx(&confirm_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::UpConfirm)
+        );
+        let result_ocr = ocr_layout(&[("技巧列表", 0.3, 0.2), ("超级替补", 0.5, 0.5), ("OK", 0.5, 0.8)]);
+        assert_eq!(
+            s.step(&ctx(&result_ocr, Screen::HasConfirm)),
+            StepOutcome::Act(ActionKind::Confirm)
+        );
+        assert!(ledger.blocking_pending().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

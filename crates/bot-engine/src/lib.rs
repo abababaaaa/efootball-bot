@@ -24,6 +24,8 @@ pub mod perf;
 pub mod reconnect;
 pub mod session;
 pub mod tracker;
+pub mod trace;
+mod recovery;
 
 pub use classify::{
     classify, Classified, ClassifyContext, DetCounts, ProbeInput, Thresholds as ClassifyThresholds,
@@ -69,6 +71,10 @@ pub trait EngineIo {
     fn observe(&mut self) -> anyhow::Result<Observation>;
     /// 下一轮用完整画面复核可疑跳转，不直接重复缓存分类。
     fn refresh_navigation(&mut self) {}
+    /// 与 `frame_time_ms` 同源的无副作用单调时钟；测试替身可返回 `None` 以避免额外推进模拟时钟。
+    fn clock_ms(&self) -> Option<u64> { None }
+    fn frame_time_ms(&self) -> Option<u64> { None }
+    fn rebuild_capture(&mut self) -> bool { false }
     /// 执行一个手柄动作。`hold_ms` 是该键的保持时长。
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()>;
     /// 写一条运行日志。
@@ -840,6 +846,8 @@ impl FlowDiag {
 
 /// 引擎本体：持有会话与 IO，驱动主循环。
 pub struct Engine<I: EngineIo> {
+    pub trace: trace::Trace,
+    recovery: recovery::Recovery,
     io: I,
     session: Session,
     config: EngineConfig,
@@ -999,6 +1007,8 @@ impl<I: EngineIo> Engine<I> {
             perf: PerfTrace::new(),
             last_perf_log_ms: None,
             action_ms: 0.0,
+            trace: Default::default(),
+            recovery: Default::default(),
             last_observation: None,
             flow: flow::FlowLocator::new(),
             navigation: Default::default(),
@@ -1018,6 +1028,7 @@ impl<I: EngineIo> Engine<I> {
     }
 
     fn reset_navigation(&mut self) {
+        self.recovery = Default::default();
         self.hold_since = None;
         self.hold_reason = None;
         self.flow.reset();
@@ -1065,6 +1076,7 @@ impl<I: EngineIo> Engine<I> {
     /// 启动会话：校验模块 id 与接力目标，进入 Running。
     pub fn start(&mut self, module_id: &str, handoff_to: Option<&str>) -> Result<(), String> {
         self.session.start(module_id, handoff_to)?;
+        self.trace.reset();
         self.started = Some(Instant::now());
         // 新会话必须清掉上一轮的死状态，否则 resume 一个失败过的会话什么都不会发生。
         self.halted = false;
@@ -1174,6 +1186,11 @@ impl<I: EngineIo> Engine<I> {
     fn timed_tick(&mut self, force: bool) -> LoopOutcome {
         let t0 = Instant::now();
         let outcome = self.tick(force);
+        match &outcome {
+            LoopOutcome::Failed(reason) => self.trace.fault(reason, &mut self.io),
+            LoopOutcome::Completed(reason) if self.stop_abnormal => self.trace.fault(reason, &mut self.io),
+            _ => (),
+        }
         let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // 只有真的跑过一轮观察才采样：`tick` 因节流/暂停/已终止早退时
         // 整轮耗时接近 0，混进平均值会把「轮」这一项拉成几十毫秒的假象。
@@ -1272,6 +1289,7 @@ impl<I: EngineIo> Engine<I> {
         self.action_ms = 0.0;
         // 留着给 GUI 的「感知」行。放在 blind 判定**之前**：
         // 黑帧本身也是有用信息（「全黑帧，已暂停」），不该在界面上什么都不显示。
+        self.trace.observe(self.session.module_id().unwrap_or_default(), &observation, now, &mut self.io);
         self.last_observation = Some(observation.clone());
         if let Some(reason) = observation.hold {
             // 等待异步 OCR 复核完成不是画面跳变，绝不清空 FlowLocator 已累积的候选页面；
@@ -1293,9 +1311,10 @@ impl<I: EngineIo> Engine<I> {
                 self.stop_abnormal = true;
                 return LoopOutcome::Completed(format!("{reason}，45 秒未能复核，已停止操作"));
             }
+            self.recovery.review(now, since, "等待识别或新画面", &self.trace, &mut self.io);
             return LoopOutcome::Continue;
         }
-        self.hold_since = None;
+        if !observation.blind { self.hold_since = None; }
         self.hold_reason = None;
 
         // 盲操作防护：捕获产出全黑帧 → 感知全盲，这一拍**什么都不做**。
@@ -1310,6 +1329,15 @@ impl<I: EngineIo> Engine<I> {
         // ② 不推进节流窗口之外的东西 —— 直接 return Continue，下一拍重新抓帧。
         if observation.blind {
             self.flow.interrupt();
+            let since = *self.hold_since.get_or_insert(now);
+            // 黑屏可能是过场，按加载超时预算，不发送探测键。
+            if now.saturating_sub(since) >= self.config.loading_timeout_s.max(45).saturating_mul(1000) {
+                self.halted = true;
+                self.stop_abnormal = true;
+                let _ = self.session.stop();
+                return LoopOutcome::Completed("画面持续全黑，重建采集后仍未恢复".into());
+            }
+            self.recovery.review(now, since, "等待非黑画面", &self.trace, &mut self.io);
             if self.last_black_log_ms.map_or(true, |t| now.saturating_sub(t) >= 30_000) {
                 self.last_black_log_ms = Some(now);
                 self.io.log("Warn", "画面全黑：已暂停操作，等待恢复（勿最小化游戏）");
@@ -1604,6 +1632,14 @@ impl<I: EngineIo> Engine<I> {
             return LoopOutcome::Continue;
         }
 
+        let progress_at = self.session.no_progress_since();
+        if progress_at != 0 && !self.session.in_match() && !self.session.tracker().active()
+            && matches!(page, Screen::Unknown|Screen::MainMenu|Screen::MatchHub|Screen::LeaguePage|Screen::PointsPage)
+            && self.recovery.review(now, progress_at, "菜单无进展", &self.trace, &mut self.io)
+        {
+            return LoopOutcome::Continue;
+        }
+
         // 加载中网络卡顿提示：超时判定之后执行，确保自定义短超时优先于等待提示。
         // 连续加载满 20 秒首次提示「网络卡顿，请稍候」，之后每 45 秒节流提醒一次；
         // 离开加载页后自动复位，并在曾提示过卡顿时输出恢复日志。
@@ -1804,7 +1840,12 @@ impl<I: EngineIo> Engine<I> {
             // 副作用收集还带来一个好处：本拍写盘失败也只是丢一张样本，不会打断会话。
             for effect in brain.take_effects() {
                 match effect {
-                    SideEffect::Log { level, text } => self.io.log(level, &text),
+                    SideEffect::Log { level, text } => {
+                        if matches!(level,"Info"|"Warn"|"Error"|"Success") {
+                            self.trace.note(&text, "step");
+                        }
+                        self.io.log(level, &text);
+                    }
                     SideEffect::Capture { tag, reason } => self.io.capture_frame(&tag, &reason),
                     SideEffect::RefreshNavigation => self.io.refresh_navigation(),
                     SideEffect::Click {
@@ -1828,7 +1869,11 @@ impl<I: EngineIo> Engine<I> {
                         let due = !same_point
                             || now.saturating_sub(self.last_click_ms) >= self.config.retap_after_ms;
                         if due {
-                            if let Err(e) = self.io.click_norm_mode(x, y, hold_ms, foreground) {
+                            let at = self.io.clock_ms().unwrap_or(now);
+                            let click = self.io.click_norm_mode(x, y, hold_ms, foreground);
+                            let end = self.io.clock_ms().unwrap_or(at);
+                            self.trace.input(&format!("点击 {x:.3},{y:.3}"), click.is_ok(), at, end, &mut self.io);
+                            if let Err(e) = click {
                                 self.io
                                     .log("Warn", &format!("点击 ({x:.3},{y:.3}) 失败：{e}"));
                             } else {
@@ -2070,8 +2115,10 @@ impl<I: EngineIo> Engine<I> {
             self.refine_popup(&mut decision, observation.screen, popup);
         }
 
+        self.trace.detail(&decision.reason);
         if let Some(submitted) = module_submitted_action {
             if decision.action != submitted {
+                self.trace.note(&format!("取消旧动作 {submitted:?}，焦点或页面已变化"),"invalidated");
                 if let Some(brain) = self.brain.as_mut() {
                     brain.on_action_receipt(submitted, ActionReceipt::Invalidated);
                 }
@@ -2165,6 +2212,7 @@ impl<I: EngineIo> Engine<I> {
                     }
                 }
             } else if let Some(submitted) = module_submitted_action.take() {
+                self.trace.note(&format!("等待按键间隔，暂缓 {submitted:?}"), "deferred");
                 if let Some(brain) = self.brain.as_mut() {
                     brain.on_action_receipt(submitted, ActionReceipt::Deferred);
                 }
@@ -2252,7 +2300,10 @@ impl<I: EngineIo> Engine<I> {
     /// 这一段常常是整轮里最大的一块，估出来就失去了「谁慢」的意义。
     fn tap_counted(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
         let t0 = Instant::now();
+        let start = self.io.clock_ms().unwrap_or(self.last_observe_ms);
         let out = self.io.tap(action, hold_ms);
+        let end = self.io.clock_ms().unwrap_or(start);
+        self.trace.input(format_gamepad_action(action), out.is_ok(), start, end, &mut self.io);
         self.action_ms += t0.elapsed().as_secs_f64() * 1000.0;
         out
     }
@@ -2467,7 +2518,11 @@ impl<I: EngineIo> Engine<I> {
                 }
                 3 => {
                     if let Some((x, y)) = hint.click_pos {
-                        if let Err(e) = self.io.click_norm_mode(x, y, 70, false) {
+                        let at = self.io.clock_ms().unwrap_or(now);
+                        let click = self.io.click_norm_mode(x, y, 70, false);
+                        let end = self.io.clock_ms().unwrap_or(at);
+                        self.trace.input(&format!("点击 {x:.3},{y:.3}"), click.is_ok(), at, end, &mut self.io);
+                        if let Err(e) = click {
                             self.io.log("Warn", &format!("{} —— 退阶后台点击失败：{e}", hint.reason));
                             decision.action = ActionKind::Next;
                         } else {
@@ -2625,6 +2680,9 @@ impl<I: EngineIo> EngineIo for Box<I> {
         (**self).observe()
     }
     fn refresh_navigation(&mut self) { (**self).refresh_navigation() }
+    fn clock_ms(&self) -> Option<u64> { (**self).clock_ms() }
+    fn frame_time_ms(&self) -> Option<u64> { (**self).frame_time_ms() }
+    fn rebuild_capture(&mut self) -> bool { (**self).rebuild_capture() }
     fn ui_settled_after_action(&mut self) -> Option<bool> { (**self).ui_settled_after_action() }
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
         (**self).tap(action, hold_ms)
@@ -2725,6 +2783,9 @@ impl EngineIo for Box<dyn EngineIo> {
         (**self).observe()
     }
     fn refresh_navigation(&mut self) { (**self).refresh_navigation() }
+    fn clock_ms(&self) -> Option<u64> { (**self).clock_ms() }
+    fn frame_time_ms(&self) -> Option<u64> { (**self).frame_time_ms() }
+    fn rebuild_capture(&mut self) -> bool { (**self).rebuild_capture() }
     fn ui_settled_after_action(&mut self) -> Option<bool> { (**self).ui_settled_after_action() }
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
         (**self).tap(action, hold_ms)
@@ -2868,6 +2929,8 @@ mod tests {
         vision_pending_flag: bool,
         /// 模拟 `probe_match_wake()` 返回值队列。
         match_wakes: VecDeque<bool>,
+        /// `rebuild_capture()` 被调用次数。
+        rebuilds: u32,
     }
 
     impl FakeIo {
@@ -2897,6 +2960,7 @@ mod tests {
                 match_probe_calls: 0,
                 vision_pending_flag: false,
                 match_wakes: VecDeque::new(),
+                rebuilds: 0,
             }
         }
     }
@@ -2951,6 +3015,10 @@ mod tests {
         }
         fn refresh_navigation(&mut self) {
             self.nav_refreshes = self.nav_refreshes.saturating_add(1);
+        }
+        fn rebuild_capture(&mut self) -> bool {
+            self.rebuilds = self.rebuilds.saturating_add(1);
+            false
         }
         fn reconnect_probe(&mut self) -> Option<ReconnectProbe> {
             if self.probes.len() > 1 {
@@ -4899,5 +4967,54 @@ mod tests {
         let mut d: Box<dyn EngineIo> = Box::new(CaptureIo::default());
         d.scroll_norm(0.1, 0.2, 4).unwrap();
         d.set_clipboard("EFB2026").unwrap();
+    }
+
+    #[test]
+    fn sustained_black_screen_runs_staged_recovery_and_classifies_capture_fault() {
+        let blind = Observation {
+            screen: Screen::Unknown,
+            blind: true,
+            ..Default::default()
+        };
+        let mut io = FakeIo::new(vec![blind; 15]);
+        io.clock_step = 5_000;
+        let mut c = cfg();
+        c.loading_timeout_s = 45;
+        let mut e = Engine::new(io, c);
+        e.start("intl", None).unwrap();
+
+        let mut stopped = None;
+        for _ in 0..15 {
+            if let LoopOutcome::Completed(reason) = e.step() {
+                stopped = Some(reason);
+                break;
+            }
+        }
+        let reason = stopped.expect("持续全黑应按预算安全停机");
+        assert!(reason.contains("全黑"));
+        assert!(e.io_mut().actions.is_empty(), "全黑屏期间禁止发送探测按键");
+        assert_eq!(e.io_mut().rebuilds, 1, "20 秒阶段应尝试重建一次采集");
+        assert!(e.io_mut().nav_refreshes >= 4, "应完成 5/10/20/30 秒分阶段整屏复核");
+        let snap = e.trace.snapshot();
+        assert_eq!(snap.fault_kind, Some(trace::FaultKind::CaptureInterrupted));
+    }
+
+    #[test]
+    fn failed_tap_records_input_unresponsive_fault_in_trace() {
+        let mut io = FakeIo::new(vec![obs(Screen::LeaguePage)]);
+        io.fail_tap = true;
+        let mut e = Engine::new(io, cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(ReceiptBrain {
+            action: ActionKind::Confirm,
+            effects: Vec::new(),
+            receipts: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        }));
+
+        let out = e.step();
+        assert!(matches!(out, LoopOutcome::Failed(_)));
+        let snap = e.trace.snapshot();
+        assert_eq!(snap.fault_kind, Some(trace::FaultKind::InputUnresponsive));
+        assert!(snap.events.iter().any(|ev| ev.receipt == "failed"));
     }
 }

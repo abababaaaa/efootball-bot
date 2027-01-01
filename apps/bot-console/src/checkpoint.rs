@@ -50,6 +50,8 @@ pub fn should_save(module_id: &str, handoff_configured: bool) -> bool {
 /// 一份断点存档。只记场次，不记任何画面/导航/按键信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
+    #[serde(default)]
+    pub steam_user: Option<u32>,
     /// 保存时的模块 id。恢复时必须与当前模块一致。
     pub module_id: String,
     /// 实际完成场次（引擎 `Session` 记账值 + 本会话已恢复的基线）。
@@ -58,6 +60,18 @@ pub struct Checkpoint {
     pub key_matches: u64,
     /// 保存时刻（Unix 秒）。
     pub saved_at_unix: u64,
+}
+
+pub fn verify_owner(module: &str, saved: Option<u32>, current: Option<u32>) -> Result<(), String> {
+    if bot_core::catalog::find(module).is_some_and(|m| m.server == bot_core::ServerRegion::Intl) {
+        match (saved,current) {
+            (Some(a),Some(b)) if a != 0 && a == b => (),
+            (None,_) => return Err("旧进度没有 Steam 账号记录，请重新开始".into()),
+            (_,None) => return Err("无法核对当前 Steam 账号，请登录后重试".into()),
+            _ => return Err("当前 Steam 账号与保存进度不一致，已保留原进度".into()),
+        }
+    }
+    Ok(())
 }
 
 /// 存档文件路径：`data-beta/checkpoint.json`（与配置同目录，不覆盖正式版 `data\`）。
@@ -128,7 +142,9 @@ pub fn consume_then_check(
     module_id: &str,
     now_unix: u64,
     handoff_configured: bool,
+    current: Option<u32>,
 ) -> Result<(), String> {
+    verify_owner(module_id, cp.steam_user, current)?;
     check_resume(cp, module_id, now_unix, handoff_configured)?;
     if load(exe_dir).as_ref() != Some(cp) {
         return Err("存档已变化或不存在，请重新读取".into());
@@ -186,11 +202,22 @@ mod tests {
 
     fn cp(module_id: &str, matches: u64, key: u64, saved_at: u64) -> Checkpoint {
         Checkpoint {
+            steam_user: Some(42),
             module_id: module_id.to_string(),
             matches_done: matches,
             key_matches: key,
             saved_at_unix: saved_at,
         }
+    }
+
+    #[test]
+    fn steam_resume_requires_same_known_account_but_cn_is_independent() {
+        use bot_core::catalog::ids::*;
+        assert!(verify_owner(INTL_LEAGUE, Some(42),Some(42)).is_ok());
+        for pair in [(None,None),(None,Some(42)),(Some(42),None),(Some(42),Some(43)),(Some(0),Some(0))] {
+            assert!(verify_owner(INTL_LEAGUE,pair.0,pair.1).is_err());
+        }
+        assert!(verify_owner(CN_DAILY,None,None).is_ok());
     }
 
     #[test]
@@ -253,10 +280,10 @@ mod tests {
         save(&dir, &c).unwrap();
 
         // 正常路径：校验通过 + 消费成功。
-        consume_then_check(&dir, &c, bot_core::catalog::ids::INTL_LEAGUE, now, false).unwrap();
+        consume_then_check(&dir, &c, bot_core::catalog::ids::INTL_LEAGUE, now, false, Some(42)).unwrap();
         assert!(load(&dir).is_none(), "恢复后存档必须已被消费");
 
-        assert!(consume_then_check(&dir, &c, &c.module_id, now, false).is_err());
+        assert!(consume_then_check(&dir, &c, &c.module_id, now, false, Some(42)).is_err());
 
         // 消费失败（把存档路径换成目录，remove_file 删不掉）必须整体拒绝。
         let blocked = std::env::temp_dir()
@@ -266,7 +293,7 @@ mod tests {
         assert!(clear(&blocked).is_err(), "删不掉必须报错，不能静默通过");
         let c2 = cp(bot_core::catalog::ids::INTL_LEAGUE, 4, 1, now);
         assert!(
-            consume_then_check(&blocked, &c2, bot_core::catalog::ids::INTL_LEAGUE, now, false)
+            consume_then_check(&blocked, &c2, bot_core::catalog::ids::INTL_LEAGUE, now, false, Some(42))
                 .is_err(),
             "消费失败时必须放弃恢复"
         );

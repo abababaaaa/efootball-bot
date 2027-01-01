@@ -21,6 +21,7 @@ mod live;
 mod padtest;
 mod smoke;
 mod settings;
+mod settings_tools;
 mod dry_run_io;
 mod engine_host;
 mod real_io;
@@ -276,6 +277,9 @@ struct ConsoleApp {
     session_handoff: bool,
     /// 本次会话实际启动的模块 id（存档只认它，不认当前页签）。
     session_module_id: String,
+    session_steam_user: Option<u32>,
+    /// 种马购买/技巧培训持久化交易账本快照缓存（避免每帧读盘）。
+    stud_ledger: Result<bot_modules::stud::StudLedgerSnapshot, String>,
     /// 环境检测结果（启动算一次，点「重新检测」重算）。
     env: EnvStatus,
     /// 引擎最近上报的界面名（右栏「当前画面」）。
@@ -319,6 +323,8 @@ struct ConsoleApp {
 
     /// 可编辑输入框的句柄（`InputState` 需要 window，只能在 `new` 里造）。
     texts: text_fields::TextFields,
+    /// 设置页筛选、只看已修改与编辑框定向回填状态。
+    settings_tools: settings_tools::SettingsUiState,
 
     /// 纯 UI 文本（网络页筛选之类，没有配置字段）。
     ui_text: Vec<(&'static str, String)>,
@@ -750,6 +756,7 @@ impl ConsoleApp {
             exe_dir: exe_dir.clone(),
             settings,
             texts,
+            settings_tools: settings_tools::SettingsUiState::default(),
             ui_text: Vec::new(),
             engine: LocalEngine::new(),
             preview: None,
@@ -876,6 +883,12 @@ impl ConsoleApp {
             checkpoint_base_key_matches: 0,
             session_handoff: false,
             session_module_id: String::new(),
+            session_steam_user: None,
+            stud_ledger: bot_modules::stud::ledger::inspect_exe_dir(
+                &exe_dir,
+                bot_sys::steam_input::active_user(),
+                8,
+            ),
             env,
             last_screen: None,
             dark: {
@@ -1128,17 +1141,60 @@ impl ConsoleApp {
         // 校验放在引擎启动之前：任何一条不满足都不该先拉起引擎再反悔。
         // 真正的「消费存档」放到引擎就绪之后 —— 启动失败时存档必须还在盘上，
         // 而消费失败时必须整体放弃本次恢复（否则同一批场次会被记两次）。
+        let steam_user = if target_meta.server == ServerRegion::Intl {
+            bot_sys::steam_input::active_user()
+        } else { None };
+        if self.runs.queued && target_meta.server == ServerRegion::Intl {
+            if self.runs.book.steam_user.is_none() && self.runs.book.cursor == 0 {
+                self.runs.book.steam_user = steam_user;
+            }
+            if let Err(e) = checkpoint::verify_owner(target_meta.id, self.runs.book.steam_user, steam_user) {
+                self.log(format!("[Warn] 队列已暂停：{e}"));
+                let _ = self.runtime.stop();
+                cx.notify();
+                return;
+            }
+        }
+        if matches!(
+            target_meta.id,
+            bot_core::catalog::ids::INTL_STUD_BUY | bot_core::catalog::ids::INTL_STUD_TRAIN
+        ) {
+            self.refresh_stud_ledger();
+            match &self.stud_ledger {
+                Err(e) => {
+                    self.log(format!("[Error] 种马交易账本异常，已阻止启动：{e}"));
+                    let _ = self.runtime.stop();
+                    cx.notify();
+                    return;
+                }
+                Ok(snap) if !snap.pending.is_empty() => {
+                    let first = &snap.pending[0];
+                    self.log(format!(
+                        "[Warn] 存在 {} 笔未核对的种马交易（{} / {} / {}），请先在游戏内核对并在下方确认解除后再启动",
+                        snap.pending.len(),
+                        first.kind.label(),
+                        first.detail,
+                        first.id
+                    ));
+                    let _ = self.runtime.stop();
+                    cx.notify();
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
         let mut resume_base: Option<(u64, u64)> = None;
         if resume {
             let now = checkpoint::now_unix();
             match self.checkpoint.as_ref() {
                 Some(cp) => {
-                    match checkpoint::check_resume(
+                    match checkpoint::verify_owner(target_meta.id, cp.steam_user, steam_user)
+                        .and_then(|_| checkpoint::check_resume(
                         cp,
                         target_meta.id,
                         now,
                         handoff_cfg,
-                    ) {
+                    )) {
                         Ok(()) => resume_base = Some((cp.matches_done, cp.key_matches)),
                         Err(e) => {
                             self.log(format!("[Warn] 断点续挂已取消：{e}"));
@@ -1198,6 +1254,7 @@ impl ConsoleApp {
                 target_meta.id,
                 checkpoint::now_unix(),
                 handoff_cfg,
+                bot_sys::steam_input::active_user(),
             ) {
                 Ok(()) => {
                     base_matches = m;
@@ -1222,6 +1279,7 @@ impl ConsoleApp {
         if self.engine.send(Msg::cmd_start(&module_id)) {
             self.runtime.mark_running();
             self.session_module_id = module_id.clone();
+            self.session_steam_user = steam_user;
             self.engine_matches = 0;
             self.engine_key_matches = 0;
             self.session_handoff = handoff_cfg;
@@ -1250,6 +1308,7 @@ impl ConsoleApp {
             self.log("命令下发失败：引擎线程不可用");
             if let Some((matches_done, key_matches)) = resume_base {
                 let cp = checkpoint::Checkpoint {
+                    steam_user,
                     module_id: module_id.clone(), matches_done, key_matches,
                     saved_at_unix: checkpoint::now_unix(),
                 };
@@ -1302,7 +1361,13 @@ impl ConsoleApp {
             // 一场都没跑完就没有断点可存（写了也是 0 场，续挂没有意义）。
             return;
         }
+        if checkpoint::verify_owner(&self.session_module_id, self.session_steam_user,
+            bot_sys::steam_input::active_user()).is_err() {
+            self.log("[Warn] Steam 账号未核实，未覆盖断点进度");
+            return;
+        }
         let cp = checkpoint::Checkpoint {
+            steam_user: self.session_steam_user,
             module_id: self.session_module_id.clone(),
             matches_done: total,
             key_matches: total_key,
@@ -1313,6 +1378,200 @@ impl ConsoleApp {
                 self.checkpoint = Some(cp);
             }
             Err(e) => self.log(format!("[Warn] 断点存档写入失败：{e}")),
+        }
+    }
+
+    fn refresh_stud_ledger(&mut self) {
+        self.stud_ledger = bot_modules::stud::ledger::inspect_exe_dir(
+            &self.exe_dir,
+            bot_sys::steam_input::active_user(),
+            8,
+        );
+    }
+
+    fn reconcile_stud_ledger(
+        &mut self,
+        resolution: bot_modules::stud::ReconcileOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let rev = self.stud_ledger.as_ref().ok().map(|s| s.revision);
+        match bot_modules::stud::ledger::reconcile_all_in_exe_dir(
+            &self.exe_dir,
+            bot_sys::steam_input::active_user(),
+            rev,
+            resolution,
+            None,
+        ) {
+            Ok(n) => {
+                self.log(format!(
+                    "[Info] 已人工核对并解除 {n} 笔种马未决交易（{}）",
+                    resolution.label()
+                ));
+            }
+            Err(e) => {
+                self.log(format!("[Warn] 解除种马未核对交易失败：{e}"));
+            }
+        }
+        self.refresh_stud_ledger();
+        cx.notify();
+    }
+
+    fn quarantine_stud_ledger(&mut self, cx: &mut Context<Self>) {
+        match bot_modules::stud::ledger::quarantine_corrupted_in_exe_dir(&self.exe_dir) {
+            Ok(Some(path)) => {
+                self.log(format!(
+                    "[Info] 已隔离损坏的种马交易账本至 {}",
+                    path.display()
+                ));
+            }
+            Ok(None) => self.log("[Info] 未发现损坏的种马交易账本"),
+            Err(e) => self.log(format!("[Warn] 隔离种马交易账本失败：{e}")),
+        }
+        self.refresh_stud_ledger();
+        cx.notify();
+    }
+
+    fn render_stud_ledger_card(&self, cx: &Context<Self>) -> AnyElement {
+        match &self.stud_ledger {
+            Err(err) => v_flex()
+                .mt(px(10.))
+                .p(px(12.))
+                .gap(px(8.))
+                .rounded(px(ui::R_MD))
+                .border_1()
+                .border_color(ui::c(ui::DANGER))
+                .bg(ui::c(ui::BG_CARD))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::c(ui::DANGER))
+                        .child("种马交易记录异常，已停机保护"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(ui::c(ui::TEXT))
+                        .child(err.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(ui::clickable(
+                            ui::btn_sm_outline("已核对游戏内结果 · 隔离损坏账本"),
+                            "stud-ledger-quarantine",
+                            cx,
+                            |me, cx| me.quarantine_stud_ledger(cx),
+                        ))
+                        .child(ui::clickable(
+                            ui::btn_sm_outline("刷新账本"),
+                            "stud-ledger-refresh-err",
+                            cx,
+                            |me, cx| {
+                                me.refresh_stud_ledger();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .into_any_element(),
+            Ok(snap) if !snap.pending.is_empty() => {
+                let mut box_el = v_flex()
+                    .mt(px(10.))
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .rounded(px(ui::R_MD))
+                    .border_1()
+                    .border_color(ui::c(ui::WARN))
+                    .bg(ui::c(ui::BG_CARD))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::c(ui::WARN))
+                            .child(format!(
+                                "存在 {} 笔未核对交易（已禁止自动重复提交）",
+                                snap.pending.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(ui::c(ui::TEXT_MUTED))
+                            .child("异常退出前曾发出购买/培训确认，请先在游戏内确认是否已扣费或耗卡，再点下方按钮解除拦截："),
+                    );
+                for rec in snap.pending.iter().take(3) {
+                    box_el = box_el.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(ui::c(ui::TEXT))
+                            .child(format!(
+                                "• {} · {} · {}（{}）",
+                                rec.kind.label(),
+                                rec.detail,
+                                rec.receipt.label(),
+                                rec.id
+                            )),
+                    );
+                }
+                box_el
+                    .child(
+                        h_flex()
+                            .mt(px(4.))
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("游戏内已生效 · 解除拦截"),
+                                "stud-ledger-confirmed",
+                                cx,
+                                |me, cx| {
+                                    me.reconcile_stud_ledger(
+                                        bot_modules::stud::ReconcileOutcome::ConfirmedInGame,
+                                        cx,
+                                    )
+                                },
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("游戏内未生效 · 解除拦截"),
+                                "stud-ledger-not-exec",
+                                cx,
+                                |me, cx| {
+                                    me.reconcile_stud_ledger(
+                                        bot_modules::stud::ReconcileOutcome::NotExecutedInGame,
+                                        cx,
+                                    )
+                                },
+                            ))
+                            .child(ui::clickable(
+                                ui::btn_sm_outline("刷新"),
+                                "stud-ledger-refresh",
+                                cx,
+                                |me, cx| {
+                                    me.refresh_stud_ledger();
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            }
+            Ok(snap) => {
+                if let Some(last) = snap.recent.first() {
+                    let detail = last.outcome.as_deref().unwrap_or(&last.detail);
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(11.5))
+                        .text_color(ui::c(ui::TEXT_MUTED))
+                        .child(format!(
+                            "交易记录正常 · 最近：{} · {}（{}）",
+                            last.kind.label(),
+                            last.status.label(),
+                            detail
+                        ))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
         }
     }
 
@@ -1760,6 +2019,7 @@ impl ConsoleApp {
                 let _ = self.runtime.stop();
                 // 停止即中断：先把当前实际完成场次落盘，再收尾。
                 self.persist_checkpoint();
+                self.refresh_stud_ledger();
                 self.log("引擎已停止会话");
                 self.engine.shutdown();
             } else if msg.is_ev(ev::EXITED) {
@@ -1768,6 +2028,7 @@ impl ConsoleApp {
                 let reason = msg.Text.clone().unwrap_or_else(|| "未知原因".into());
                 let abnormal_report = self.engine.take_abnormal_stop();
                 let _ = self.runtime.stop();
+                self.refresh_stud_ledger();
                 self.log(format!("引擎退出：{reason}"));
                 self.engine.shutdown();
                 if reason.contains("游戏窗口已关闭") {
@@ -1868,13 +2129,15 @@ impl ConsoleApp {
         }
         let dir = self.exe_dir.clone();
         match cfg.save(&dir) {
-            Ok(()) => self.log("配置已保存"),
+            Ok(()) => {
+                self.log("配置已保存");
+                self.settings.update(cx, |s, cx| {
+                    s.dirty = false;
+                    cx.notify();
+                });
+            }
             Err(e) => self.log(format!("配置保存失败：{e}")),
         }
-        self.settings.update(cx, |s, cx| {
-            s.dirty = false;
-            cx.notify();
-        });
     }
 }
 
@@ -4572,6 +4835,10 @@ impl ConsoleApp {
             logger.flush();
         }
         let snapshot = self.feedback_snapshot(cx);
+        let trace = self.engine.trace.snapshot();
+        let previous = self.engine.previous_failure.as_ref()
+            .filter(|(at,_)|at.elapsed().as_secs()<3600)
+            .map(|(_,s)|s.clone());
         let progress_tx = self.diag_tx.clone();
         let done_tx = self.diag_tx.clone();
 
@@ -4582,7 +4849,8 @@ impl ConsoleApp {
                 &log_dir,
                 &version,
                 &note,
-                bot_sys::diag::Context { snapshot: &snapshot, include_frames },
+                bot_sys::diag::Context { snapshot: &snapshot, include_frames,
+                    trace: feedback::trace_bundle(&trace,previous.as_ref(),include_frames) },
                 |step| {
                     let _ = progress_tx.send(DiagMsg::Progress(step.to_string()));
                 },
@@ -4650,15 +4918,17 @@ impl ConsoleApp {
         text: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !text_fields::apply_public(&mut AppConfig::default(), key, text) {
-            return false;
-        }
-        self.settings.update(cx, |s, cx| {
-            text_fields::apply_public(&mut s.cfg, key, text);
-            s.dirty = true;
-            cx.notify();
+        let (valid, changed) = self.settings.update(cx, |s, cx| {
+            let res = s.apply_text_value(key, text);
+            if res.1 {
+                cx.notify();
+            }
+            res
         });
-        true
+        if changed {
+            cx.notify();
+        }
+        valid
     }
 
     /// 纯 UI 文本（没有配置字段的那些框）。
@@ -5209,7 +5479,8 @@ pub fn default_on(key: &str) -> bool {
                         cx,
                     ))
                     .child(div().h(px(6.0)).flex_shrink_0())
-                    .child(tip_plain("只买 0GP 的种马；买入后逐个练技巧，练满就换下一个。"));
+                    .child(tip_plain("只买 0GP 的种马；买入后逐个练技巧，练满就换下一个。"))
+                    .child(self.render_stud_ledger_card(cx));
             }
             bot_core::catalog::ids::CN_WEEKLY => {
                 body = body
@@ -6527,6 +6798,7 @@ impl Render for ConsoleApp {
         if std::mem::take(&mut self.runs.clear_search_input) {
             self.texts.set("Search", "", window, cx);
         }
+        self.flush_settings_text_sync(window, cx);
         if std::mem::take(&mut self.runs.blur_search) && self.search_input_focused(window, cx) {
             window.blur(cx);
         }
@@ -6590,6 +6862,9 @@ impl Render for ConsoleApp {
                         preview_rect: &self.dwm_rect,
                         preview_hwnd: &self.self_hwnd,
                         dwm_active: self.dwm_active,
+                        step_label: if self.runtime.snapshot().state == RunState::Running {
+                            self.engine.trace.status()
+                        } else { String::new() },
                         screen_label: self.last_screen_label(),
                         state_label: self.runtime.snapshot().state.label(),
                         module_name: catalog::find(&self.session_module_id).unwrap_or_else(|| self.selected()).name,

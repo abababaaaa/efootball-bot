@@ -76,6 +76,7 @@ pub struct RightPanelData<'a> {
     /// 接管时画面由 DWM 直接合成在窗口表面之上，**不能再贴帧流图** ——
     /// 两者叠在一起会出现「缩略图上盖一张旧截图」，看起来像画面撕裂。
     pub dwm_active: bool,
+    pub step_label: String,
     pub screen_label: &'a str,
     pub state_label: &'a str,
     pub module_name: &'a str,
@@ -106,6 +107,24 @@ pub fn render(data: RightPanelData<'_>, cx: &Context<ConsoleApp>) -> impl IntoEl
         .border_l_1()
         .border_color(ui::c(ui::BORDER_LINE))
         .child(render_preview(&data, cx))
+        .when(!data.step_label.is_empty(), |panel| {
+            let warn = data.step_label.contains("等待")
+                || data.step_label.contains("未能")
+                || data.step_label.contains("失败")
+                || data.step_label.contains("全黑")
+                || data.step_label.contains("无进展")
+                || data.step_label.contains("卡顿");
+            panel.child(
+                div()
+                    .mx(px(16.))
+                    .mt(px(6.))
+                    .min_w_0()
+                    .text_color(ui::c(if warn { ui::WARN } else { ui::TEXT }))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .child(format!("当前步骤 · {}", data.step_label)),
+            )
+        })
         .child(render_stats(&data))
         .child(render_logs(
             data.logs,

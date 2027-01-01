@@ -3,20 +3,23 @@ use crate::gamepath::INTL_STEAM_APP_ID;
 
 pub const OVERRIDE_NOTICE: &str = "[手柄冲突] 当前 Steam 账号为 eFootball 开启了 Steam 输入覆盖（UseSteamControllerConfig=2）。如按键无响应，请在 Steam 库 → eFootball → 属性 → 控制器选择「禁用 Steam 输入」，完全退出并重启游戏。";
 
+/// Only use Steam's active process. A remembered account may not be logged in.
+#[cfg(windows)]
+pub fn active_user() -> Option<u32> {
+    windows_registry::CURRENT_USER.open(r"Software\Valve\Steam\ActiveProcess")
+        .ok()?.get_u32("ActiveUser").ok().filter(|&id| id != 0)
+}
+
+#[cfg(not(windows))]
+pub fn active_user() -> Option<u32> { None }
+
 /// None 表示无法判断，不能用其他账号或全局控制器记录代替。
 #[cfg(windows)]
 pub fn active_override() -> Option<bool> {
     let steam = windows_registry::CURRENT_USER
         .open(r"Software\Valve\Steam")
         .ok()?;
-    let user = steam
-        .open("ActiveProcess")
-        .ok()?
-        .get_u32("ActiveUser")
-        .ok()?;
-    if user == 0 {
-        return None;
-    }
+    let user = active_user()?;
     let file = std::path::PathBuf::from(steam.get_string("SteamPath").ok()?)
         .join("userdata")
         .join(user.to_string())

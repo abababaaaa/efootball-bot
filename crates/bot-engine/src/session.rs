@@ -480,6 +480,8 @@ impl Session {
         }
     }
 
+    pub(crate) fn no_progress_since(&self) -> u64 { self.last_change_ms }
+
     /// 页内发生真实进展（如物品列表滚到新行、面板文字签名变化）时刷新无进度计时。
     ///
     /// 注意：只刷新 `last_change_ms`（无进度超时基准），不刷新 `page_entered_ms`

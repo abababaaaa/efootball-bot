@@ -90,14 +90,22 @@ pub fn collect(
         Context {
             snapshot: "",
             include_frames: DEFAULT_INCLUDE_FRAMES,
+            trace: Default::default(),
         },
         progress,
     )
 }
 
+#[derive(Default)]
+pub struct TraceBundle {
+    pub timeline: serde_json::Value,
+    pub frames: Vec<(serde_json::Value, Vec<u8>)>,
+}
+
 pub struct Context<'a> {
     pub snapshot: &'a str,
     pub include_frames: bool,
+    pub trace: TraceBundle,
 }
 
 pub fn collect_with_context(
@@ -140,7 +148,7 @@ pub fn collect_with_context(
     }
 
     progress("保存运行现场与最近日志…");
-    let index = snapshot_files(exe_dir, data_dir, log_dir, &dir, ctx.include_frames, &mut warnings);
+    let index = snapshot_files(exe_dir, data_dir, log_dir, &dir, ctx.include_frames, ctx.trace, &mut warnings);
     let summary = format!("Ebot-r {version} · {}\n问题描述：{}\n\n{}\n{}\n", human_stamp(), user_note.trim(), ctx.snapshot, index);
     std::fs::write(dir.join("summary.txt"), summary).map_err(|e| format!("写摘要失败：{e}"))?;
 
@@ -451,6 +459,7 @@ fn redact(value: &mut serde_json::Value) {
                     "api_key",
                     "url",
                     "authorization",
+                    "steam_user",
                 ]
                 .iter()
                 .any(|key| name.contains(key))
@@ -471,6 +480,7 @@ fn snapshot_files(
     logs: &Path,
     dest: &Path,
     images: bool,
+    trace: TraceBundle,
     warnings: &mut Vec<String>,
 ) -> String {
     use std::fmt::Write as _;
@@ -545,19 +555,59 @@ fn snapshot_files(
             p.metadata().map_or(0, |m| m.len())
         );
     }
+    if !trace.timeline.is_null() {
+        if let Err(e) = std::fs::write(dest.join("timeline.json"), trace.timeline.to_string()) {
+            warnings.push(format!("操作时间线写入失败：{e}"));
+        } else {
+            let cur = trace.timeline.get("current").unwrap_or(&trace.timeline);
+            let count = cur
+                .get("events")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            let fault_label = cur
+                .get("fault_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("无");
+            let has_prev = trace
+                .timeline
+                .get("previous_failure")
+                .is_some_and(|v| !v.is_null());
+            let _ = writeln!(
+                index,
+                "操作时间线 timeline.json（事件 {count} 条，故障分类：{fault_label}，上次失败记录：{}）",
+                if has_prev { "已附带" } else { "无" }
+            );
+        }
+    }
     if !images {
         index.push_str("未勾选截图\n");
         return index;
     }
+    let mut manifest=Vec::new();
     let mut remaining = 4 * MIB;
+    // 先给本次操作对应的图片留出空间，保留至少一半预算给原始故障图。
+    for (i,(meta,png)) in trace.frames.into_iter().enumerate() {
+        if png.is_empty() || png.len() > remaining.saturating_sub(2*MIB) { continue; }
+        let rel=format!("frames/trace/{i}.png");
+        if let Err(e)=std::fs::create_dir_all(dest.join("frames/trace"))
+            .and_then(|_|std::fs::write(dest.join(&rel), &png)) {
+            warnings.push(format!("操作帧写入失败：{e}"));
+            continue;
+        }
+        remaining-=png.len();
+        manifest.push(serde_json::json!({"file":rel,"observation":meta}));
+        let _=writeln!(index,"{rel} {} bytes",png.len());
+    }
     let mut seen = std::collections::HashSet::new();
     for (src, label) in [
+        (exe.join("trainingframes"), "faults"),
         (data.join("abnormal-stops"), "abnormal-stops"),
         (exe.join("suspicious"), "suspicious"),
         (data.join("dump"), "dump"),
     ] {
         let mut saved = 0;
-        for path in recent(&src, &["png", "jpg", "jpeg"]).into_iter().take(12) {
+        for path in recent(&src, &["png", "jpg", "jpeg"]).into_iter()
+            .filter(|p| label != "faults" || fault_frame(p)).take(12) {
             use sha2::Digest;
             use std::io::Read;
             if saved == 2 || remaining == 0 {
@@ -593,6 +643,7 @@ fn snapshot_files(
                 continue;
             }
             remaining -= bytes.len();
+            manifest.push(serde_json::json!({"file":rel.to_string_lossy().replace('\\',"/"),"source":label}));
             seen.insert(hash);
             saved += 1;
             let _ = writeln!(index, "{} {} bytes", rel.display(), bytes.len());
@@ -603,7 +654,19 @@ fn snapshot_files(
         }
         let _ = writeln!(index, "{label} 附带 {saved} 张");
     }
+    if let Err(e)=std::fs::write(dest.join("evidence.json"),serde_json::Value::Array(manifest).to_string()) {
+        warnings.push(format!("截图索引写入失败：{e}"));
+    }
     index
+}
+
+fn fault_frame(path: &Path) -> bool {
+    let Some((time,tag))=path.file_stem().and_then(|s|s.to_str()).and_then(|s|s.split_once('_')) else {return false};
+    time.len()==6 && time.bytes().all(|b|b.is_ascii_digit()) && matches!(tag,
+        "challenge-missing"|"challenge-focus"|"challenge-occluded"|"challenge-conflict"|
+        "challenge-wrong-landing"|"perception-timeout"|"loop-recover"|"loop-halt"|
+        "nav-unstable"|"nav-loop"|"nav-review"|"nav-stall"|"input-stall"|"event-nav"|
+        "home_guide_stuck"|"exp-check")
 }
 
 fn zip_dir(dir: &Path, zip_path: &Path) -> Result<PathBuf, String> {
@@ -859,12 +922,23 @@ mod tests {
         for name in ["a.png", "b.png"] {
             std::fs::write(frames.join(name), b"img").unwrap();
         }
+        let samples = root.join("trainingframes/20270101");
+        std::fs::create_dir_all(&samples).unwrap();
+        std::fs::write(samples.join("133455_challenge-missing.png"),b"fault").unwrap();
+        std::fs::write(samples.join("133455_challenge-missing.txt"),b"reason=test").unwrap();
+        std::fs::write(samples.join("133456_train_main_menu.png"),b"private").unwrap();
         for include in [false, true] {
             let dst = root.join(include.to_string());
             let mut warnings = vec![];
-            let index = snapshot_files(&root, &data, &logs, &dst, include, &mut warnings);
+            let trace=TraceBundle { timeline:serde_json::json!({"session":1}),
+                frames:vec![(serde_json::json!({"frame":3}),b"trace".to_vec())]};
+            let index = snapshot_files(&root, &data, &logs, &dst, include, trace, &mut warnings);
+            assert!(dst.join("timeline.json").exists());
+            assert_eq!(dst.join("evidence.json").exists(),include);
+            assert_eq!(dst.join("frames/faults/20270101/133455_challenge-missing.txt").exists(),include);
+            assert!(!index.contains("train_main_menu"));
             assert!(warnings.is_empty());
-            assert_eq!(index.matches(".png").count(), usize::from(include));
+            assert_eq!(index.matches(".png").count(), 3*usize::from(include));
             assert_eq!(dst.join("frames").exists(), include);
             assert!(!dst.join("app_data/other.json").exists());
             let cfg = std::fs::read_to_string(dst.join("app_data/config.json")).unwrap();

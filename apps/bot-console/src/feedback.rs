@@ -268,3 +268,104 @@ impl Render for FeedbackWindow {
             )
     }
 }
+
+/// 将引擎追踪快照与 1 小时内上一次失败快照编码为诊断包结构化载荷。
+///
+/// 关闭截图时不编码任何图像，确保反馈包零图像残留。
+pub(super) fn trace_bundle(
+    current: &bot_engine::trace::Snapshot,
+    previous_failure: Option<&bot_engine::trace::Snapshot>,
+    include_frames: bool,
+) -> bot_sys::diag::TraceBundle {
+    let timeline = serde_json::json!({
+        "schema": "ebot-trace-v1",
+        "current": current,
+        "previous_failure": previous_failure,
+    });
+    let mut frames = Vec::new();
+    if include_frames {
+        fn push_images(
+            frames: &mut Vec<(serde_json::Value, Vec<u8>)>,
+            source: &str,
+            snap: &bot_engine::trace::Snapshot,
+            limit: usize,
+        ) {
+            for img in snap.images.iter().rev().take(limit).rev() {
+                if let Some(png) = encode_bgra_as_rgb_png(&img.pixels, img.width, img.height) {
+                    frames.push((
+                        serde_json::json!({
+                            "source": source,
+                            "frame": img.frame,
+                            "captured_ms": img.captured_ms,
+                            "width": img.width,
+                            "height": img.height,
+                        }),
+                        png,
+                    ));
+                }
+            }
+        }
+        push_images(&mut frames, "current", current, 4);
+        if frames.len() < 4 {
+            if let Some(prev) = previous_failure {
+                let left = 4 - frames.len();
+                push_images(&mut frames, "previous_failure", prev, left);
+            }
+        }
+    }
+    bot_sys::diag::TraceBundle { timeline, frames }
+}
+
+fn encode_bgra_as_rgb_png(bgra: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in bgra.chunks_exact(4) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&rgb).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn trace_bundle_respects_include_frames_and_encodes_valid_png() {
+        let mut snap = bot_engine::trace::Snapshot::default();
+        snap.fault = Some("测试异常".into());
+        snap.images.push_back(bot_engine::trace::Image {
+            frame: 7,
+            captured_ms: 1234,
+            width: 2,
+            height: 2,
+            pixels: Arc::new(vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255]),
+        });
+
+        let without = trace_bundle(&snap, None, false);
+        assert!(without.frames.is_empty());
+        assert_eq!(without.timeline["schema"], "ebot-trace-v1");
+
+        let with = trace_bundle(&snap, None, true);
+        assert_eq!(with.frames.len(), 1);
+        assert_eq!(with.frames[0].0["frame"], 7);
+        assert!(with.frames[0].1.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+}

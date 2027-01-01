@@ -959,6 +959,63 @@ mod tests {
     }
 
     #[test]
+    fn multi_hop_deltas_match_each_of_last_three_versions_independently() {
+        let opts = CheckOptions::default();
+        let manifest = Manifest {
+            version: "8.8.0".into(),
+            size: 70_000_000,
+            file: Some("Ebot-r-8.8.0.exe".into()),
+            sha256: Some("9".repeat(64)),
+            prerelease: Some(false),
+            deltas: vec![
+                DeltaEntry {
+                    from_version: "8.7.2".into(),
+                    from_sha256: Some("2".repeat(64)),
+                    file: "Ebot-r-8.7.2-to-8.8.0.ebdp".into(),
+                    size: 12_000_000,
+                    sha256: Some("a".repeat(64)),
+                },
+                DeltaEntry {
+                    from_version: "8.7.3".into(),
+                    from_sha256: Some("3".repeat(64)),
+                    file: "Ebot-r-8.7.3-to-8.8.0.ebdp".into(),
+                    size: 1_800_000,
+                    sha256: Some("b".repeat(64)),
+                },
+                DeltaEntry {
+                    from_version: "8.7.4".into(),
+                    from_sha256: Some("4".repeat(64)),
+                    file: "Ebot-r-8.7.4-to-8.8.0.ebdp".into(),
+                    size: 1_500_000,
+                    sha256: Some("c".repeat(64)),
+                },
+            ],
+            ..Manifest::default()
+        };
+        for (cur, want_file, want_from_sha) in [
+            ("8.7.2", "Ebot-r-8.7.2-to-8.8.0.ebdp", "2".repeat(64)),
+            ("8.7.3", "Ebot-r-8.7.3-to-8.8.0.ebdp", "3".repeat(64)),
+            ("8.7.4", "Ebot-r-8.7.4-to-8.8.0.ebdp", "4".repeat(64)),
+        ] {
+            let PrimaryOutcome::Resolved(Check::Available(info)) =
+                resolve_manifest(&opts, cur, manifest.clone(), Some("8.8.0"))
+            else {
+                panic!("version {cur} should see update");
+            };
+            assert!(!info.delta_urls.is_empty());
+            assert!(info.delta_urls[0].ends_with(want_file));
+            assert_eq!(info.delta_from_sha256.as_deref(), Some(want_from_sha.as_str()));
+        }
+        // 超过 3 个旧版本应优雅回落整包，不报错也不误选其他版本补丁
+        let PrimaryOutcome::Resolved(Check::Available(old_info)) =
+            resolve_manifest(&opts, "8.6.9", manifest, Some("8.8.0"))
+        else {
+            panic!("8.6.9 should still receive full update");
+        };
+        assert!(old_info.delta_urls.is_empty());
+    }
+
+    #[test]
     fn rust_channel_asset_filter_blocks_csharp_binary() {
         assert!(is_rust_channel_asset("PitchConsole.exe"));
         assert!(is_rust_channel_asset("PitchConsole-v7.5.5.zip"));

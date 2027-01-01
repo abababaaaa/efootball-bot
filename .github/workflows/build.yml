@@ -26,7 +26,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test -p bot-sys -p bot-vision -p bot-engine -p bot-modules
+        run: cargo test --workspace
 
       - name: Build Release
         run: cargo build -p bot-console --profile release
@@ -37,6 +37,13 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item -Force target\release\bot-console.exe dist\Ebot-r.exe
           Get-Item dist\Ebot-r.exe | Select-Object FullName, Length
+
+      - name: Headless Selftest Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\dist\Ebot-r.exe --selftest-all | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dist\Ebot-r.exe --selftest-all failed ($LASTEXITCODE)" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -95,7 +102,7 @@ jobs:
           draft: false
           prerelease: ${{ steps.meta.outputs.prerelease }}
 
-      - name: Build delta patch from previous Rust release
+      - name: Build delta patches from last 3 Rust releases
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -103,31 +110,44 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $cur = $env:GITHUB_REF_NAME.TrimStart('v')
-          $prevTag = $null
+          $prevTags = @()
           try {
             $pre = '${{ steps.meta.outputs.prerelease }}' -eq 'true'
             $rels = gh release list --limit 20 --exclude-drafts --json tagName,isPrerelease | ConvertFrom-Json
-            $prevTag = ($rels | Where-Object {
+            $prevTags = @($rels | Where-Object {
               $_.tagName -ne $env:GITHUB_REF_NAME -and ($pre -or !$_.isPrerelease)
-            } | Select-Object -First 1).tagName
+            } | Select-Object -First 3 | ForEach-Object { $_.tagName })
           } catch { Write-Host "list releases failed: $_" }
-          if (-not $prevTag) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
-          $prev = $prevTag.TrimStart('v')
+          if ($prevTags.Count -eq 0) { Write-Host '没有上一个 Release，跳过差量补丁'; exit 0 }
           New-Item -ItemType Directory -Force prev | Out-Null
-          try {
-            gh release download $prevTag --pattern "Ebot-r.exe" --dir prev --clobber
-          } catch {
-            Write-Host "下载上一版 $prevTag 失败：$_"
+          $fromShas = [ordered]@{}
+          foreach ($prevTag in $prevTags) {
+            $prev = $prevTag.TrimStart('v')
+            $dir = Join-Path 'prev' $prev
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            try {
+              gh release download $prevTag --pattern "Ebot-r.exe" --dir $dir --clobber
+            } catch {
+              Write-Host "下载旧版 $prevTag 失败：$_"
+              continue
+            }
+            $oldExe = Join-Path $dir 'Ebot-r.exe'
+            if (-not (Test-Path $oldExe)) {
+              Write-Host "旧版 $prevTag 没有 Ebot-r.exe 资产，跳过"
+              continue
+            }
+            $fromShas[$prev] = (Get-FileHash -Algorithm SHA256 $oldExe).Hash.ToLower()
+            $name = "Ebot-r-$prev-to-$cur.ebdp"
+            try {
+              ./tools/make-delta.ps1 -OldExe $oldExe -NewExe '.\release-artifact\Ebot-r.exe' `
+                -FromVersion $prev -ToVersion $cur -OutDir 'release-artifact' -PatchOnly
+              gh release upload $env:GITHUB_REF_NAME "release-artifact/$name" --clobber
+              Write-Host "delta patch uploaded: $name"
+            } catch {
+              Write-Host "生成或上传差量补丁 $name 失败：$_"
+            }
           }
-          if (-not (Test-Path 'prev/Ebot-r.exe')) {
-            Write-Host "上一版 $prevTag 没有 Ebot-r.exe 资产，跳过差量补丁"
-            exit 0
-          }
-          $name = "Ebot-r-$prev-to-$cur.ebdp"
-          ./tools/make-delta.ps1 -OldExe 'prev\Ebot-r.exe' -NewExe '.\release-artifact\Ebot-r.exe' `
-            -FromVersion $prev -ToVersion $cur -OutDir 'release-artifact' -PatchOnly
-          gh release upload $env:GITHUB_REF_NAME "release-artifact/$name" --clobber
-          Write-Host "delta patch uploaded: $name"
+          $fromShas | ConvertTo-Json -Compress | Set-Content -Path 'prev/from-shas.json' -Encoding utf8NoBOM
 
       - name: Append SHA256 to release notes
         env:
@@ -159,17 +179,26 @@ jobs:
           $size = (Get-Item $exe).Length
           $file = "Ebot-r-$ver.exe"
           $deltas = @()
-          $prevSha = if (Test-Path 'prev/Ebot-r.exe') { (Get-FileHash -Algorithm SHA256 'prev/Ebot-r.exe').Hash.ToLower() } else { $null }
-          foreach ($p in (Get-ChildItem 'release-artifact/Ebot-r-*.ebdp' -ErrorAction SilentlyContinue)) {
+          $fromShas = @{}
+          if (Test-Path 'prev/from-shas.json') {
+            $rawShas = Get-Content -Raw 'prev/from-shas.json' | ConvertFrom-Json
+            foreach ($prop in $rawShas.PSObject.Properties) {
+              $fromShas[$prop.Name] = [string]$prop.Value
+            }
+          }
+          foreach ($p in (Get-ChildItem 'release-artifact/Ebot-r-*.ebdp' -ErrorAction SilentlyContinue | Sort-Object Name)) {
             # R2 和 GitHub 使用相同差量文件名。
             if ($p.Name -match '^Ebot-r-(.+)-to-.+\.ebdp$') {
+              $fromVer = $Matches[1]
               $entry = [ordered]@{
-                fromVersion = $Matches[1]
+                fromVersion = $fromVer
                 file        = $p.Name
                 sha256      = (Get-FileHash -Algorithm SHA256 $p.FullName).Hash.ToLower()
                 size        = $p.Length
               }
-              if ($prevSha) { $entry.fromSha256 = $prevSha }
+              if ($fromShas.ContainsKey($fromVer) -and $fromShas[$fromVer]) {
+                $entry.fromSha256 = $fromShas[$fromVer]
+              }
               $deltas += $entry
             }
           }

@@ -73,6 +73,8 @@ impl HostState {
 
 /// 引擎线程的控制句柄。
 pub struct LocalEngine {
+    pub trace: bot_engine::trace::Trace,
+    pub previous_failure: Option<(std::time::Instant, bot_engine::trace::Snapshot)>,
     state: HostState,
     tx_cmd: Option<Sender<Msg>>,
     rx_evt: Receiver<Msg>,
@@ -96,6 +98,8 @@ impl LocalEngine {
     pub fn new() -> Self {
         let (tx_evt, rx_evt) = channel();
         Self {
+            trace: Default::default(),
+            previous_failure: None,
             state: HostState::Idle,
             tx_cmd: None,
             rx_evt,
@@ -148,6 +152,12 @@ impl LocalEngine {
         // 上轮已 join。隔离其尾部的 STOPPED / STATS，避免污染新会话。
         (self.tx_evt, self.rx_evt) = channel();
         self.state = HostState::Launching;
+        let previous = self.trace.snapshot();
+        if previous.fault.is_some() {
+            self.previous_failure = Some((std::time::Instant::now(), previous));
+        }
+        self.trace = Default::default();
+        let trace = self.trace.clone();
 
         let (tx_cmd, rx_cmd) = channel::<Msg>();
         let tx_evt = self.tx_evt.clone();
@@ -365,6 +375,7 @@ impl LocalEngine {
                 };
 
                 let mut engine = Engine::new(boxed, engine_cfg);
+                engine.trace = trace;
 
                 // 后台停靠：把游戏窗口移出屏幕（挂机时窗口不该占着别人的屏幕）。
                 //
@@ -425,7 +436,7 @@ impl LocalEngine {
         // 这是「引擎不认识具体场景」的落点：这里只出现 `bot_modules::create`
         // 和适配器，具体的 MyLeague/WeeklyEvent/Ladder/Stud 全在 bot-modules 里，
         // 引擎侧一个类型都看不到。
-        match bot_modules::create(&module_id) {
+        match crate::brain_adapter::create_runtime_scenario(&module_id, &data_dir_for_cleanup) {
             Some(scenario) => {
                 let brain = crate::brain_adapter::BrainAdapter::new(
                     scenario,
@@ -451,8 +462,9 @@ impl LocalEngine {
         // 在这里注入。使用本次启动快照，防止从磁盘重新读回已被队列覆盖的接力设置。
         {
             let factory_cfg = io.module_config.clone();
+            let factory_data_dir = data_dir_for_cleanup.clone();
             engine.set_brain_factory(Box::new(move |id: &str| {
-                bot_modules::create(id).map(|scenario| {
+                crate::brain_adapter::create_runtime_scenario(id, &factory_data_dir).map(|scenario| {
                     Box::new(crate::brain_adapter::BrainAdapter::new(
                         scenario,
                         factory_cfg.clone(),

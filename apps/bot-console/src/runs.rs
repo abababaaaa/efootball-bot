@@ -65,6 +65,8 @@ pub(super) fn choices(region: ServerRegion) -> [&'static str; 3] {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Book {
+    #[serde(default)]
+    pub steam_user: Option<u32>,
     pub records: Vec<Record>,
     pub plan: Vec<String>,
     pub cursor: usize,
@@ -301,6 +303,9 @@ impl ConsoleApp {
                 return;
             }
         } else {
+            b.steam_user = if plan_region == ServerRegion::Intl {
+                bot_sys::steam_input::active_user()
+            } else { None };
             b.cursor = 0;
             b.saved = 0;
         }

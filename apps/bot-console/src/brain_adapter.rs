@@ -157,6 +157,29 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
     mc
 }
 
+/// 生产运行期按模块 id 构造场景；国际服种马购买/培训自动注入本地持久交易账本。
+///
+/// 离线单测、`--selftest`、`--smoke` 直接走 `bot_modules::create`，不触碰真实 `data-beta`。
+pub fn create_runtime_scenario(
+    module_id: &str,
+    data_dir: &std::path::Path,
+) -> Option<Box<dyn Scenario>> {
+    use bot_core::catalog::ids;
+    match module_id {
+        ids::INTL_STUD_BUY | ids::INTL_STUD_TRAIN => {
+            let training = module_id == ids::INTL_STUD_TRAIN;
+            let ledger = bot_modules::stud::StudLedger::with_user_provider(
+                bot_modules::stud::StudLedger::path_in_data_dir(data_dir),
+                std::sync::Arc::new(bot_sys::steam_input::active_user),
+            );
+            Some(Box::new(
+                bot_modules::stud::Stud::for_mode(training).with_ledger(ledger),
+            ))
+        }
+        _ => bot_modules::create(module_id),
+    }
+}
+
 /// 模块状态机适配器。
 pub struct BrainAdapter {
     inner: Box<dyn Scenario>,
