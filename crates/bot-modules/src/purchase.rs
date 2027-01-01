@@ -59,6 +59,37 @@ const fn frames(ms: u32) -> u32 {
     ms.div_ceil(POLL_MS)
 }
 
+/// 只核验购买框正文。通用积分确认框可能不重复列出已在高亮行核实的倍率。
+fn check_exp_dialog(ocr: &OcrResult, want: u32) -> Result<Option<u32>, String> {
+    let body = OcrResult {
+        words: ocr.words.iter()
+            .filter(|w| (0.25..=0.75).contains(&w.x) && (0.15..=0.85).contains(&w.y))
+            .cloned()
+            .collect(),
+        ..Default::default()
+    };
+    let lines = body.lines();
+    let title = lines.iter().position(|l| l.text.contains("使用物品") || l.text.contains("消耗我的联赛积分"));
+    let cancel = lines.iter().position(|l| l.text.contains("取消"));
+    let mut found = None;
+    for line in lines.iter().take(cancel.unwrap_or(lines.len())).skip(title.unwrap_or(0)) {
+        let text = line.text.replace("經驗", "经验");
+        for suffix in text.split("经验").skip(1) {
+            let Some(n) = items::exp_multiplier(suffix) else {
+                return Err("购买弹窗有经验字样但倍率不清".into());
+            };
+            if n != want {
+                return Err(format!("购买弹窗倍率 {n}x 与目标 {want}x 不符"));
+            }
+            found = Some(n);
+        }
+    }
+    if found.is_none() && !matches!((title, cancel), (Some(t), Some(c)) if t < c) {
+        return Err("购买弹窗未读到经验倍率或完整确认提示".into());
+    }
+    Ok(found)
+}
+
 /// 在我的联赛主页定位「兑换积分」按钮（含行合并词，限定在页面主卡片区域，避免顶栏/底栏误点）。
 fn find_exchange_points_word(ocr: &OcrResult) -> Option<(f64, f64)> {
     let mut best: Option<bot_vision::OcrWord> = None;
@@ -461,23 +492,31 @@ impl ItemPurchase {
                     Screen::PurchaseDialog | Screen::PaymentConfirmDialog | Screen::HasConfirm
                 ) || ocr.joined_contains("取消"));
             let retry = queued == Some(ActionKind::Confirm);
-            if (dialog && self.cooldown == 0) || retry || (dialog && self.pending_exp.is_some()) {
+            // 弹窗淡入期间背景列表仍可见，等购买键的冷却结束再核验。重发列表确认键仍需即时复核。
+            if (dialog && self.cooldown == 0) || retry {
                 let idx = self.pending_exp.or_else(|| self.next_target().map(|(i, _)| i));
                 if let Some(i) = idx.filter(|&i| self.targets[i].kind == items::ItemKind::ExpBoost) {
                     let want = items::exp_digit(&self.targets[i].level);
                     let replacing = dialog && self.pending_exp.is_some()
                         && bot_vision::popup::is_replace_dialog(ocr);
-                    let actual = if replacing {
+                    let checked = if replacing {
                         // 覆盖提示里的「目前」「使用中」和背景列表均不能代表新买的倍率。
                         // 若正文明确列出新档位，仍然要校验。
-                        ocr.lines().iter().find_map(|line| {
+                        Ok(ocr.lines().iter().find_map(|line| {
                             let s = &line.text;
                             ["替换为", "覆盖为", "购买"].iter()
                                 .find_map(|key| s.split_once(key).and_then(|(_, new)| items::exp_multiplier(new)))
-                        })
+                        }))
+                    } else if dialog && self.pending_exp.is_some()
+                        && (screen == Screen::PurchaseDialog
+                            || ocr.joined_contains_any(&["使用物品", "消耗我的联赛积分"]))
+                    {
+                        // 购买框可能被归为通用确认框。仅有 OK 的结果提示仍交给上层。
+                        check_exp_dialog(ocr, want)
                     } else {
-                        detect_focused_item_text(frame, ocr)
+                        Ok(detect_focused_item_text(frame, ocr)
                             .as_deref()
+                            .filter(|text| dialog || text.contains("经验"))
                             .and_then(items::exp_multiplier)
                             .or_else(|| {
                                 if !dialog {
@@ -487,9 +526,15 @@ impl ItemPurchase {
                                 let mut digits = lines.iter().filter_map(|l| items::exp_multiplier(&l.text));
                                 let first = digits.next()?;
                                 digits.all(|n| n == first).then_some(first)
-                            })
+                            }))
                     };
-                    if actual.is_some_and(|n| n != want) || (retry && !dialog && actual.is_none()) {
+                    let rejection = match checked {
+                        Err(reason) => Some(reason),
+                        Ok(Some(n)) if n != want => Some(format!("经验倍率 {n}x 与目标 {want}x 不符")),
+                        Ok(None) if retry && !dialog => Some("重发购买键前无法确认高亮行".into()),
+                        _ => None,
+                    };
+                    if let Some(reason) = rejection {
                         self.queue.clear();
                         queued = None;
                         self.cooldown = 0;
@@ -497,6 +542,8 @@ impl ItemPurchase {
                             self.bought.retain(|&j| j != i);
                         }
                         if dialog {
+                            self.warn(format!("{reason}，取消购买"));
+                            self.effects.push(SideEffect::Capture { tag: "exp-dialog-back".into(), reason });
                             return Some(self.begin_one(ActionKind::Back, 900));
                         }
                         // 重试时焦点已变，重新进入逐行扫描。
@@ -1449,6 +1496,79 @@ mod tests {
         let wrong = ocr(vec![word("是否覆盖目前的物品？", 0.5, 0.35),
             word("替换为经验值:2x", 0.5, 0.4), word("取消", 0.5, 0.7)]);
         assert_eq!(b.step(Screen::PurchaseDialog, &wrong, None), Some(StepOutcome::Act(ActionKind::Back)));
+    }
+
+    #[test]
+    fn deferred_confirm_never_buys_a_non_exp_row_with_the_same_multiplier() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        let mut pixels = vec![0u8; 300 * 300 * 4];
+        pixels[51 * 3600..59 * 3600].fill(255);
+        let frame = Some((pixels.as_slice(), 300, 300));
+        let target = items_page(&[("经验值:3x", 0.4), ("经验值:4x", 0.55)]);
+        assert_eq!(b.step(Screen::ItemList, &target, frame), Some(StepOutcome::Act(ActionKind::Confirm)));
+        b.on_action_receipt(ActionKind::Confirm, bot_engine::ActionReceipt::Deferred);
+        let other = items_page(&[("盘球 4x", 0.55), ("经验值:3x", 0.4)]);
+        assert_ne!(b.step(Screen::ItemList, &other, frame), Some(StepOutcome::Act(ActionKind::Confirm)));
+        assert!(b.bought.is_empty());
+    }
+
+    #[test]
+    fn exp_dialog_waits_for_animation_and_ignores_background_tiers() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.pending_exp = Some(0);
+        b.bought.push(0);
+        b.cooldown = frames(2500);
+        let early = ocr(vec![word("经验值:3x", 0.5, 0.4), word("取消", 0.5, 0.7)]);
+        for _ in 0..frames(2500) {
+            assert_eq!(b.step(Screen::PurchaseDialog, &early, None), Some(StepOutcome::Wait));
+        }
+        let dialog = ocr(vec![
+            word("使用物品", 0.5, 0.3),
+            word("经验值:3x", 0.45, 0.22),
+            word("经验值:3x", 0.12, 0.4),
+            word("按X 3", 0.32, 0.4),
+            word("经验值:", 0.46, 0.4),
+            word("4x", 0.57, 0.4),
+            word("取消", 0.5, 0.7),
+        ]);
+        assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), None);
+        assert_eq!(b.pending_exp, Some(0));
+        assert_eq!(b.bought, vec![0]);
+    }
+
+    #[test]
+    fn purchase_prompt_misclassified_as_confirm_still_checks_the_body() {
+        for screen in [Screen::HasConfirm, Screen::PaymentConfirmDialog] {
+            let mut b = buyer_exp4x();
+            b.phase = PurchasePhase::Buying;
+            b.pending_exp = Some(0);
+            b.bought.push(0);
+            let mut prompt = ocr(vec![
+                word("使用物品", 0.5, 0.3),
+                word("按X 3", 0.5, 0.5),
+                word("取消", 0.5, 0.7),
+            ]);
+            assert_eq!(b.step(screen, &prompt, None), None);
+            prompt.words[1].text = "按X 4 经验值:3x".into();
+            assert_eq!(b.step(screen, &prompt, None), Some(StepOutcome::Act(ActionKind::Back)));
+            assert!(b.pending_exp.is_none() && b.bought.is_empty());
+            assert!(b.effects.iter().any(|e| matches!(e, SideEffect::Capture { tag, .. } if tag == "exp-dialog-back")));
+        }
+    }
+
+    #[test]
+    fn exp_dialog_requires_readable_tier_or_complete_generic_prompt() {
+        let generic = ocr(vec![word("使用物品", 0.5, 0.3), word("取消", 0.5, 0.7)]);
+        assert_eq!(check_exp_dialog(&generic, 4), Ok(None));
+        assert!(check_exp_dialog(&OcrResult::default(), 4).is_err());
+        for text in ["经验值:?", "按X 4 经验值:3x", "经验值:4x 经验值:2x"] {
+            let mut dialog = generic.clone();
+            dialog.words.push(word(text, 0.5, 0.45));
+            assert!(check_exp_dialog(&dialog, 4).is_err(), "{text}");
+        }
     }
 
     #[test]

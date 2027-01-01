@@ -2730,6 +2730,41 @@ mod tests {
         assert!((clicks[1].0 - 0.500).abs() < 0.015 && (clicks[1].1 - 0.515).abs() < 0.015);
     }
 
+    #[test]
+    #[ignore = "EBOT_STUD_PAYMENT_PNG 指向 0 GP 付款确认截图，取消按钮高亮"]
+    fn replay_stud_payment() {
+        use bot_core::catalog::ids;
+        use bot_engine::{navigation, ActionKind, Screen};
+        use bot_modules::{ModuleConfig, ModuleContext, Scenario, StepOutcome};
+        let path = std::env::var("EBOT_STUD_PAYMENT_PNG").unwrap();
+        let (pixels, w, h) = bot_capture::load_png_bgra(&path).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut client = crate::vision_client::VisionClient::new();
+        assert!(client.start_full(Some(&root.join("assets/models")), 0, 960, "tiny"));
+        let seq = client.upload_frame(&pixels, w, h).unwrap();
+        let id = client.submit_ocr_roi(seq, crate::ort_ocr::OcrRoi::Full).unwrap();
+        let (words, _, _) = client.wait_ocr_full(id, 5000).expect("OCR 超时");
+        let snap = crate::vision_client::to_snapshot_sized(&words, w, h);
+        let (p, light, _) = bot_vision::probe_all_with_dhash(&pixels, w, h);
+        let (screen, _, _) = super::classify_frame(&snap, &super::to_probe_input(&p, light),
+            Default::default(), Default::default(), &super::ProbeThresholds::default());
+        let ocr = crate::brain_adapter::snapshot_to_ocr(&snap);
+        for word in &ocr.words {
+            if (0.34..=0.68).contains(&word.x) {
+                eprintln!("{} {:.3} {:.3}", word.text, word.x, word.y);
+            }
+        }
+        assert_eq!(screen, Screen::PaymentConfirmDialog);
+        assert_eq!(navigation::route(ids::INTL_STUD_BUY, screen, false, true), navigation::Route::Scenario);
+        let ctx = ModuleContext {
+            screen, ocr: &ocr, streak: 1, matches_done: 0, key_matches: 0,
+            frame: Some((&pixels, w, h)), dets: &[],
+            config: ModuleConfig { stud_buy_outfield: 1, ..Default::default() },
+        };
+        let mut buyer = bot_modules::stud::Stud::new();
+        assert_eq!(buyer.step(&ctx), StepOutcome::Act(ActionKind::Up));
+    }
+
     /// 离线全图 OCR + 像素探针，按日期分层抽样。独立截图不能冒充连续视频帧。
     #[test]
     #[ignore = "需要本机 dist/captures 历史截图和模型"]

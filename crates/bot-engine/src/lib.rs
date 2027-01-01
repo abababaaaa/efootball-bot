@@ -466,6 +466,8 @@ pub enum SideEffect {
     Log { level: &'static str, text: String },
     /// 下一轮强制取新帧并重新识别整屏，避免用缓存的 OCR 重复确认停机条件。
     RefreshNavigation,
+    /// 批量任务已实际完成一笔，下一笔可合法重复相同步骤。
+    BatchItemCompleted,
     /// 把当前帧按标签存盘（训练帧采集用）。
     Capture { tag: String, reason: String },
     /// 在游戏客户区内按归一化坐标（0~1）点一下鼠标。
@@ -1773,7 +1775,15 @@ impl<I: EngineIo> Engine<I> {
             && self.io.ocr_result().is_some_and(|ocr| {
                 bot_vision::popup::is_ladder_mode_dialog(ocr.words.iter().map(|w| w.text.as_str()))
             });
-        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield
+        // 获得弹窗必须先由购买模块确认交易并扣减配额，不能被通用 OK 抢先关闭。
+        let stud_transaction = page == Screen::HasConfirm
+            && self.session.module_id() == Some(bot_core::catalog::ids::INTL_STUD_BUY)
+            && self.brain.is_some()
+            && self.io.ocr_result().is_some_and(|ocr| {
+                let text: String = ocr.words.iter().map(|w| w.text.as_str()).collect();
+                text.contains("付款确认") || (text.contains("获得") && text.to_ascii_uppercase().contains("OK"))
+            });
+        let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield && !stud_transaction
             && !cn_giftcode_dialog && !ladder_mode_dialog
         {
             self.io.popup_probe()
@@ -1848,6 +1858,10 @@ impl<I: EngineIo> Engine<I> {
                     }
                     SideEffect::Capture { tag, reason } => self.io.capture_frame(&tag, &reason),
                     SideEffect::RefreshNavigation => self.io.refresh_navigation(),
+                    SideEffect::BatchItemCompleted => {
+                        self.flow_diag.reset();
+                        self.session.note_in_page_progress(now);
+                    }
                     SideEffect::Click {
                         x,
                         y,
@@ -2111,7 +2125,10 @@ impl<I: EngineIo> Engine<I> {
 
         if side_effect_acted {
             decision.action = ActionKind::None;
-        } else {
+        } else if !(observation.screen == Screen::PaymentConfirmDialog
+            && self.session.module_id() == Some(bot_core::catalog::ids::INTL_STUD_BUY)
+            && module_submitted_action.is_some())
+        {
             self.refine_popup(&mut decision, observation.screen, popup);
         }
 
@@ -4633,6 +4650,28 @@ mod tests {
             "第 1、2 轮按 A，第 3 轮后台点击，第 4 轮试 RT"
         );
         assert_eq!(e.io_mut().clicks, vec![(0.92, 0.93)]);
+    }
+
+    #[test]
+    fn stud_transactions_reach_the_buyer_before_generic_popup_handling() {
+        for (page, title) in [
+            (Screen::PaymentConfirmDialog, "付款确认"),
+            (Screen::HasConfirm, "获得球员OK"),
+        ] {
+            let mut io = FakeIo::new(vec![obs(page)]);
+            io.ocr = Some(OcrSnapshot {
+                words: vec![OcrSnapshotWord {
+                    text: title.into(), x: 0.5, y: 0.4, w: 0.2, h: 0.05,
+                }],
+                ..Default::default()
+            });
+            io.popups.push_back(Some(popup_probe(PopupAction::PressConfirm, "默认焦点")));
+            let mut e = Engine::new(io, cfg());
+            e.start(bot_core::catalog::ids::INTL_STUD_BUY, None).unwrap();
+            e.set_brain(Box::new(UpBrain));
+            e.step();
+            assert_eq!(e.io_mut().actions, vec![ActionKind::Up]);
+        }
     }
 
     #[test]

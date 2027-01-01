@@ -7,7 +7,7 @@
 //!   主菜单 → 合约（手柄逐格右移滚动直至露出「普通球员」卡片并核验焦点后 `A`）→ 普通球员列表
 //!   （若顶部已是 0 GP 升序则直接跳过排序，否则 `X` 排序切为价格·升序）→ 像素探针识别当前白底高亮行
 //!   （门将选第 1 行、外场选第 2 行；买完返回列表若焦点已在目标行直接 `A`，否则单步上下对齐）
-//!   → 商品详情 `A` 签下 → 付款确认（核验非 0 GP 拒付保护 + 交易落盘 + `UpConfirm`）
+//!   → 商品详情 `A` 签下 → 付款确认（核验非 0 GP 拒付保护 + 焦点复核 + 交易落盘）
 //!   → 获得弹窗 `A` → 签下后详情 `A` → 回列表循环直到设定数量归零。
 //! - **培训档（`intlstudtrain`，`training = true`）**：
 //!   主菜单 → 我的球队 → 球员 → `X` 动作 → 筛选（`Y` 重设 → 最佳位置勾选除 GK 外 12 类 →
@@ -437,21 +437,16 @@ pub fn has_nonzero_top_gp(ocr: &OcrResult) -> bool {
     })
 }
 
-/// 检测付款确认弹窗按钮区是否存在非 0 GP 扣费金额（防止买错非 0 GP 球员）。
-///
-/// 排除右上角钱包余额（`y < 0.20`），只看弹窗内按钮带 `x ∈ [0.34, 0.68], y ∈ [0.46, 0.62]`。
+/// 只读弹窗按钮带，排除顶部钱包。多条读数中非零金额优先，没读到数字不能当作免费。
+fn payment_dialog_gp(ocr: &OcrResult) -> Option<u64> {
+    ocr.merged_words().iter()
+        .filter(|w| (0.34..=0.68).contains(&w.x) && (0.46..=0.62).contains(&w.y))
+        .filter_map(|w| parse_gp_value(&w.text))
+        .max()
+}
+
 pub fn payment_dialog_nonzero_gp(ocr: &OcrResult) -> Option<u64> {
-    for w in ocr.merged_words() {
-        if !(0.34..=0.68).contains(&w.x) || !(0.46..=0.62).contains(&w.y) {
-            continue;
-        }
-        if let Some(gp) = parse_gp_value(&w.text) {
-            if gp > 0 {
-                return Some(gp);
-            }
-        }
-    }
-    None
+    payment_dialog_gp(ocr).filter(|&gp| gp > 0)
 }
 
 /// 识别「普通球员」列表当前白底高亮行（0..=3 对应屏幕可见的 4 行）。
@@ -850,6 +845,61 @@ impl Stud {
         }
     }
 
+    fn check_buy_payment(&mut self, ctx: &ModuleContext<'_>) -> StepOutcome {
+        if self.training || (self.gk_left == 0 && self.outfield_left == 0) {
+            return StepOutcome::Error("当前没有种马购买任务，已停止付款".into());
+        }
+        match payment_dialog_gp(ctx.ocr) {
+            Some(0) => {}
+            Some(gp) => {
+                let msg = format!("付款确认金额为 {gp} GP（非 0GP 种马），已拒绝扣费并停机保护");
+                self.log("Error", format!("[种马购买] {msg}"));
+                return StepOutcome::Error(msg);
+            }
+            None => {
+                // 淡入期间金额可能晚于标题出现。只重读，不提前建账或发键。
+                self.effects.push(SideEffect::RefreshNavigation);
+                return StepOutcome::Wait;
+            }
+        }
+        if self.paid && !self.live_tx_deferred {
+            return StepOutcome::Wait;
+        }
+        if let Some((pixels, w, h)) = ctx.frame {
+            // 实机先验证焦点再提交交易。上移失败时不创建 Pending，也不在取消键上按 A。
+            if !ctx.ocr.joined_contains("GP") || !ctx.ocr.joined_contains("签下") {
+                self.effects.push(SideEffect::RefreshNavigation);
+                return StepOutcome::Wait;
+            }
+            let blue = |y| bot_vision::accent_share(pixels, w, h, (0.5, y, 0.06, 0.024)) > 0.35;
+            let price_focused = ctx.ocr.words.iter().any(|word| {
+                (0.34..=0.68).contains(&word.x) && (0.46..=0.62).contains(&word.y)
+                    && parse_gp_value(&word.text) == Some(0) && blue(word.y)
+            });
+            let cancel_focused = ctx.ocr.find_all("取消").iter().any(|word| {
+                (0.34..=0.68).contains(&word.x) && (0.58..=0.82).contains(&word.y) && blue(word.y)
+            });
+            if price_focused && !cancel_focused {
+                return self.submit_buy_confirm(ActionKind::Confirm);
+            }
+            self.effects.push(SideEffect::RefreshNavigation);
+            if cancel_focused && !price_focused {
+                self.log("Info", "[种马购买] 焦点在取消，向上移动后复核 0 GP 按钮");
+                return StepOutcome::Act(ActionKind::Up);
+            }
+            return StepOutcome::Wait;
+        }
+        let action = if ctx.ocr.joined_contains("取消") {
+            if !self.paid && self.live_tx.is_none() {
+                self.log("Info", "[种马购买] 已核实 0 GP：从取消上移后确认");
+            }
+            ActionKind::UpConfirm
+        } else {
+            ActionKind::Confirm
+        };
+        self.submit_buy_confirm(action)
+    }
+
     fn submit_buy_confirm(&mut self, action: ActionKind) -> StepOutcome {
         if let Some((ref id, kind, prev_action)) = self.live_tx {
             if kind == StudTxKind::Buy && self.live_tx_deferred {
@@ -991,32 +1041,16 @@ impl Stud {
         screen: StudScreen,
         ctx: &ModuleContext<'_>,
     ) -> Option<StepOutcome> {
-        // 离开付款页即解除单次付款门闩，允许下一名球员正常确认付款
-        if screen != StudScreen::PaymentConfirm && screen != StudScreen::Unknown {
-            self.paid = false;
+        // 暂时回到商品详情不能解除付款门闩。获得或签下后详情才是成功凭据。
+        if self.paid && screen == StudScreen::PostAcquireDetail {
+            return Some(self.step_buy_acquired());
         }
 
         // 任何购买阶段撞见付款确认：统一走 0GP 价格守卫 + 单次门闩 + 交易落盘保护
         if screen == StudScreen::PaymentConfirm {
             self.phase = StudPhase::Payment;
             self.flow = FlowStep::BuyPayment;
-            if let Some(gp) = payment_dialog_nonzero_gp(ctx.ocr) {
-                let msg = format!(
-                    "付款确认金额为 {gp} GP（非 0GP 种马），已拒绝扣费并停机保护"
-                );
-                self.log("Error", format!("[种马购买] {msg}"));
-                return Some(StepOutcome::Error(msg));
-            }
-            // 实机弹窗带「取消」且默认焦点在下方取消，用 UpConfirm；纯局部单测无「取消」发 Confirm
-            let action = if ctx.ocr.contains("取消") {
-                if !self.paid && self.live_tx.is_none() {
-                    self.log("Info", "[种马购买] 付款确认：上移焦点（取消 → 0GP 确认）→ A");
-                }
-                ActionKind::UpConfirm
-            } else {
-                ActionKind::Confirm
-            };
-            return Some(self.submit_buy_confirm(action));
+            return Some(self.check_buy_payment(ctx));
         }
 
         match self.flow {
@@ -1346,8 +1380,9 @@ impl Stud {
         if let Err(e) = self.confirm_live_tx(StudTxKind::Buy, Some(outcome_label)) {
             return StepOutcome::Error(e);
         }
-        if !self.acquired_counted {
+        if self.paid && !self.acquired_counted {
             self.acquired_counted = true;
+            self.effects.push(SideEffect::BatchItemCompleted);
             if self.buying_gk {
                 self.gk_left = self.gk_left.saturating_sub(1);
                 let left = self.gk_left;
@@ -1980,6 +2015,7 @@ impl Scenario for Stud {
         self.configured = true;
         self.gk_left = cfg.stud_buy_gk.min(999);
         self.outfield_left = cfg.stud_buy_outfield.min(999);
+        self.buying_gk = self.gk_left > 0;
         self.train_gk = cfg.stud_train_gk;
         self.train_all = cfg.stud_skill_all;
         self.train_remaining = if cfg.stud_skill_all {
@@ -2090,31 +2126,14 @@ impl Scenario for Stud {
         match page {
             Some("付款确认") | Some("签下确认") => {
                 self.phase = StudPhase::Payment;
-                if let Some(gp) = payment_dialog_nonzero_gp(ctx.ocr) {
-                    let msg = format!(
-                        "付款确认金额为 {gp} GP（非 0GP 种马），已拒绝扣费并停机保护"
-                    );
-                    self.log("Error", format!("[种马购买] {msg}"));
-                    return StepOutcome::Error(msg);
-                }
-                let action = if ctx.ocr.contains("取消") {
-                    ActionKind::UpConfirm
-                } else {
-                    ActionKind::Confirm
-                };
-                self.submit_buy_confirm(action)
+                self.check_buy_payment(ctx)
             }
             Some("商品详情") => {
                 self.phase = StudPhase::Product;
                 StepOutcome::Act(ActionKind::Confirm)
             }
-            Some("获得确认") => {
-                if let Err(e) = self.confirm_live_tx(StudTxKind::Buy, Some("获得球员")) {
-                    return StepOutcome::Error(e);
-                }
-                self.paid = false;
-                StepOutcome::Act(ActionKind::Confirm)
-            }
+            Some("获得确认") if !self.training => self.step_buy_acquired(),
+            Some("获得确认") => StepOutcome::Act(ActionKind::Confirm),
             Some("主菜单") => {
                 self.phase = StudPhase::Menu;
                 StepOutcome::Act(ActionKind::Confirm)
@@ -2417,8 +2436,42 @@ mod tests {
     }
 
     #[test]
+    fn payment_moves_first_then_confirms_blue_zero_and_counts_direct_detail_once() {
+        let mut buyer = Stud::new();
+        buyer.apply_config(&ModuleConfig { stud_buy_outfield: 3, ..Default::default() });
+        let pay = ocr_layout(&[("付款确认", 0.5, 0.35), ("使用GP签下这名球员", 0.5, 0.44),
+            ("0", 0.51, 0.55), ("取消", 0.50, 0.65)]);
+        let (w, h) = (640, 360);
+        for (y, expected) in [(0.65, ActionKind::Up), (0.55, ActionKind::Confirm)] {
+            let mut pixels = make_frame(w, h, [255; 4]);
+            fill_rect(&mut pixels, w, h, 0.33, 0.67, y - 0.04, y + 0.04, [242, 151, 0, 255]);
+            let c = ModuleContext { frame: Some((&pixels, w, h)), ..ctx(&pay, Screen::PaymentConfirmDialog) };
+            assert_eq!(buyer.step(&c), StepOutcome::Act(expected));
+            assert_eq!(buyer.paid, expected == ActionKind::Confirm);
+        }
+        let detail = ocr(&["下一步", "球员动作", "切换显示"]);
+        for _ in 0..2 {
+            assert_eq!(buyer.step(&ctx(&detail, Screen::HasConfirm)), StepOutcome::Act(ActionKind::Confirm));
+            assert_eq!(buyer.outfield_left, 2);
+        }
+        assert_eq!(buyer.effects.iter().filter(|e| matches!(e, SideEffect::BatchItemCompleted)).count(), 1);
+    }
+
+    #[test]
+    fn payment_needs_a_readable_zero_and_a_purchase_quota() {
+        let mut buyer = Stud::new();
+        let mut pay = ocr_layout(&[("付款确认", 0.5, 0.35), ("取消", 0.5, 0.65), ("0", 0.9, 0.07)]);
+        assert_eq!(buyer.step(&ctx(&pay, Screen::PaymentConfirmDialog)), StepOutcome::Wait);
+        assert!(!buyer.paid && buyer.live_tx.is_none());
+        pay.words.push(OcrWord::new("0", 0.51, 0.55, 0.02, 0.03));
+        buyer.apply_config(&ModuleConfig::default());
+        assert!(matches!(buyer.step(&ctx(&pay, Screen::PaymentConfirmDialog)), StepOutcome::Error(_)));
+        assert!(!buyer.paid);
+    }
+
+    #[test]
     fn payment_confirms_only_once() {
-        let o = ocr(&["付款确认"]);
+        let o = ocr_layout(&[("付款确认", 0.5, 0.35), ("0", 0.5, 0.55)]);
         let c = ctx(&o, Screen::HasConfirm);
         let mut s = Stud::new();
         assert_eq!(s.step(&c), StepOutcome::Act(ActionKind::Confirm));
@@ -2435,7 +2488,8 @@ mod tests {
         s.apply_config(&cfg);
 
         // 真实付款弹窗带「取消」→ 必须发 UpConfirm 从取消移到 0GP 确认
-        let o_pay = ocr(&["付款确认", "使用GP签下这名球员", "取消"]);
+        let o_pay = ocr_layout(&[("付款确认", 0.5, 0.35), ("使用GP签下这名球员", 0.5, 0.45),
+            ("0", 0.51, 0.55), ("取消", 0.5, 0.65)]);
         assert_eq!(
             s.step(&ctx(&o_pay, Screen::HasConfirm)),
             StepOutcome::Act(ActionKind::UpConfirm)
@@ -2547,7 +2601,7 @@ mod tests {
 
     #[test]
     fn reset_clears_paid_flag() {
-        let o = ocr(&["付款确认"]);
+        let o = ocr_layout(&[("付款确认", 0.5, 0.35), ("0", 0.5, 0.55)]);
         let c = ctx(&o, Screen::HasConfirm);
         let mut s = Stud::new();
         s.step(&c);
@@ -2616,7 +2670,7 @@ mod tests {
 
     #[test]
     fn payment_page_only_confirms_once() {
-        let o = ocr_layout(&[("付款确认", 0.3, 0.4), ("支付", 0.5, 0.6)]);
+        let o = ocr_layout(&[("付款确认", 0.3, 0.4), ("0", 0.5, 0.52), ("支付", 0.5, 0.6)]);
         let c = ctx(&o, Screen::HasConfirm);
         let mut s = Stud::new();
 
@@ -2673,7 +2727,7 @@ mod tests {
 
         // 1. 正常提交付款前写盘 Pending，观察到「获得」后自动确认
         let mut s1 = Stud::new().with_ledger(StudLedger::open(ledger_path.clone(), Some(42)));
-        let pay_ocr = ocr_layout(&[("付款确认", 0.4, 0.3), ("取消", 0.5, 0.7)]);
+        let pay_ocr = ocr_layout(&[("付款确认", 0.4, 0.3), ("0", 0.51, 0.55), ("取消", 0.5, 0.7)]);
         assert_eq!(
             s1.step(&ctx(&pay_ocr, Screen::HasConfirm)),
             StepOutcome::Act(ActionKind::UpConfirm)

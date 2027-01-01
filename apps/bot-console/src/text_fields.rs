@@ -36,6 +36,8 @@ const SPECS: &[(&str, &str)] = &[
     // 比赛中挂机节奏（秒，落到 Timing.IdleTapMinMs / MaxMs）
     ("Timing.IdleTapMinSec", ""),
     ("Timing.IdleTapMaxSec", ""),
+    ("StudTraining.BuyGoalkeeperCount", "输入 0–999"),
+    ("StudTraining.BuyOutfieldCount", "输入 0–999"),
     // 通知推送
     ("Notify.WebhookUrl", "https://…"),
     ("Notify.InstanceName", ""),
@@ -74,6 +76,8 @@ pub(crate) fn format_config_value(cfg: &AppConfig, key: &str) -> Option<String> 
 /// 初始文案：能从配置读就读配置，读不到用这里的默认值。
 fn initial(cfg: &AppConfig, key: &str) -> String {
     match key {
+        "StudTraining.BuyGoalkeeperCount" => cfg.StudTraining.BuyGoalkeeperCount.to_string(),
+        "StudTraining.BuyOutfieldCount" => cfg.StudTraining.BuyOutfieldCount.to_string(),
         "CnMyLeague.SkipNormalMatchDelaySeconds" => {
             cfg.CnMyLeague.SkipNormalMatchDelaySeconds.to_string()
         }
@@ -115,6 +119,23 @@ fn fmt_f64(v: f64) -> String {
 fn apply(cfg: &mut AppConfig, key: &str, raw: &str) -> bool {
     let t = raw.trim();
     match key {
+        "StudTraining.BuyGoalkeeperCount" | "StudTraining.BuyOutfieldCount" => {
+            if !t.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(value) = t.parse::<i32>() else {
+                return false;
+            };
+            if value > 999 {
+                return false;
+            }
+            if key == "StudTraining.BuyGoalkeeperCount" {
+                cfg.StudTraining.BuyGoalkeeperCount = value;
+            } else {
+                cfg.StudTraining.BuyOutfieldCount = value;
+            }
+            true
+        }
         "CnMyLeague.SkipNormalMatchDelaySeconds" => match t.parse::<i32>() {
             Ok(v) if v >= 0 => {
                 cfg.CnMyLeague.SkipNormalMatchDelaySeconds = v.min(600);
@@ -229,6 +250,8 @@ impl TextFields {
             subs.push(cx.subscribe(
                 &state,
                 move |me: &mut ConsoleApp, state, ev: &InputEvent, cx| match ev {
+                    // 数量只在提交时写入，避免溢出或非法草稿留下有效前缀。
+                    InputEvent::Change if k.starts_with("StudTraining.Buy") => {}
                     InputEvent::Change => {
                         if me.settings_tools.suppress_text_apply {
                             return;
@@ -320,6 +343,27 @@ impl TextFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stud_counts_validate_and_round_trip() {
+        let mut cfg = AppConfig::default();
+        cfg.StudTraining.BuyGoalkeeperCount = 1;
+        cfg.StudTraining.BuyOutfieldCount = 2;
+        for (key, old) in [
+            ("StudTraining.BuyGoalkeeperCount", "1"),
+            ("StudTraining.BuyOutfieldCount", "2"),
+        ] {
+            assert_eq!(format_config_value(&cfg, key).as_deref(), Some(old));
+            for raw in ["", " ", "-1", "+3", "1.5", "3a", "1000", "2147483648"] {
+                assert!(!apply(&mut cfg, key, raw));
+                assert_eq!(initial(&cfg, key), old);
+            }
+            for raw in ["0", "42", "999"] {
+                assert!(apply(&mut cfg, key, raw));
+                assert_eq!(initial(&cfg, key), raw);
+            }
+        }
+    }
 
     #[test]
     fn hhmm_validation() {

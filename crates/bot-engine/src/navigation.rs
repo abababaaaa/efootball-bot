@@ -27,6 +27,8 @@ pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route 
         // 国服登录可能需要后台鼠标，交给原有登录链。
         TitleScreen | BootSplash | NotLoggedIn if module.starts_with("cn") => return Route::Scenario,
         TitleScreen | BootSplash | NotLoggedIn | AnnouncementPage | GachaPage => MainMenu,
+        // 种马购买由模块核对 GP 金额及交易状态，不能先按 B 退出付款框。
+        PaymentConfirmDialog if module == ids::INTL_STUD_BUY && has_brain => return Route::Scenario,
         PaymentConfirmDialog => GachaPage,
         PurchaseDialog | ItemList | PointsPage if league && has_brain => return Route::Scenario,
         PurchaseDialog | ItemList | PointsPage => MatchHub,
@@ -165,6 +167,15 @@ mod tests {
         assert_eq!(progress.sent, 0);
         assert!(matches!(step(PaymentConfirmDialog), Route::Move { action: ActionKind::Back, .. }));
         assert_eq!(step(MatchHub), Route::Scenario);
+    }
+
+    #[test]
+    fn only_stud_buyer_with_brain_owns_payment() {
+        assert_eq!(route(ids::INTL_STUD_BUY, PaymentConfirmDialog, false, true), Route::Scenario);
+        for (module, brain) in [(ids::INTL_STUD_TRAIN, true), (ids::INTL_STUD_BUY, false), (ids::CN_WEEKLY, true)] {
+            assert!(matches!(route(module, PaymentConfirmDialog, false, brain),
+                Route::Move { action: ActionKind::Back, .. }));
+        }
     }
 
     #[test]

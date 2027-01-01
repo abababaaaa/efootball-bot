@@ -90,8 +90,23 @@ const DIVISION_LABELS: &[&str] = &["不停止", "组别 1", "组别 2", "组别 
 const DIVISION_VALUES: [i32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 /// 种马购买数量。
-const STUD_LABELS: &[&str] = &["0 名", "1 名", "2 名", "3 名", "5 名"];
-const STUD_VALUES: [i32; 5] = [0, 1, 2, 3, 5];
+const STUD_LABELS: &[&str] = &["0 名", "3 名", "5 名", "10 名", "自定义输入数字"];
+const STUD_VALUES: [i32; 4] = [0, 3, 5, 10];
+
+fn stud_count_index(count: i32) -> usize {
+    STUD_VALUES.iter().position(|&v| v == count).unwrap_or(STUD_VALUES.len())
+}
+
+#[test]
+fn stud_count_presets_and_legacy_values() {
+    assert_eq!(STUD_LABELS.len(), STUD_VALUES.len() + 1);
+    for (ix, count) in [0, 3, 5, 10].into_iter().enumerate() {
+        assert_eq!(stud_count_index(count), ix);
+    }
+    for count in [1, 2, 17] {
+        assert_eq!(stud_count_index(count), STUD_VALUES.len());
+    }
+}
 
 /// 技能卡数量（最后一项是「全部用掉」）。
 const SKILL_LABELS: &[&str] = &["0 张", "1 张", "2 张", "3 张", "全部用掉"];
@@ -320,6 +335,8 @@ struct ConsoleApp {
     /// 拿不到 `Entity<PopoverState>`；所以「哪个下拉开着」提升成应用级状态，
     /// 选中项或点外面都写回这里，下一帧 `Popover::open(...)` 自动同步。
     select_open: Option<SharedString>,
+    // 输入到预设数值时仍保留编辑框，直到用户主动选取预设。
+    stud_editing: std::collections::HashSet<&'static str>,
 
     /// 可编辑输入框的句柄（`InputState` 需要 window，只能在 `new` 里造）。
     texts: text_fields::TextFields,
@@ -778,6 +795,7 @@ impl ConsoleApp {
             dwm_rect: std::rc::Rc::new(std::cell::Cell::new(None)),
             self_hwnd: std::rc::Rc::new(std::cell::Cell::new(0isize)),
             select_open: None,
+            stud_editing: Default::default(),
             picks: Vec::new(),
             bg_tx,
             bg_rx,
@@ -4625,6 +4643,43 @@ impl ConsoleApp {
         )
     }
 
+    fn stud_count_picker(
+        &self,
+        key: &'static str,
+        count: i32,
+        cx: &Context<Self>,
+        apply: fn(&mut AppConfig, i32),
+    ) -> AnyElement {
+        let selected = stud_count_index(count);
+        let picker = self.picker(
+            key,
+            format!("{count} 名"),
+            STUD_LABELS,
+            selected,
+            136.,
+            cx,
+            move |me, ix, cx| {
+                if let Some(&value) = STUD_VALUES.get(ix) {
+                    me.stud_editing.remove(key);
+                    me.set_cfg(cx, |cfg| apply(cfg, value));
+                } else {
+                    me.stud_editing.insert(key);
+                }
+                me.queue_text_field_sync(key);
+                cx.notify();
+            },
+        );
+        if self.stud_editing.contains(key) || selected == STUD_VALUES.len() {
+            v_flex()
+                .gap(px(5.))
+                .child(picker)
+                .child(self.text_input(key, Some(136.)))
+                .into_any_element()
+        } else {
+            picker
+        }
+    }
+
     /// 数字型下拉：`labels` 与 `values` 等长，选中第 `ix` 项就把 `values[ix]` 交给 `apply`。
     ///
     /// 为什么用 `fn` 指针而不是 `FnMut` 闭包：这些回写全都是「改某个字段」这一种形状，
@@ -5414,31 +5469,23 @@ pub fn default_on(key: &str) -> bool {
                             .items_start()
                             .child(col(
                                 "买入门将",
-                                self.picker_num(
-                                    "pick-stud-gk",
-                                    format!("{} 名", cfg.StudTraining.BuyGoalkeeperCount),
-                                    STUD_LABELS,
-                                    &STUD_VALUES,
+                                self.stud_count_picker(
+                                    "StudTraining.BuyGoalkeeperCount",
                                     cfg.StudTraining.BuyGoalkeeperCount,
-                                    104.,
                                     cx,
                                     |c, v| c.StudTraining.BuyGoalkeeperCount = v,
                                 ),
-                                104.,
+                                136.,
                             ))
                             .child(col(
                                 "买入外场",
-                                self.picker_num(
-                                    "pick-stud-of",
-                                    format!("{} 名", cfg.StudTraining.BuyOutfieldCount),
-                                    STUD_LABELS,
-                                    &STUD_VALUES,
+                                self.stud_count_picker(
+                                    "StudTraining.BuyOutfieldCount",
                                     cfg.StudTraining.BuyOutfieldCount,
-                                    104.,
                                     cx,
                                     |c, v| c.StudTraining.BuyOutfieldCount = v,
                                 ),
-                                104.,
+                                136.,
                             ))
                             .child(col(
                                 "技能卡",
@@ -5479,7 +5526,7 @@ pub fn default_on(key: &str) -> bool {
                         cx,
                     ))
                     .child(div().h(px(6.0)).flex_shrink_0())
-                    .child(tip_plain("只买 0GP 的种马；买入后逐个练技巧，练满就换下一个。"))
+                    .child(tip_plain("只买 0 GP 球员。自定义数量为 0–999，按回车或移开焦点保存。"))
                     .child(self.render_stud_ledger_card(cx));
             }
             bot_core::catalog::ids::CN_WEEKLY => {
