@@ -685,6 +685,21 @@ fn has_popup_mask(probe: &ProbeInput, t: &Thresholds) -> bool {
     probe.mask_dark_ratio >= t.mask_min
 }
 
+/// 顶部「精彩回放」横幅判据（与 `bot_vision::quick::is_highlights_replay_banner` 同一套
+/// 几何/反证条件，词表、纵坐标阈值与反证词表直接复用，避免两套判据漂移）。
+fn is_highlights_replay_banner(j: &str, ws: &[W]) -> bool {
+    if contains_any(j, &bot_vision::quick::HIGHLIGHTS_REPLAY_VETO) {
+        return false;
+    }
+    ws.iter().any(|w| {
+        w.y < bot_vision::quick::HIGHLIGHTS_REPLAY_BANNER_MAX_Y
+            && bot_vision::quick::HIGHLIGHTS_REPLAY_WORDS
+                .iter()
+                .copied()
+                .any(|k| w.norm.contains(&norm_static_kw(k)))
+    })
+}
+
 /// `^\d{1,3}\s*[:：;]\s*[0-5]\d$`
 fn clock_like(text: &str, max_len: usize) -> bool {
     if text.chars().count() > max_len {
@@ -1313,6 +1328,26 @@ pub fn classify_prepared(
             hit!(Screen::InMatch, "国服比赛回放/进球过场");
         }
         hit!(Screen::HasConfirm, "赛中/赛后弹窗");
+    }
+
+    // ---- 19b2b. 国服/国际服赛后「精彩回放」顶部横幅：双服统一快通道 ----
+    // 位于 FullTime(17) / CnMatchPause(18) / 19b2（比赛回放）之后：
+    // 左上角黑底黄字「精彩回放」横幅（y≈0.10）是赛后精彩回放过场，随机按 A 无法退出、
+    // 会在「比赛中 ↔ 未知」之间卡死（实机 2027-01-02 卡 15 分钟），必须归 `InMatch`
+    // 立即走赛中快通道按 RT 跳过。反证：全场统计页底栏 `[Y 精彩回放]`（y≈0.925）与
+    // 菜单/活动页「精彩回放」入口词（含「前往比赛/赛程表/…」）绝不能误判 InMatch。
+    if is_highlights_replay_banner(&j, &ws)
+        && !has_popup_mask(probe, &t)
+        && !dets.center_dialog_panel
+    {
+        hit!(
+            Screen::InMatch,
+            if ctx.cn {
+                "国服精彩回放过场"
+            } else {
+                "国际服精彩回放过场"
+            }
+        );
     }
 
     // ---- 19b3. 国服周活动赛后三选一奖励选择页 ----
@@ -2034,6 +2069,71 @@ mod tests {
             ClassifyContext::default(),
         );
         assert_eq!(s, Screen::CnMatchPause);
+    }
+
+    #[test]
+    fn the_cn_highlights_replay_banner_is_an_in_match_cutscene() {
+        // 顶部左上「精彩回放」横幅（无暗遮罩）必须归 InMatch 立即走赛中快通道按 RT 跳过。
+        let cn = ClassifyContext { cn: true, ..Default::default() };
+        let s = run(vec![w("精彩回放", 0.16, 0.10)], probe_menu(), cn);
+        assert_eq!(s, Screen::InMatch);
+
+        let res = classify(
+            &ocr(vec![w("精彩回放", 0.16, 0.10)]),
+            &probe_menu(),
+            DetCounts::default(),
+            ClassifyContext { cn: true, ..Default::default() },
+            Thresholds::default(),
+        );
+        assert!(res.evidence.contains("国服精彩回放过场"), "evidence={}", res.evidence);
+
+        // 国际服证据措辞区分。
+        let res_intl = classify(
+            &ocr(vec![w("精彩回放", 0.16, 0.10)]),
+            &probe_menu(),
+            DetCounts::default(),
+            ClassifyContext::default(),
+            Thresholds::default(),
+        );
+        assert!(
+            res_intl.evidence.contains("国际服精彩回放过场"),
+            "evidence={}",
+            res_intl.evidence
+        );
+    }
+
+    #[test]
+    fn the_fulltime_stats_replay_button_is_never_a_replay_banner() {
+        // 全场统计页底栏居中 [Y 精彩回放]（y≈0.925）+「全场/下一步」：必须判 FullTime。
+        let s = run(
+            vec![
+                w("精彩回放", 0.44, 0.925),
+                w("全场", 0.50, 0.25),
+                w("下一步", 0.92, 0.925),
+            ],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_eq!(s, Screen::FullTime);
+
+        // 即使漏读「全场」，仅底栏「精彩回放」+「下一步」也不得走顶部精彩回放横幅判 InMatch。
+        let s2 = run(
+            vec![w("精彩回放", 0.44, 0.925), w("下一步", 0.92, 0.925)],
+            probe_menu(),
+            ClassifyContext::default(),
+        );
+        assert_ne!(s2, Screen::InMatch, "底栏「精彩回放」+「下一步」不是顶部横幅");
+    }
+
+    #[test]
+    fn a_menu_page_with_a_highlights_replay_entry_is_never_in_match() {
+        // 国服菜单/活动页的「精彩回放」入口词（含「前往比赛」）绝不能误判 InMatch。
+        let s = run(
+            vec![w("精彩回放", 0.22, 0.22), w("前往比赛", 0.15, 0.25)],
+            probe_menu(),
+            ClassifyContext { cn: true, ..Default::default() },
+        );
+        assert_ne!(s, Screen::InMatch);
     }
 
     #[test]

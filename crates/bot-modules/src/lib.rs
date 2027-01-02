@@ -372,6 +372,11 @@ pub fn is_in_match_cutscene_skip_for(
     frame: Option<(&[u8], u32, u32)>,
     cn: bool,
 ) -> bool {
+    // 顶部「精彩回放」横幅（国服赛后精彩回放过场）：无「跳过」文字、按 A 退不出，
+    // 必须命中，交给赛中快通道按 RT 跳过（2027-01-02 实机卡 15 分钟）。
+    if bot_vision::quick::is_highlights_replay_banner(ocr) {
+        return true;
+    }
     if ocr.contains_any(&[
         "比赛回放",
         "比賽回放",
@@ -791,5 +796,25 @@ mod tests {
             .best_det(DetClass::DialogBox)
             .unwrap()
             .contains_point(center_btn.cx(), center_btn.cy()));
+    }
+
+    #[test]
+    fn highlights_replay_banner_triggers_cutscene_skip() {
+        // 顶部左上「精彩回放」横幅：双服都要命中赛中过场跳过。
+        let mut top = OcrResult::default();
+        top.words
+            .push(bot_vision::OcrWord::new("精彩回放", 0.16, 0.10, 0.1, 0.02));
+        assert!(is_in_match_cutscene_skip_for(&top, None, true));
+        assert!(is_in_match_cutscene_skip_for(&top, None, false));
+
+        // 底栏「精彩回放」+「全场」（全场统计页）不得触发回放跳过。
+        let mut bottom = OcrResult::default();
+        bottom
+            .words
+            .push(bot_vision::OcrWord::new("精彩回放", 0.44, 0.925, 0.1, 0.02));
+        bottom
+            .words
+            .push(bot_vision::OcrWord::new("全场", 0.50, 0.25, 0.1, 0.02));
+        assert!(!is_in_match_cutscene_skip_for(&bottom, None, true));
     }
 }

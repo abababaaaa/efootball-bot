@@ -1125,8 +1125,8 @@ impl Scenario for CnMyLeague {
         }
 
         // ---- ⑧ 其余页面：有推进词才走国服阶梯，认不出的画面交给通用兜底 ----
-        let looks_advanceable = ctx.ocr.contains_any(&cn_advance::ADVANCE_WORDS)
-            || ctx.ocr.contains_any(&cn_advance::ENTER_WORDS);
+        let looks_advanceable = cn_advance::ocr_contains_any(ctx.ocr, &cn_advance::ADVANCE_WORDS)
+            || cn_advance::ocr_contains_any(ctx.ocr, &cn_advance::ENTER_WORDS);
         if looks_advanceable {
             return self.confirm_like(ctx, "联赛页面", None);
         }
@@ -1676,5 +1676,66 @@ mod tests {
         m.cooldown = 0;
         let _ = m.step(&ctx(&home, Screen::LeaguePage));
         assert_eq!(m.diff_round, 0);
+    }
+
+    #[test]
+    fn fulltime_stats_page_never_clicks_highlights_or_team_name() {
+        // 实机 2027-01-02 13:30:39（133039_dump.png）端到端回归：
+        // 全场统计页同时出现队名 BANGKOK UNITED（y≈0.557）、底栏 [Y 精彩回放] 与被拆词的 [RT 下一步]。
+        let o = ocr(vec![
+            OcrWord::new("全场", 0.500, 0.080, 0.08, 0.03),
+            OcrWord::new("BANGKOK UNITED", 0.320, 0.557, 0.22, 0.03),
+            OcrWord::new("Y", 0.390, 0.925, 0.03, 0.03),
+            OcrWord::new("精彩回放", 0.500, 0.925, 0.16, 0.03),
+            OcrWord::new("RT", 0.800, 0.925, 0.04, 0.03),
+            OcrWord::new("下一", 0.870, 0.925, 0.05, 0.03),
+            OcrWord::new("步", 0.920, 0.925, 0.03, 0.03),
+        ]);
+        let mut m = CnMyLeague::new();
+        for streak in [3u32, 4u32] {
+            let mut c = ctx(&o, Screen::FullTime);
+            c.streak = streak;
+            assert_eq!(m.step(&c), StepOutcome::Wait);
+            let effects = m.take_effects();
+            let click = effects.iter().find_map(|e| match e {
+                SideEffect::Click { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            });
+            let (x, y) = click.expect("第 3/4 轮必须发出鼠标点击");
+            assert!(
+                !(0.35..=0.65).contains(&x),
+                "第 {streak} 轮绝不能点中 [Y 精彩回放]（x={x:.3}, y={y:.3}）"
+            );
+            assert!(
+                (y - 0.557).abs() > 0.10,
+                "第 {streak} 轮绝不能误中队名 BANGKOK UNITED（x={x:.3}, y={y:.3}）"
+            );
+            assert!(
+                x >= 0.78 && y >= 0.88,
+                "第 {streak} 轮应安全落在右下角下一步区域，实际 ({x:.3}, {y:.3})"
+            );
+        }
+
+        // 若单框 "RT 下一步 >" 完整可读，第 3 轮应直接点在右侧按钮位置而非队名或回放
+        let o_intact = ocr(vec![
+            OcrWord::new("全场", 0.500, 0.080, 0.08, 0.03),
+            OcrWord::new("BANGKOK UNITED", 0.320, 0.557, 0.22, 0.03),
+            OcrWord::new("Y", 0.390, 0.925, 0.03, 0.03),
+            OcrWord::new("精彩回放", 0.500, 0.925, 0.16, 0.03),
+            OcrWord::new("RT 下一步 >", 0.890, 0.925, 0.14, 0.03),
+        ]);
+        let mut m2 = CnMyLeague::new();
+        let mut c3 = ctx(&o_intact, Screen::FullTime);
+        c3.streak = 3;
+        assert_eq!(m2.step(&c3), StepOutcome::Wait);
+        let fx = m2.take_effects();
+        let (x, y) = fx
+            .iter()
+            .find_map(|e| match e {
+                SideEffect::Click { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("第 3 轮必须发出鼠标点击");
+        assert!((x - 0.890).abs() < 1e-6 && (y - 0.925).abs() < 1e-6);
     }
 }

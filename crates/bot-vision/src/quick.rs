@@ -101,6 +101,54 @@ pub const SKIP_WORDS: [&str; 3] = ["跳过", "略過", "跳過"];
 /// 「跳过比赛✅」横幅上的词 —— 它的键是 Start，绝不能当 RT 跳过处理。
 const SKIP_BANNER_WORDS: [&str; 3] = ["跳过比赛", "跳過比賽", "略過比賽"];
 
+/// 顶部「精彩回放」横幅词表（国服赛后精彩回放过场：左上角黑底黄字横幅）。
+///
+/// 实机（2027-01-02 13:30:44–13:45:55）：进入国服赛后精彩回放后，画面左上角显示
+/// 黑底黄字「精彩回放」（约 x≈0.16, y≈0.10），无「跳过」文字、随机按 A 无法退出，
+/// 结果在「比赛中 ↔ 未知」之间卡了 15 分钟。
+pub const HIGHLIGHTS_REPLAY_WORDS: [&str; 2] = ["精彩回放", "精彩重播"];
+
+/// 顶部精彩回放横幅的纵坐标上限：实机 `y≈0.10`，避开底栏 `y≈0.925` 的 `[Y 精彩回放]` 按钮。
+pub const HIGHLIGHTS_REPLAY_BANNER_MAX_Y: f64 = 0.30;
+
+/// 菜单/结算反证词：整帧出现任一即**不是**正在播放的顶部精彩回放横幅。
+///
+/// 关键反证：
+/// 1. 全场统计页底栏居中 `[Y 精彩回放]`（y≈0.925）同时有「全场 / 控球率 / 下一步」；
+/// 2. 国服菜单/活动页可能出现「精彩回放」入口词，同时含「前往比赛 / 赛程表 / 兑换积分 /
+///    比赛记录 / 推荐 / 签约 / 商店」。
+pub const HIGHLIGHTS_REPLAY_VETO: [&str; 11] = [
+    "前往比赛",
+    "赛程表",
+    "兑换积分",
+    "比赛记录",
+    "推荐",
+    "签约",
+    "商店",
+    "全场",
+    "控球率",
+    "下一步",
+    "跳过比赛",
+];
+
+/// 顶部「精彩回放」横幅判据（`bot-modules` 直接复用，`classify.rs` 用同一套几何/反证条件）。
+pub fn is_highlights_replay_banner(ocr: &OcrResult) -> bool {
+    // 整帧反证词一票否决：全场统计页的「全场/控球率/下一步」与菜单页的「前往比赛」等
+    // 一旦出现，就绝不是正在播放的顶部精彩回放横幅。
+    if ocr.joined_contains_any(&HIGHLIGHTS_REPLAY_VETO) {
+        return false;
+    }
+    ocr.words.iter().any(|w| {
+        w.center_y() < HIGHLIGHTS_REPLAY_BANNER_MAX_Y
+            && {
+                let norm = normalize(&w.text);
+                HIGHLIGHTS_REPLAY_WORDS
+                    .iter()
+                    .any(|k| norm.contains(&normalize(k)))
+            }
+    })
+}
+
 /// 过场跳过提示（开场对阵 / 进球回放 / 庆祝镜头 / 赛前战术）。
 ///
 /// 返回命中的词（进日志），没命中返回 `None`。`SKIP` 按整词比对，
@@ -420,6 +468,24 @@ pub fn in_match_advance_for(
             use_trigger: false,
             click_pos: Some((w.x, w.y)),
         });
+    }
+    // ①⓪b 顶部「精彩回放」横幅：国服赛后精彩回放过场（左上黑底黄字，无「跳过」文字），
+    // 随机按 A 无法退出（实机卡 15 分钟），必须按 RT；`use_trigger = true` 令 `match_prompt`
+    // 优先发 RT、偶数轮自动交替 A。
+    if let Some(ocr) = ocr {
+        if is_highlights_replay_banner(ocr) {
+            return Some(QuickHit {
+                reason: if cn {
+                    "国服精彩回放：快按 RT 跳过"
+                } else {
+                    "精彩回放：快按 RT 跳过"
+                },
+                note: "读到顶部「精彩回放」横幅".into(),
+                hold_ms: 800,
+                use_trigger: true,
+                click_pos: None,
+            });
+        }
     }
     // ① 过场提示上的「跳过 / SKIP」：国服老引擎先按 RT（引擎层连续未跳过会自动交替 A），国际服新引擎按 A。
     if let Some(ocr) = ocr {
@@ -832,5 +898,51 @@ mod tests {
         let hit = in_match_advance_for(Some(&o), Some((&bgra, 1280, 720)), false)
             .expect("国际服右上角跳过胶囊必须命中快通道");
         assert!(!hit.use_trigger);
+    }
+
+    #[test]
+    fn highlights_replay_banner_requires_top_position_and_no_menu_words() {
+        // 顶部左上「精彩回放」横幅命中。
+        assert!(is_highlights_replay_banner(&ocr_words(&[("精彩回放", 0.16, 0.10)])));
+
+        // 底栏 `[Y 精彩回放]`（y≈0.925）不命中。
+        assert!(!is_highlights_replay_banner(&ocr_words(&[("精彩回放", 0.44, 0.925)])));
+
+        // 带「全场」（全场统计页）或「前往比赛」（菜单页）反证词不命中。
+        assert!(!is_highlights_replay_banner(&ocr_words(&[
+            ("精彩回放", 0.44, 0.925),
+            ("全场", 0.50, 0.25),
+        ])));
+        assert!(!is_highlights_replay_banner(&ocr_words(&[
+            ("精彩回放", 0.22, 0.22),
+            ("前往比赛", 0.15, 0.25),
+        ])));
+    }
+
+    #[test]
+    fn highlights_replay_banner_triggers_rt_skip_in_match_advance() {
+        let o = ocr_words(&[("精彩回放", 0.16, 0.10)]);
+        let hit = in_match_advance_for(Some(&o), None, true)
+            .expect("顶部精彩回放必须命中快通道");
+        assert!(hit.use_trigger, "精彩回放横幅必须按 RT");
+        assert_eq!(hit.hold_ms, 800);
+        assert!(hit.reason.contains("RT"), "reason={}", hit.reason);
+        assert!(hit.reason.contains("国服"), "reason={}", hit.reason);
+
+        // 国际服措辞不带「国服」前缀，但同样按 RT。
+        let hit_intl = in_match_advance_for(Some(&o), None, false)
+            .expect("国际服顶部精彩回放也必须命中");
+        assert!(hit_intl.use_trigger);
+        assert!(!hit_intl.reason.contains("国服"), "reason={}", hit_intl.reason);
+
+        // 底栏「精彩回放」或带反证词不触发回放跳过。
+        assert!(in_match_advance_for(Some(&ocr_words(&[("精彩回放", 0.44, 0.925)])), None, true)
+            .is_none());
+        assert!(in_match_advance_for(
+            Some(&ocr_words(&[("精彩回放", 0.16, 0.10), ("全场", 0.50, 0.25)])),
+            None,
+            true,
+        )
+        .is_none());
     }
 }

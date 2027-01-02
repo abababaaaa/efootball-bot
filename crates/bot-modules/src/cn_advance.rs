@@ -160,11 +160,117 @@ impl ClickPoint {
     }
 }
 
+/// 危险/非推进词：按钮词或合并行一旦包含任意一项，一律跳过，绝不点击
+/// （实机 2027-01-02 13:30:39：全场统计底栏合并行含 `[Y 精彩回放]`，中心点进回放卡死 15 分钟）。
+const DANGER_WORDS: [&str; 8] = [
+    "精彩回放",
+    "比赛回放",
+    "比賽回放",
+    "重新开始",
+    "放弃",
+    "放棄",
+    "取消",
+    "返回",
+];
+
+/// 第二档合并行（及单词按钮）允许的最大归一化宽度：
+/// 超过 0.45 说明是屏幕左右两枚不同按钮被同行合并，其中点会砸在中间按钮（如 `[Y 精彩回放]`）上。
+const MAX_MERGED_ROW_WIDTH: f64 = 0.45;
+
+fn has_danger_word(norm: &bot_vision::OcrText) -> bool {
+    DANGER_WORDS.iter().any(|w| norm.contains(w))
+}
+
+/// 纯 ASCII 字母数字且长度 ≤ 3 的短关键词（如 `"OK"`）必须按独立词边界匹配，
+/// 避免在 `"BANGKOK UNITED"` / `"BROOKLYN"` / `"LOOK"` 等英文词里子串误命中。
+fn is_short_ascii_keyword(key: &str) -> bool {
+    let k = key.trim();
+    !k.is_empty() && k.len() <= 3 && k.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// 在原始文本里按 ASCII 字母数字边界匹配短 ASCII 关键词（全角先转半角，保留空格/标点/中文作边界）。
+fn contains_ascii_whole_word(raw: &str, key: &str) -> bool {
+    let target = key.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let ok_alias = target.eq_ignore_ascii_case("OK");
+    let mut token = String::new();
+    let check = |tok: &mut String| -> bool {
+        if tok.is_empty() {
+            return false;
+        }
+        let hit = tok.eq_ignore_ascii_case(target)
+            || (ok_alias && tok.eq_ignore_ascii_case("0K"));
+        tok.clear();
+        hit
+    };
+    for ch in raw.chars() {
+        let ch = match ch {
+            '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+            _ => ch,
+        };
+        if ch.is_ascii_alphanumeric() {
+            token.push(ch);
+        } else if check(&mut token) {
+            return true;
+        }
+    }
+    check(&mut token)
+}
+
+fn matches_keyword(raw: &str, norm: &bot_vision::OcrText, key: &str) -> bool {
+    if key.trim().is_empty() {
+        return false;
+    }
+    if is_short_ascii_keyword(key) {
+        contains_ascii_whole_word(raw, key)
+    } else {
+        norm.contains(key)
+    }
+}
+
+/// 剥离归一化按钮文本前导的按键图标提示（如 `rt`/`a`/`b`/`x`/`y`/`c`），仅当余下部分仍含关键词时生效。
+fn strip_button_prefix<'a>(norm_str: &'a str, key_norm: &str) -> &'a str {
+    const PREFIXES: [&str; 13] = [
+        "rt", "lt", "rb", "lb", "r1", "r2", "l1", "l2", "a", "b", "x", "y", "c",
+    ];
+    for p in PREFIXES {
+        if let Some(rest) = norm_str.strip_prefix(p) {
+            if rest.contains(key_norm) {
+                return rest;
+            }
+        }
+    }
+    norm_str
+}
+
+/// 判断第一档单词是否属于紧凑按钮文本：允许带按键图标前缀或箭头后缀（归一化后符号已清除），
+/// 剥离前导按键提示后长度 ≤ `key + 2`，或整体归一化长度 ≤ `key + 4`。
+fn is_compact_button_word(norm: &bot_vision::OcrText, key: &str) -> bool {
+    let key_norm = bot_vision::OcrText::new(key);
+    let key_len = key_norm.norm().chars().count();
+    let norm_str = norm.norm();
+    let norm_len = norm_str.chars().count();
+    let stripped_len = strip_button_prefix(norm_str, key_norm.norm()).chars().count();
+    stripped_len <= key_len + 2 || norm_len <= key_len + 4
+}
+
+/// 判断 OCR 帧中是否存在任意给定推进词（短 ASCII 词如 `"OK"` 走整词边界，不误中队名/人名子串）。
+pub fn ocr_contains_any(ocr: &OcrResult, words: &[&str]) -> bool {
+    ocr.words.iter().any(|w| {
+        let norm = w.norm();
+        words.iter().any(|k| matches_keyword(&w.text, &norm, k))
+    })
+}
+
 /// 在帧上找推进按钮的落点（归一化）：先看**下半屏**（y>0.55）里的推进词，取最靠下、
 /// 同高取最靠右的一枚；OCR 整帧漏读按钮字时（段位积分页常见）交给调用方的兜底坐标。
 ///
-/// 分两档的理由见模块文档：整词/短行（长度 ≤ 关键词+2，如「确定」「RT下一步」）优先，
-/// 只有整帧都找不到短行时才退回合并长行的中心。
+/// 分两档加三层防误点：
+/// 1. 短 ASCII 关键词（如 `"OK"`）只按整词边界匹配，避免 `"BANGKOK UNITED"` 等队名误中；
+/// 2. 第一档紧凑单词放宽合理按键图标装饰（如 `"RT 下一步 >"`、`"A 确认"`），并跳过含危险词的词框；
+/// 3. 第二档合并行中心禁止命中含危险词（`"精彩回放"` / `"取消"` / `"返回"` 等）或跨度过宽（`w > 0.45`）的行。
 pub fn find_button(ocr: &OcrResult, words: &[&str]) -> Option<(f64, f64, &'static str)> {
     let keys: Vec<&str> = if words.is_empty() {
         ADVANCE_WORDS.to_vec()
@@ -175,16 +281,17 @@ pub fn find_button(ocr: &OcrResult, words: &[&str]) -> Option<(f64, f64, &'stati
     // 第一档：单独的词（未被行合并拉长）—— 中心点一定落在按钮上。
     let mut compact: Option<&bot_vision::OcrWord> = None;
     for w in &ocr.words {
-        if w.center_y() < 0.55 {
-            continue; // 顶栏页签/标题行不参与（推进键只在下半屏）
+        if w.center_y() < 0.55 || w.w > MAX_MERGED_ROW_WIDTH {
+            continue; // 顶栏页签/标题行或异常宽框不参与（推进键只在下半屏）
         }
         let norm = w.norm();
-        let Some(key) = keys.iter().find(|k| norm.contains(*k)) else {
+        if has_danger_word(&norm) {
             continue;
-        };
-        // 词文本长度不超过「关键词 + 2」才认为是整词/短行。
-        let len = norm.norm().chars().count();
-        if len > key.chars().count() + 2 {
+        }
+        let matched = keys
+            .iter()
+            .any(|k| matches_keyword(&w.text, &norm, k) && is_compact_button_word(&norm, k));
+        if !matched {
             continue;
         }
         if compact.is_none() || better(w, compact.unwrap()) {
@@ -195,15 +302,18 @@ pub fn find_button(ocr: &OcrResult, words: &[&str]) -> Option<(f64, f64, &'stati
         return Some((w.x, w.y, "按钮位置"));
     }
 
-    // 第二档：合并长行的中心（长行中心不可信，但总比没有落点强）。
+    // 第二档：合并长行的中心（长行中心不可信，必须同时过「无危险词」与「横向跨度 ≤ 0.45」两道守卫）。
     let mut row: Option<&bot_vision::OcrLine> = None;
     let lines = ocr.lines();
     for l in &lines {
-        if l.y < 0.55 {
+        if l.y < 0.55 || l.w > MAX_MERGED_ROW_WIDTH {
             continue;
         }
         let norm = bot_vision::OcrText::new(&l.text);
-        if !keys.iter().any(|k| norm.contains(*k)) {
+        if has_danger_word(&norm) {
+            continue;
+        }
+        if !keys.iter().any(|k| matches_keyword(&l.text, &norm, k)) {
             continue;
         }
         let ok = match row {
@@ -242,6 +352,46 @@ pub fn locate_click_point(
     locate_click_point_with_frame(ocr, fallback, words, None, 0)
 }
 
+/// 底栏（y >= 0.82）存在 `[Y 精彩回放]` / 比赛回放提示，或右下角（x >= 0.65）出现推进键提示
+/// （含被拆词的 `"RT"` + `"下一"` + `"步"`）：说明本页是带底栏按钮的全场统计页，而非左侧白卡
+/// 「球员评价」页，不得退进 `locate_result_card` 的盲猜标定落点 `(0.130, 0.215)`。
+fn has_bottom_action_bar(ocr: &OcrResult) -> bool {
+    let mut bottom_right: Vec<&bot_vision::OcrWord> = Vec::new();
+    for w in &ocr.words {
+        if w.center_y() < 0.82 {
+            continue;
+        }
+        let norm = w.norm();
+        if norm.contains("精彩回放") || norm.contains("比赛回放") {
+            return true;
+        }
+        if w.x >= 0.65 {
+            if contains_ascii_whole_word(&w.text, "RT")
+                || contains_ascii_whole_word(&w.text, "OK")
+            {
+                return true;
+            }
+            bottom_right.push(w);
+        }
+    }
+    if ocr.lines().iter().any(|l| {
+        if l.y < 0.82 {
+            return false;
+        }
+        let norm = bot_vision::OcrText::new(&l.text);
+        norm.contains("精彩回放") || norm.contains("比赛回放")
+    }) {
+        return true;
+    }
+    bottom_right.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let right_joined: String = bottom_right.iter().map(|w| w.text.as_str()).collect();
+    let right_norm = bot_vision::OcrText::new(&right_joined);
+    right_norm.contains("下一步")
+        || right_norm.contains("继续")
+        || right_norm.contains("确认")
+        || right_norm.contains("确定")
+}
+
 /// 同 [`locate_click_point`]，额外拿得到本帧像素与轮数，从而启用第 3 档白卡探针。
 ///
 /// `attempt` 只影响第 3 档里三个标定落点的轮转（版式 A / 版式 B / 折中），
@@ -260,7 +410,9 @@ pub fn locate_click_point_with_frame(
         return ClickPoint::new(x, y, "兜底坐标");
     }
     if let Some(hit) = bot_vision::locate_result_card(Some(ocr), frame, attempt) {
-        return ClickPoint::new(hit.x, hit.y, hit.where_);
+        if !(hit.where_ == "白卡标定落点" && has_bottom_action_bar(ocr)) {
+            return ClickPoint::new(hit.x, hit.y, hit.where_);
+        }
     }
     ClickPoint::new(DEFAULT_X, DEFAULT_Y, "国服右下兜底坐标")
 }
@@ -879,5 +1031,109 @@ mod tests {
             "落点不应完全相同：{points:?}"
         );
         assert!(actions.contains(&StepOutcome::Act(ActionKind::Back)));
+    }
+
+    #[test]
+    fn bangkok_united_does_not_match_ok_button() {
+        // 实机 2027-01-02 事故：队名 BANGKOK UNITED（y≈0.557）里的 "ok" 子串曾误中 ADVANCE_WORDS 中的 "OK"。
+        let false_hits = ocr(vec![
+            ("BANGKOK UNITED", 0.320, 0.557, 0.22),
+            ("BROOKLYN", 0.520, 0.620, 0.14),
+            ("LOOK", 0.680, 0.700, 0.08),
+        ]);
+        assert!(
+            find_button(&false_hits, ADVANCE_WORDS.as_slice()).is_none(),
+            "队名/英文词子串含 ok 不得命中第一档或第二档"
+        );
+        assert!(
+            !ocr_contains_any(&false_hits, ADVANCE_WORDS.as_slice()),
+            "ocr_contains_any 也不得把 BANGKOK UNITED 误判为推进词"
+        );
+
+        // 独立词 "OK"（以及带按钮前缀 / 0K）仍必须正常命中
+        let with_ok = ocr(vec![
+            ("BANGKOK UNITED", 0.320, 0.557, 0.22),
+            ("OK", 0.860, 0.910, 0.06),
+        ]);
+        let hit = find_button(&with_ok, ADVANCE_WORDS.as_slice()).expect("独立 OK 必须命中");
+        assert!((hit.0 - 0.860).abs() < 1e-9 && (hit.1 - 0.910).abs() < 1e-9);
+        assert_eq!(hit.2, "按钮位置");
+
+        let with_prefixed_ok = ocr(vec![("RT OK >", 0.870, 0.920, 0.10)]);
+        let hit2 = find_button(&with_prefixed_ok, ADVANCE_WORDS.as_slice()).expect("RT OK > 必须命中");
+        assert_eq!(hit2.2, "按钮位置");
+    }
+
+    #[test]
+    fn fulltime_bottom_bar_never_clicks_highlights_replay() {
+        // 实机 2027-01-02 13:30:39（133039_dump.png）场景 1：
+        // 右侧 "RT 下一步 >" 单框可读时，第一档放宽按钮装饰后应直接命中右侧按钮位置。
+        let intact = ocr(vec![
+            ("Y", 0.390, 0.925, 0.03),
+            ("精彩回放", 0.500, 0.925, 0.16),
+            ("RT 下一步 >", 0.880, 0.925, 0.14),
+        ]);
+        let hit = find_button(&intact, ADVANCE_WORDS.as_slice()).expect("单框 RT 下一步 > 必须命中");
+        assert!((hit.0 - 0.880).abs() < 1e-9);
+        assert_eq!(hit.2, "按钮位置");
+
+        // 场景 2："下一步" 被拆成 "下一" + "步" 迫使走第二档合并行（含 "精彩回放" 且跨度 > 0.45）：
+        // find_button 必须返回 None，locate_click_point 落回安全的右下兜底 (0.870, 0.920)，绝不点进回放区。
+        let split_bar = ocr(vec![
+            ("Y", 0.390, 0.925, 0.03),
+            ("精彩回放", 0.500, 0.925, 0.16),
+            ("RT", 0.800, 0.925, 0.04),
+            ("下一", 0.870, 0.925, 0.05),
+            ("步", 0.920, 0.925, 0.03),
+        ]);
+        assert!(
+            find_button(&split_bar, ADVANCE_WORDS.as_slice()).is_none(),
+            "跨栏合并行含精彩回放且超宽时绝不能返回合并行中心"
+        );
+        let pt = locate_click_point(&split_bar, None, ADVANCE_WORDS.as_slice());
+        assert_eq!((pt.x, pt.y), (DEFAULT_X, DEFAULT_Y));
+        assert_eq!(pt.where_, "国服右下兜底坐标");
+        assert!(
+            !(0.35..=0.65).contains(&pt.x),
+            "落点绝不能进入 [Y 精彩回放] 区域，实际 x={:.3}",
+            pt.x
+        );
+
+        // 场景 3：即使宽度 ≤ 0.45，只要合并行含危险词（精彩回放 / 比赛回放 / 返回 等）也必须跳过。
+        let narrow_danger = ocr(vec![
+            ("精彩回放", 0.620, 0.925, 0.14),
+            ("下一", 0.820, 0.925, 0.05),
+            ("步", 0.880, 0.925, 0.03),
+        ]);
+        assert!(find_button(&narrow_danger, ADVANCE_WORDS.as_slice()).is_none());
+
+        // 场景 4：即使不含危险词，只要合并行横向跨度 > 0.45（左右两枚不同按钮被合并）也必须跳过。
+        let wide_harmless = ocr(vec![
+            ("球员数据", 0.200, 0.925, 0.14),
+            ("下一", 0.850, 0.925, 0.05),
+            ("步", 0.910, 0.925, 0.03),
+        ]);
+        assert!(find_button(&wide_harmless, ADVANCE_WORDS.as_slice()).is_none());
+        let pt_wide = locate_click_point(&wide_harmless, None, ADVANCE_WORDS.as_slice());
+        assert_eq!((pt_wide.x, pt_wide.y), (DEFAULT_X, DEFAULT_Y));
+
+        // 场景 5：单词框本身同时含危险词与推进词，第一档也必须跳过。
+        let danger_word = ocr(vec![("取消确认", 0.500, 0.900, 0.12)]);
+        assert!(find_button(&danger_word, ADVANCE_WORDS.as_slice()).is_none());
+
+        // 场景 6：带 `"全场"` 标题 + 底栏 `[Y 精彩回放]` / 拆词 `[RT 下一 步]` 时，
+        // 不得被 `locate_result_card` 的盲猜 `"白卡标定落点"` 吸到左上 (0.130, 0.215)，
+        // 必须落回安全的右下兜底 (0.870, 0.920)。
+        let fulltime_with_title = ocr(vec![
+            ("全场", 0.500, 0.080, 0.08),
+            ("Y", 0.390, 0.925, 0.03),
+            ("精彩回放", 0.500, 0.925, 0.16),
+            ("RT", 0.800, 0.925, 0.04),
+            ("下一", 0.870, 0.925, 0.05),
+            ("步", 0.920, 0.925, 0.03),
+        ]);
+        let pt_ft = locate_click_point(&fulltime_with_title, None, ADVANCE_WORDS.as_slice());
+        assert_eq!((pt_ft.x, pt_ft.y), (DEFAULT_X, DEFAULT_Y));
+        assert_eq!(pt_ft.where_, "国服右下兜底坐标");
     }
 }
