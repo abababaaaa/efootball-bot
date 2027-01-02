@@ -414,6 +414,11 @@ pub enum ActionReceipt {
 /// （否则引擎会拖进七个模块，引擎单测就得加载整套业务）。
 /// 上层用一个薄适配器把两者接起来即可。
 pub trait ModuleBrain {
+    /// 物品购买期间由场景独占弹窗处理，避免普通确认抢先付款。
+    fn handles_item_prompts(&self) -> bool {
+        false
+    }
+
     /// 跑一轮，返回动作意图。
     fn step(&mut self, frame: &ModuleFrame<'_>) -> ModuleStep;
     /// 当前是否在比赛中。
@@ -1726,7 +1731,8 @@ impl<I: EngineIo> Engine<I> {
         // 赛中推进提示先于普通业务动作，冷却期间同样占用本拍。
         // 比赛上下文内若弹出「下一步/继续/跳过」覆盖层被归为 `HasConfirm` 且未命中多键弹窗焦点时，
         // 同样立即走快通道按 A（避免右下角 y>0.92 按钮落在 `popup::find_buttons` 范围外导致干等）。
-        let hint = if can_prompt
+        let buying_items = self.brain.as_ref().is_some_and(|brain| brain.handles_item_prompts());
+        let hint = if can_prompt && !buying_items
             && (page == Screen::InMatch
                 || (page == Screen::HasConfirm && self.session.in_match()))
         {
@@ -1783,8 +1789,18 @@ impl<I: EngineIo> Engine<I> {
                 let text: String = ocr.words.iter().map(|w| w.text.as_str()).collect();
                 text.contains("付款确认") || (text.contains("获得") && text.to_ascii_uppercase().contains("OK"))
             });
+        // 联赛物品列表或付款框误分类为通用确认时，先由购买流程核验。
+        let league_item_prompt = page == Screen::HasConfirm
+            && matches!(self.session.module_id(), Some(bot_core::catalog::ids::INTL_LEAGUE
+                | bot_core::catalog::ids::CN_MY_LEAGUE | bot_core::catalog::ids::CN_SWAP_TEST))
+            && self.brain.is_some()
+            && self.io.ocr_result().is_some_and(|ocr| {
+                let text: String = ocr.words.iter().map(|w| w.text.as_str()).collect();
+                ["我的联赛物品", "使用物品", "消耗我的联赛积分", "覆盖"]
+                    .iter().any(|word| text.contains(word))
+            });
         let popup = if page == Screen::HasConfirm && can_prompt && !cn_popup_yield && !stud_transaction
-            && !cn_giftcode_dialog && !ladder_mode_dialog
+            && !cn_giftcode_dialog && !ladder_mode_dialog && !league_item_prompt && !buying_items
         {
             self.io.popup_probe()
         } else { None };
@@ -2125,7 +2141,7 @@ impl<I: EngineIo> Engine<I> {
 
         if side_effect_acted {
             decision.action = ActionKind::None;
-        } else if !(observation.screen == Screen::PaymentConfirmDialog
+        } else if !buying_items && !(observation.screen == Screen::PaymentConfirmDialog
             && self.session.module_id() == Some(bot_core::catalog::ids::INTL_STUD_BUY)
             && module_submitted_action.is_some())
         {
@@ -4650,6 +4666,28 @@ mod tests {
             "第 1、2 轮按 A，第 3 轮后台点击，第 4 轮试 RT"
         );
         assert_eq!(e.io_mut().clicks, vec![(0.92, 0.93)]);
+    }
+
+    #[test]
+    fn league_item_prompts_reach_the_buyer_before_generic_popup_handling() {
+        for (page, title) in [
+            (Screen::HasConfirm, "使用物品 3,000 取消"),
+            (Screen::HasConfirm, "我的联赛物品"),
+        ] {
+            let mut io = FakeIo::new(vec![obs(page)]);
+            io.ocr = Some(OcrSnapshot {
+                words: vec![OcrSnapshotWord {
+                    text: title.into(), x: 0.5, y: 0.4, w: 0.2, h: 0.05,
+                }],
+                ..Default::default()
+            });
+            io.popups.push_back(Some(popup_probe(PopupAction::PressConfirm, "默认焦点")));
+            let mut e = Engine::new(io, cfg());
+            e.start(bot_core::catalog::ids::INTL_LEAGUE, None).unwrap();
+            e.set_brain(Box::new(UpBrain));
+            e.step();
+            assert_eq!(e.io_mut().actions, vec![ActionKind::Up]);
+        }
     }
 
     #[test]

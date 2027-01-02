@@ -198,6 +198,11 @@ pub struct ModuleConfig {
 
 /// 一个挂机模块。
 pub trait Scenario {
+    /// 物品购买期间由场景独占弹窗处理，避免普通确认抢先付款。
+    fn handles_item_prompts(&self) -> bool {
+        false
+    }
+
     /// 模块 id（必须等于 `catalog::ids::*`）。
     fn id(&self) -> &'static str;
 
@@ -413,7 +418,9 @@ pub fn advance(ctx: &ModuleContext<'_>) -> StepOutcome {
 
     // 2) 24 屏精确分类页（对齐正式版 `MatchBrain.Decide`）
     match ctx.screen {
-        Screen::KeyMatchDialog | Screen::PurchaseDialog => {
+        // 只有 ItemPurchase 可在核验后发出付款键。
+        Screen::PurchaseDialog => return StepOutcome::Act(ActionKind::Back),
+        Screen::KeyMatchDialog => {
             // 默认焦点在下方「取消」，先上移再确认
             return StepOutcome::Act(ActionKind::UpConfirm);
         }

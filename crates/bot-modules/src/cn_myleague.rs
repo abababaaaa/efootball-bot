@@ -832,6 +832,10 @@ impl CnMyLeague {
 }
 
 impl Scenario for CnMyLeague {
+    fn handles_item_prompts(&self) -> bool {
+        self.purchase.phase() == crate::purchase::PurchasePhase::Buying
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.queue.on_receipt(action, receipt);
         self.purchase.on_action_receipt(action, receipt);

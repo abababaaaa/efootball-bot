@@ -236,6 +236,10 @@ impl ModuleBrain for BrainAdapter {
         self.inner.on_game_restarted(success);
     }
 
+    fn handles_item_prompts(&self) -> bool {
+        self.inner.handles_item_prompts()
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.inner.on_action_receipt(action, receipt);
     }

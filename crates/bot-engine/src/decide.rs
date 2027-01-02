@@ -525,10 +525,10 @@ pub fn decide_with(
             reason: "关键比赛弹窗：上移点 OK".into(),
         },
         Screen::PurchaseDialog => Decision {
-            action: ActionKind::UpConfirm,
+            action: ActionKind::Back,
             match_finished: false,
             key_match: false,
-            reason: "购买确认：上移到价格按钮".into(),
+            reason: "未获物品购买流程授权，取消付款".into(),
         },
         Screen::PaymentConfirmDialog => Decision {
             action: ActionKind::Confirm,

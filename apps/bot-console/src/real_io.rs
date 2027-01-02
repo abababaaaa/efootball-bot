@@ -1446,7 +1446,11 @@ impl EngineIo for RealIo {
             };
             let ui_changed = local.changed(self.submitted_ui, self.last_dhash, self.last_submit_dhash);
             // 异步回包可能来自切页前。尺寸或控件变化时先复核，避免旧文字与新按钮组合。
-            if self.submitted_ui.is_some_and(|prior| prior != local) {
+            // 物品列表滚动不改变弹窗、尺寸或按钮。画面已变就不能把上一行 OCR 配给当前白底。
+            let item_list_changed = ui_changed && self.submitted_ui.is_some()
+                && (self.last_screen == Screen::ItemList
+                    || self.last_ocr.words.iter().any(|w| w.text.contains("我的联赛物品")));
+            if item_list_changed || self.submitted_ui.is_some_and(|prior| prior != local) {
                 fresh_ocr_ready = false;
                 self.force_ocr = true;
                 self.roi_force_full = true;

@@ -565,7 +565,7 @@ pub fn detect_focused_item_text(
             .total_cmp(&b.y)
     });
 
-    let mut scored: Vec<(f64, f64, String)> = lines
+    let scored: Vec<(f64, f64, String)> = lines
         .into_iter()
         .map(|l| (row_median(bgra, w, h, l.y, l.h), l.y, l.text))
         .collect();
@@ -591,13 +591,16 @@ pub fn detect_focused_item_text(
     if brightest_min - darkest_rest < WHITE_GAP {
         return None;
     }
-    // 取白底组里最靠上的一行（标题在上、副标题在下）。
-    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
-    bright
-        .iter()
-        .filter_map(|i| scored.get(*i))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|s| s.2.clone())
+    // 标题、副标题属于同一张卡。滚动时两张卡同时亮起不能用上方标题付款。
+    let first = &scored[bright[0]];
+    let last = &scored[*bright.last()?];
+    if last.1 - first.1 > 0.085 || bright.iter().skip(1).any(|&i| {
+        let text = &scored[i].2;
+        text.contains("经验") || text.contains("状态") || text.contains("教练") || text.contains("99")
+    }) {
+        return None;
+    }
+    Some(first.2.clone())
 }
 
 /// 扫描方向（正式版 `ItemScanAction`）。
@@ -1054,6 +1057,13 @@ mod tests {
             Some("主教练强化1000"),
             "白底组里取最靠上那一行（标题在上）"
         );
+    }
+
+    #[test]
+    fn rolling_between_exp_and_control_is_ambiguous() {
+        let ocr = screen(&[("经验值:4x", 0.5, 0.58, 0.03), ("控球99", 0.5, 0.75, 0.03)]);
+        let frame = frame_with_white_rows(320, 180, &[(0.54, 0.62), (0.71, 0.79)]);
+        assert!(detect_focused_item_text(Some((&frame, 320, 180)), &ocr).is_none());
     }
 
     #[test]
