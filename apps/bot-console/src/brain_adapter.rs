@@ -20,7 +20,7 @@
 //! - 这里做一次转换：中性结构 → 带能力的结构
 //! - 配置从 `AppConfig` 拍快照传进去（模块只读）
 
-use bot_core::config::AppConfig;
+use bot_core::config::{AppConfig, MatchLimits};
 use bot_engine::{ActionKind, ModuleBrain, ModuleFrame, ModuleStep, OcrSnapshot};
 use bot_modules::{ModuleConfig, ModuleContext, Scenario, StepOutcome};
 use bot_vision::{OcrResult, OcrWord};
@@ -51,9 +51,10 @@ pub fn snapshot_to_ocr(snap: &OcrSnapshot) -> OcrResult {
 fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
     use bot_core::catalog::ids;
 
+    let limits = cfg.match_limits(module_id);
     let mut mc = ModuleConfig {
-        stop_after_matches: cfg.MyLeague.StopAfterMatches.max(0) as u64,
-        stop_after_key_matches: cfg.MyLeague.StopAfterKeyMatches.max(0) as u64,
+        stop_after_matches: limits.matches,
+        stop_after_key_matches: limits.key_matches,
         stop_at_division: 0,
         difficulty: cfg.MyLeague.Difficulty.clone(),
         event_level: String::new(),
@@ -81,40 +82,30 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
 
     match module_id {
         ids::INTL_SWAP_TEST | ids::CN_SWAP_TEST => {
-            mc.stop_after_matches = 0;
-            mc.stop_after_key_matches = 0;
             mc.buy_exp_boost = false;
             mc.buy_coach_boost = false;
             mc.buy_condition_boost = false;
             mc.only_key_matches = false;
         }
         ids::INTL_WEEKLY => {
-            mc.stop_after_matches = cfg.Weekly.StopAfterMatches.max(0) as u64;
-            mc.stop_after_key_matches = 0;
             mc.event_level = cfg.Weekly.EventLevel.clone();
             mc.auto_swap_every_matches = 0;
             mc.after_complete_module = cfg.Weekly.AfterCompleteModule.clone();
             mc.only_key_matches = false;
         }
         ids::INTL_LADDER => {
-            mc.stop_after_matches = cfg.AiLadder.StopAfterMatches.max(0) as u64;
-            mc.stop_after_key_matches = 0;
             mc.stop_at_division = cfg.AiLadder.StopAtDivision;
             mc.auto_swap_every_matches = 0;
             mc.only_key_matches = false;
         }
         ids::CN_WEEKLY => {
             // 国服周活动的难度/等级与「我的联赛」是两套设置，不能互灌。
-            mc.stop_after_matches = cfg.CnWeekly.StopAfterMatches.max(0) as u64;
-            mc.stop_after_key_matches = 0;
             mc.difficulty = cfg.CnWeekly.Difficulty.clone();
             mc.auto_swap_every_matches = 0;
             mc.after_complete_module = cfg.CnWeekly.AfterCompleteModule.clone();
             mc.only_key_matches = false;
         }
         ids::CN_MY_LEAGUE => {
-            mc.stop_after_matches = cfg.CnMyLeague.StopAfterMatches.max(0) as u64;
-            mc.stop_after_key_matches = cfg.CnMyLeague.StopAfterKeyMatches.max(0) as u64;
             mc.difficulty = cfg.CnMyLeague.Difficulty.clone();
             mc.auto_swap_every_matches = if cfg.CnMyLeague.AutoSwapMaxLevel { cfg.CnMyLeague.AutoSwapEveryMatches.max(1) as _ } else { 0 };
             mc.buy_exp_boost = cfg.CnMyLeague.BuyExpBoost;
@@ -126,8 +117,6 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
             mc.skip_normal_match_delay_s = cfg.CnMyLeague.SkipNormalMatchDelaySeconds.max(0) as u64;
         }
         ids::CN_GIFT_CODE => {
-            mc.stop_after_matches = 0;
-            mc.stop_after_key_matches = 0;
             mc.auto_swap_every_matches = 0;
             mc.only_key_matches = false;
             // 已经被用过的礼包码即使仍然勾选，下次也不再输入游戏。
@@ -145,9 +134,7 @@ fn module_config(cfg: &AppConfig, module_id: &str) -> ModuleConfig {
                 .cloned()
                 .collect();
         }
-        ids::INTL_STUD_BUY | ids::INTL_STUD_TRAIN => {
-            mc.stop_after_matches = 0;
-            mc.stop_after_key_matches = 0;
+        ids::CN_DAILY | ids::INTL_STUD_BUY | ids::INTL_STUD_TRAIN => {
             mc.auto_swap_every_matches = 0;
             mc.only_key_matches = false;
         }
@@ -183,13 +170,21 @@ pub fn create_runtime_scenario(
 /// 模块状态机适配器。
 pub struct BrainAdapter {
     inner: Box<dyn Scenario>,
-    cfg: AppConfig,
+    cfg: ModuleConfig,
 }
 
 impl BrainAdapter {
-    pub fn new(mut inner: Box<dyn Scenario>, cfg: AppConfig) -> Self {
-        let init_mc = module_config(&cfg, inner.id());
-        inner.apply_config(&init_mc);
+    pub fn new(inner: Box<dyn Scenario>, cfg: AppConfig) -> Self {
+        let limits = cfg.match_limits(inner.id());
+        Self::with_limits(inner, &cfg, limits)
+    }
+
+    pub fn with_limits(mut inner: Box<dyn Scenario>, cfg: &AppConfig, limits: MatchLimits) -> Self {
+        let mut cfg = module_config(cfg, inner.id());
+        // 队列默认值与断点扣减只影响当前模块，不改写用户设置或接力目标。
+        cfg.stop_after_matches = limits.matches;
+        cfg.stop_after_key_matches = limits.key_matches;
+        inner.apply_config(&cfg);
         Self { inner, cfg }
     }
 
@@ -200,6 +195,13 @@ impl BrainAdapter {
 }
 
 impl ModuleBrain for BrainAdapter {
+    fn match_limits(&self) -> MatchLimits {
+        MatchLimits {
+            matches: self.cfg.stop_after_matches,
+            key_matches: self.cfg.stop_after_key_matches,
+        }
+    }
+
     fn step(&mut self, frame: &ModuleFrame<'_>) -> ModuleStep {
         let ocr = snapshot_to_ocr(frame.ocr);
         let ctx = ModuleContext {
@@ -210,7 +212,7 @@ impl ModuleBrain for BrainAdapter {
             key_matches: frame.key_matches,
             frame: frame.frame,
             dets: frame.dets,
-            config: module_config(&self.cfg, self.inner.id()),
+            config: self.cfg.clone(),
         };
 
         match self.inner.step(&ctx) {
@@ -228,8 +230,7 @@ impl ModuleBrain for BrainAdapter {
 
     fn reset(&mut self) {
         self.inner.reset();
-        let mc = module_config(&self.cfg, self.inner.id());
-        self.inner.apply_config(&mc);
+        self.inner.apply_config(&self.cfg);
     }
 
     fn on_game_restarted(&mut self, success: bool) {
@@ -238,6 +239,10 @@ impl ModuleBrain for BrainAdapter {
 
     fn handles_item_prompts(&self) -> bool {
         self.inner.handles_item_prompts()
+    }
+
+    fn invalidate_plan(&mut self) {
+        self.inner.invalidate_plan();
     }
 
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {

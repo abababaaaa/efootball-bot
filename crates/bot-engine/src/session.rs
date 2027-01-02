@@ -379,7 +379,10 @@ impl Session {
     /// 所以合并成一个入口，避免模块漏调其中一半。
     pub fn observe_at(&mut self, obs: &Observation, now_ms: u64) -> MatchTick {
         self.observe(obs);
-        let tick = self.tracker.observe(obs.screen, now_ms, false);
+        use bot_core::catalog::ids;
+        let league = matches!(self.module_id(), Some(ids::INTL_LEAGUE | ids::CN_MY_LEAGUE));
+        let key_hint = league && (obs.screen == Screen::KeyMatchDialog || obs.key_match_hint);
+        let tick = self.tracker.observe(obs.screen, now_ms, key_hint);
         if tick.started {
             self.in_match = true;
         }
@@ -663,8 +666,7 @@ impl Session {
     /// 正式版原文（`BotEngine.cs:720-734`）：「全部完成 → 接力「{next.Name}」继续
     /// 挂机（同一会话，场次从 0 重新计数）」，同时把 `_matchBaseline` /
     /// `_keyMatchBaseline` 重置到当前值 —— 也就是「本模块自己的场次」从 0 数起，
-    /// 但**总统计不归零**。这里照抄：`matches_done`/`key_matches` 由引擎在调用前
-    /// 备份并合并（见 `Engine::tick` 的 `Done` 分支），会话内部先清 0。
+    /// 会话总数保留，成功切换后消费一次性接力目标。
     pub fn hand_off(&mut self, module_id: &str) -> Result<(), String> {
         if self.phase != SessionPhase::Running {
             return Err("只有运行中的会话才能接力".into());
@@ -684,6 +686,7 @@ impl Session {
         // 基线 = 接力那一刻的累计值：`matches_done` 继续累加（GUI 的「完成场次」
         // 是全程总数，用户要看的是「这一晚总共打了多少场」），而模块自己的
         // 停止条件用 `matches_done - match_baseline`，从 0 重新数起。
+        self.handoff_to = None;
         self.match_baseline = self.matches_done;
         self.key_baseline = self.key_matches;
         self.module_id = Some(module.id.to_string());

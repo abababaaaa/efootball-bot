@@ -426,6 +426,14 @@ pub trait ModuleBrain {
     /// 复位（游戏重启时）。
     fn reset(&mut self);
 
+    /// 接力到本场景时使用目标自身的上限，未配置则不限。
+    fn match_limits(&self) -> bot_core::config::MatchLimits {
+        Default::default()
+    }
+
+    /// 放弃当前导航计划，不伪造上一拍的动作回执。
+    fn invalidate_plan(&mut self) {}
+
     /// 引擎完成本拍动作执行后的回执通知。
     fn on_action_receipt(&mut self, _action: ActionKind, _receipt: ActionReceipt) {}
 
@@ -541,6 +549,8 @@ impl ModuleStep {
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
     pub screen: Screen,
+    /// 当前比赛的明确关键场文案，独立于页面分类的日志摘要。
+    pub key_match_hint: bool,
     /// 分类置信度 0~1。
     pub score: f64,
     /// 证据摘要（OCR 命中词 / 探针结论），写进 GUI 的「感知」行。
@@ -1034,6 +1044,12 @@ impl<I: EngineIo> Engine<I> {
         self.reset_navigation();
     }
 
+    fn invalidate_plan(&mut self) {
+        if let Some(brain) = self.brain.as_mut() {
+            brain.invalidate_plan();
+        }
+    }
+
     fn reset_navigation(&mut self) {
         self.recovery = Default::default();
         self.hold_since = None;
@@ -1318,7 +1334,9 @@ impl<I: EngineIo> Engine<I> {
                 self.stop_abnormal = true;
                 return LoopOutcome::Completed(format!("{reason}，45 秒未能复核，已停止操作"));
             }
-            self.recovery.review(now, since, "等待识别或新画面", &self.trace, &mut self.io);
+            if self.recovery.review(now, since, "等待识别或新画面", &self.trace, &mut self.io) {
+                self.invalidate_plan();
+            }
             return LoopOutcome::Continue;
         }
         if !observation.blind { self.hold_since = None; }
@@ -1344,7 +1362,9 @@ impl<I: EngineIo> Engine<I> {
                 let _ = self.session.stop();
                 return LoopOutcome::Completed("画面持续全黑，重建采集后仍未恢复".into());
             }
-            self.recovery.review(now, since, "等待非黑画面", &self.trace, &mut self.io);
+            if self.recovery.review(now, since, "等待非黑画面", &self.trace, &mut self.io) {
+                self.invalidate_plan();
+            }
             if self.last_black_log_ms.map_or(true, |t| now.saturating_sub(t) >= 30_000) {
                 self.last_black_log_ms = Some(now);
                 self.io.log("Warn", "画面全黑：已暂停操作，等待恢复（勿最小化游戏）");
@@ -1391,10 +1411,10 @@ impl<I: EngineIo> Engine<I> {
                 LoopRecovery::Refresh => {
                     self.io.log("Warn", &msg);
                     self.io.capture_frame("loop-recover", &msg);
+                    self.navigation = Default::default();
+                    self.invalidate_plan();
                     self.io.refresh_navigation();
-                    if let Some(brain) = self.brain.as_mut() {
-                        brain.on_action_receipt(self.last_action, ActionReceipt::Invalidated);
-                    }
+                    return LoopOutcome::Continue;
                 }
                 LoopRecovery::Halt => {
                     self.io.log("Error", &msg);
@@ -1463,6 +1483,7 @@ impl<I: EngineIo> Engine<I> {
                 return LoopOutcome::Continue;
             }
             ReconnectVerdict::Act => {
+                self.invalidate_plan();
                 // 按完之后至少等 2.5 秒：重连握手要好几秒，重复按键会被游戏
                 // 当成连点「重试」，直接判失败（正式版 `Delay(2500)`）。
                 let cooling = self
@@ -1526,6 +1547,7 @@ impl<I: EngineIo> Engine<I> {
                 self.stop_abnormal = true;
                 return LoopOutcome::Completed("页面持续跳变 15 秒，已停止操作".into());
             }
+            self.invalidate_plan();
             self.io.refresh_navigation();
             self.io.log("Debug", &format!("[导航] {} → {}，暂停发键并复核全图",
                 location.position.label(), page.label()));
@@ -1545,6 +1567,7 @@ impl<I: EngineIo> Engine<I> {
 
         if self.navigation.expected.is_some() && matches!(page, Screen::Unknown | Screen::Loading) {
             let since = *self.navigation.uncertain_since.get_or_insert(now);
+            self.invalidate_plan();
             if now.saturating_sub(since) < 3000 {
                 self.io.refresh_navigation();
                 return LoopOutcome::Continue;
@@ -1570,6 +1593,34 @@ impl<I: EngineIo> Engine<I> {
         let match_tick = self.session.observe_at(&observation, now);
         if match_tick.started {
             self.io.log("Info", "开始比赛（已进入比赛画面）");
+        }
+
+        // 必须先记账，再处理可能提前结束本拍的导航、发键和接力。
+        // 场次记账：只在 MatchPlay 等价层（Session）里 +1
+        if match_tick.ended_trusted {
+            self.session.record_match(match_tick.key_match);
+            let stats = self.session.stats(self.started);
+            self.io.report_stats(&stats);
+            // 文案对齐正式版 `MatchPlay.cs:118`：一行说清「打完了什么、用了多久、
+            // 累计几场、凭什么判定结束」。依据不能省 —— 场次虚高是这套脚本历史上
+            // 最大的投诉，用户拿日志对账时全靠这一个词区分「真终场」和「误判」。
+            self.io.log(
+                "Success",
+                &format!(
+                    "一场比赛结束（{}用时 {}，累计 {} 场；判定依据：{}）",
+                    if match_tick.key_match { "关键比赛，" } else { "" },
+                    match_tick.duration_text(),
+                    stats.matches_done,
+                    self.session.tracker().last_end_reason().label()
+                ),
+            );
+            if let Some(reason) = self.session.check_stop_condition(&self.config) {
+                self.io.log("Info", &reason);
+                let _ = self.session.stop();
+                self.halted = true;
+                self.stop_abnormal = false;
+                return LoopOutcome::Completed(reason);
+            }
         }
 
         // 判到「回到菜单」但本场还不到 1 分钟 —— 一律按识别误判处理，先打日志。
@@ -1644,6 +1695,7 @@ impl<I: EngineIo> Engine<I> {
             && matches!(page, Screen::Unknown|Screen::MainMenu|Screen::MatchHub|Screen::LeaguePage|Screen::PointsPage)
             && self.recovery.review(now, progress_at, "菜单无进展", &self.trace, &mut self.io)
         {
+            self.invalidate_plan();
             return LoopOutcome::Continue;
         }
 
@@ -1805,7 +1857,11 @@ impl<I: EngineIo> Engine<I> {
             self.io.popup_probe()
         } else { None };
         let popup_priority = popup.as_ref().is_some_and(|p| p.action != PopupAction::None);
-        let decision = if popup_priority {
+        // 公共导航或弹窗接管时场景看不见换页，回到同页也不能续发旧计划。
+        if popup_priority || hint.is_some() || route != navigation::Route::Scenario {
+            self.invalidate_plan();
+        }
+        let mut decision = if popup_priority {
             allow_idle = false;
             Decision { action: ActionKind::Confirm, match_finished: false, key_match: false,
                 reason: "优先处理已识别弹窗".into() }
@@ -1838,6 +1894,7 @@ impl<I: EngineIo> Engine<I> {
         } else if route == navigation::Route::Observe {
             if page == Screen::Unknown && self.session.streak() <= 2 {
                 self.io.refresh_navigation();
+                return LoopOutcome::Continue;
             }
             decide::Decision { action: ActionKind::None, match_finished: false, key_match: false, reason: "等待页面证据".into() }
         } else if let Some(brain) = self.brain.as_mut() {
@@ -1873,6 +1930,7 @@ impl<I: EngineIo> Engine<I> {
                         self.io.log(level, &text);
                     }
                     SideEffect::Capture { tag, reason } => self.io.capture_frame(&tag, &reason),
+                    // 场景主动请求下一帧核验，需保留前一帧的候选证据。
                     SideEffect::RefreshNavigation => self.io.refresh_navigation(),
                     SideEffect::BatchItemCompleted => {
                         self.flow_diag.reset();
@@ -2041,6 +2099,9 @@ impl<I: EngineIo> Engine<I> {
                                     .unwrap_or(target.as_str());
                                 match self.session.hand_off(&target) {
                                     Ok(()) => {
+                                        let limits = brain.match_limits();
+                                        self.config.stop_after_matches = limits.matches;
+                                        self.config.stop_after_key_matches = limits.key_matches;
                                         self.brain = Some(brain);
                                         // 换模块后必须清掉「同动作连续几拍」与
                                         // 「上次动作」——新模块的第一拍不该被
@@ -2129,14 +2190,6 @@ impl<I: EngineIo> Engine<I> {
                 self.session.in_match(),
                 self.config.result_a_key_count,
             )
-        };
-
-        // 结束判定一律以 `MatchTracker` 为准：共享 `decide` 的 `streak >= 3` 只是
-        // 「结算页按够 3 下」的意思，不能拿来当「这场比赛算不算打完」。
-        let mut decision = decide::Decision {
-            match_finished: match_tick.ended_trusted,
-            key_match: match_tick.key_match,
-            ..decision
         };
 
         if side_effect_acted {
@@ -2295,32 +2348,6 @@ impl<I: EngineIo> Engine<I> {
         // 「比赛 → 结算」的场次判定永远不成立，场次永远是 0。
         // 这个 bug 是 `--selftest` 端到端跑出来的，单测覆盖不到。
         self.last_screen = observation.screen;
-
-        // 场次记账：只在 MatchPlay 等价层（Session）里 +1
-        if decision.match_finished {
-            self.session.record_match(decision.key_match);
-            let stats = self.session.stats(self.started);
-            self.io.report_stats(&stats);
-            // 文案对齐正式版 `MatchPlay.cs:118`：一行说清「打完了什么、用了多久、
-            // 累计几场、凭什么判定结束」。依据不能省 —— 场次虚高是这套脚本历史上
-            // 最大的投诉，用户拿日志对账时全靠这一个词区分「真终场」和「误判」。
-            self.io.log(
-                "Success",
-                &format!(
-                    "一场比赛结束（{}用时 {}，累计 {} 场；判定依据：{}）",
-                    if decision.key_match { "关键比赛，" } else { "" },
-                    match_tick.duration_text(),
-                    stats.matches_done,
-                    self.session.tracker().last_end_reason().label()
-                ),
-            );
-            if let Some(reason) = self.session.check_stop_condition(&self.config) {
-                self.io.log("Info", &reason);
-                let _ = self.session.stop();
-                self.stop_abnormal = false;
-                return LoopOutcome::Completed(reason);
-            }
-        }
 
         LoopOutcome::Continue
     }
@@ -3663,6 +3690,79 @@ mod tests {
     }
 
     #[test]
+    fn weekly_handoff_counts_last_match_once_and_installs_target_limits() {
+        use bot_core::{catalog::ids, config::MatchLimits};
+        struct Target(MatchLimits);
+        impl ModuleBrain for Target {
+            fn step(&mut self, _: &ModuleFrame<'_>) -> ModuleStep { ModuleStep::Wait }
+            fn reset(&mut self) {}
+            fn in_match(&self) -> bool { false }
+            fn match_limits(&self) -> MatchLimits { self.0 }
+        }
+        for (weekly, league) in [(ids::INTL_WEEKLY, ids::INTL_LEAGUE), (ids::CN_WEEKLY, ids::CN_MY_LEAGUE)] {
+            for (matches, key_matches) in [(0, 0), (1, 0), (0, 1)] {
+                let mut c = cfg();
+                c.stop_after_matches = 5;
+                let mut e = Engine::new(FakeIo::new(vec![obs(Screen::FullTime)]), c);
+                e.start(weekly, Some(league)).unwrap();
+                e.set_brain(Box::new(DoneBrain("活动完成")));
+                e.set_brain_factory(Box::new(move |_| Some(Box::new(Target(MatchLimits { matches, key_matches })))));
+                e.session.record_match(true);
+                e.session.observe_at(&obs(Screen::InMatch), 0);
+                assert_eq!(e.step(), LoopOutcome::Continue);
+                assert_eq!(e.session.module_id(), Some(league));
+                assert_eq!(e.session.handoff_to(), None);
+                assert_eq!((e.session.matches_done(), e.session.key_matches()), (2, 1));
+                assert_eq!((e.session.module_matches_done(), e.session.module_key_matches()), (0, 0));
+                assert_eq!(e.io_mut().stats_reports.len(), 1);
+                for n in 1..=6 {
+                    e.session.record_match(n == 2);
+                    let stopped = e.session.check_stop_condition(&e.config).is_some();
+                    assert_eq!(stopped, matches == 1 || (key_matches == 1 && n >= 2));
+                }
+                assert_eq!(e.stats().matches_done, 8);
+            }
+        }
+    }
+
+    #[test]
+    fn weekly_limit_wins_over_done_and_no_final_tap_is_sent() {
+        let mut c = cfg();
+        c.stop_after_matches = 1;
+        let mut e = Engine::new(FakeIo::new(vec![obs(Screen::FullTime)]), c);
+        e.start("intlweekly", Some("intl")).unwrap();
+        e.set_brain(Box::new(DoneBrain("活动完成")));
+        e.set_brain_factory(Box::new(|_| panic!("已达上限不得接力")));
+        e.session.observe_at(&obs(Screen::InMatch), 0);
+        assert!(matches!(e.step(), LoopOutcome::Completed(_)));
+        assert!(e.io_mut().actions.is_empty());
+        assert_eq!(e.stats().matches_done, 1);
+    }
+
+    #[test]
+    fn key_cap_ignores_ordinary_match_then_stops_on_announced_key_match() {
+        for league in ["intl", "cnmyleague"] {
+            let mut c = cfg();
+            c.stop_after_key_matches = 1;
+            let mut e = Engine::new(FakeIo::new(vec![
+                obs(Screen::InMatch), obs(Screen::FullTime),
+                obs(Screen::KeyMatchDialog), obs(Screen::InMatch), obs(Screen::FullTime),
+            ]), c);
+            e.start(league, None).unwrap();
+            e.set_brain(Box::new(SilentBrain));
+            assert_eq!(e.step(), LoopOutcome::Continue);
+            assert_eq!(e.step(), LoopOutcome::Continue);
+            assert_eq!((e.stats().matches_done, e.stats().key_matches), (1, 0));
+            e.session.observe_at(&obs(Screen::LeaguePage), 5000);
+            e.io_mut().clock = 100_000;
+            assert_eq!(e.step(), LoopOutcome::Continue);
+            assert_eq!(e.step(), LoopOutcome::Continue);
+            assert!(matches!(e.step(), LoopOutcome::Completed(_)));
+            assert_eq!((e.stats().matches_done, e.stats().key_matches), (2, 1));
+        }
+    }
+
+    #[test]
     fn done_without_a_handoff_target_stops_the_session() {
         let mut e = Engine::new(FakeIo::new(vec![obs(Screen::MatchHub)]), cfg());
         e.start("intl", None).unwrap();
@@ -4536,6 +4636,33 @@ mod tests {
             assert_eq!(action, LoopRecovery::None);
             assert_eq!(progress, i > 0);
         }
+    }
+
+    #[test]
+    fn loop_refresh_revokes_plan_without_a_fake_receipt_or_another_step() {
+        struct Probe(std::rc::Rc<std::cell::Cell<bool>>);
+        impl ModuleBrain for Probe {
+            fn step(&mut self, _: &ModuleFrame<'_>) -> ModuleStep { panic!("刷新当拍不得执行旧决策") }
+            fn reset(&mut self) {}
+            fn in_match(&self) -> bool { false }
+            fn invalidate_plan(&mut self) { self.0.set(true); }
+            fn on_action_receipt(&mut self, _: ActionKind, _: ActionReceipt) { panic!("不应伪造单键回执") }
+        }
+        let flag = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut frame = obs(Screen::MainMenu);
+        frame.evidence = "主页".into();
+        let mut e = Engine::new(FakeIo::new(vec![frame]), cfg());
+        e.start("intl", None).unwrap();
+        e.set_brain(Box::new(Probe(flag.clone())));
+        for t in [0, 10_000] {
+            e.flow_diag.observe_page_recovery(Screen::MainMenu, Some("主页"), "", t);
+            e.flow_diag.observe_page_recovery(Screen::HasConfirm, Some("弹窗"), "", t + 4_000);
+        }
+        e.io_mut().clock = 20_000;
+        assert_eq!(e.step(), LoopOutcome::Continue);
+        assert!(flag.get());
+        assert!(e.io_mut().actions.is_empty());
+        assert_eq!(e.io_mut().nav_refreshes, 1);
     }
 
     #[test]

@@ -305,9 +305,9 @@ mod win {
             callback: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
             data: isize,
         ) -> i32;
-        pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-        pub fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
-        pub fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, alpha: u8, flags: u32) -> i32;
+        pub fn GetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32) -> isize;
+        pub fn SetWindowLongPtrW(hwnd: *mut std::ffi::c_void, index: i32, new_long: isize) -> isize;
+        pub fn SetLayeredWindowAttributes(hwnd: *mut std::ffi::c_void, cr_key: u32, alpha: u8, flags: u32) -> i32;
         pub fn GetLayeredWindowAttributes(hwnd: isize, cr_key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
     }
 
@@ -508,19 +508,19 @@ fn ghost_hide(hwnd: isize) -> Result<isize, i32> {
     #[cfg(windows)]
     unsafe {
         win::SetLastError(0);
-        let orig_ex = win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let orig_ex = win::GetWindowLongPtrW(hwnd as *mut std::ffi::c_void, GWL_EXSTYLE);
         let new_ex = orig_ex | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         win::SetLastError(0);
-        let prev = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        let prev = win::SetWindowLongPtrW(hwnd as *mut std::ffi::c_void, GWL_EXSTYLE, new_ex);
         if prev == 0 {
             let err = win::GetLastError() as i32;
             if err != 0 {
                 return Err(err);
             }
         }
-        if win::SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0 {
+        if win::SetLayeredWindowAttributes(hwnd as *mut std::ffi::c_void, 0, 0, LWA_ALPHA) == 0 {
             let err = win::GetLastError() as i32;
-            let _ = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
+            let _ = win::SetWindowLongPtrW(hwnd as *mut std::ffi::c_void, GWL_EXSTYLE, orig_ex);
             return Err(err);
         }
         let _ = win::SetWindowPos(
@@ -557,10 +557,10 @@ fn ghost_restore(hwnd: isize, orig_ex: Option<isize>) -> bool {
     }
     #[cfg(windows)]
     unsafe {
-        let cur_ex = win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let cur_ex = win::GetWindowLongPtrW(hwnd as *mut std::ffi::c_void, GWL_EXSTYLE);
         let layered = (cur_ex & WS_EX_LAYERED) != 0;
         if layered {
-            let _ = win::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            let _ = win::SetLayeredWindowAttributes(hwnd as *mut std::ffi::c_void, 0, 255, LWA_ALPHA);
         }
         let mut target_ex = match orig_ex {
             Some(ex) => ex & !WS_EX_TRANSPARENT,
@@ -570,7 +570,7 @@ fn ghost_restore(hwnd: isize, orig_ex: Option<isize>) -> bool {
             target_ex |= WS_EX_LAYERED;
         }
         if target_ex != cur_ex {
-            let _ = win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
+            let _ = win::SetWindowLongPtrW(hwnd as *mut std::ffi::c_void, GWL_EXSTYLE, target_ex);
         }
         win::SetWindowPos(
             hwnd,
@@ -841,7 +841,7 @@ fn check_and_correct(inner: &Arc<Mutex<Inner>>, _check_drift: bool) -> bool {
         }
         #[cfg(windows)]
         unsafe {
-            let cur_ex = win::GetWindowLongPtrW(g.hwnd, GWL_EXSTYLE);
+            let cur_ex = win::GetWindowLongPtrW(g.hwnd as *mut std::ffi::c_void, GWL_EXSTYLE);
             let want = WS_EX_LAYERED | WS_EX_TRANSPARENT;
             let mut alpha: u8 = 0;
             let mut flags: u32 = 0;
@@ -849,8 +849,8 @@ fn check_and_correct(inner: &Arc<Mutex<Inner>>, _check_drift: bool) -> bool {
                 && win::GetLayeredWindowAttributes(g.hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
                 && ((flags & LWA_ALPHA) == 0 || alpha != 0);
             if (cur_ex & want) != want || alpha_reset {
-                let _ = win::SetWindowLongPtrW(g.hwnd, GWL_EXSTYLE, cur_ex | want);
-                let _ = win::SetLayeredWindowAttributes(g.hwnd, 0, 0, LWA_ALPHA);
+                let _ = win::SetWindowLongPtrW(g.hwnd as *mut std::ffi::c_void, GWL_EXSTYLE, cur_ex | want);
+                let _ = win::SetLayeredWindowAttributes(g.hwnd as *mut std::ffi::c_void, 0, 0, LWA_ALPHA);
                 let _ = win::SetWindowPos(
                     g.hwnd,
                     HWND_BOTTOM,

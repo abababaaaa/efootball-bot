@@ -216,6 +216,11 @@ impl Default for PostMatchActivity {
 }
 
 impl PostMatchActivity {
+    pub(crate) fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.cooldown = 0;
+    }
+
     pub fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.queue.on_receipt(action, receipt);
     }

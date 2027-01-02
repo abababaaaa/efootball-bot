@@ -1961,6 +1961,15 @@ impl Stud {
 }
 
 impl Scenario for Stud {
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        // 不再重发暂缓的确认，盘上的未核对记录仍阻止重复交易。
+        if self.live_tx_deferred {
+            self.live_tx_deferred = false;
+            self.live_tx = None;
+        }
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: ActionReceipt) {
         self.queue.on_receipt(action, receipt);
         if let Some((tx_id, _, expected_action)) = self.live_tx.as_ref().cloned() {
@@ -2733,6 +2742,9 @@ mod tests {
             StepOutcome::Act(ActionKind::UpConfirm)
         );
         s1.on_action_receipt(ActionKind::UpConfirm, ActionReceipt::Sent);
+        s1.invalidate_plan();
+        assert_eq!(s1.ledger.as_ref().unwrap().blocking_pending().unwrap().unwrap().receipt,
+            StudTxReceipt::Sent);
         assert!(StudLedger::open(ledger_path.clone(), Some(42))
             .blocking_pending()
             .unwrap()

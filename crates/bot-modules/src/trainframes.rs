@@ -238,6 +238,11 @@ impl TrainFrames {
 }
 
 impl Scenario for TrainFrames {
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.phase = Phase::ToHome;
+    }
+
     fn id(&self) -> &'static str {
         ids::INTL_TRAIN_FRAMES
     }

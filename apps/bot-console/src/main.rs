@@ -166,6 +166,114 @@ enum DiagMsg {
     Done(Result<bot_sys::diag::Report, String>),
 }
 
+/// 日志历史页后台加载的分阶段回传。
+struct LogBgMsg {
+    /// 发起请求时的序号：结果回来时若与当前序号不一致说明用户已切走/刷新，直接丢弃。
+    seq: u64,
+    kind: LogBgKind,
+}
+
+enum LogBgKind {
+    /// 目录扫描完成（随后同一线程继续读尾）。
+    Files {
+        files: Vec<bot_sys::filelog::LogFileInfo>,
+        sel: usize,
+    },
+    /// 末 `MAX_LOADED_LINES` 行已解析完成（总行数待 `count_lines` 校准）。
+    Tail {
+        path: PathBuf,
+        lines: Vec<(String, String, String)>,
+    },
+    /// 精确总行数（零分配字节流统计）已算完。
+    Total { path: PathBuf, total: u64 },
+    /// 读尾失败：清空列表并报错。
+    ReadError { path: PathBuf, msg: String },
+    /// 数行失败：保留已显示的行，只在状态行标注。
+    CountError { path: PathBuf, msg: String },
+}
+
+/// 日志历史页每次只载入末尾这么多行（与正式版一致，避免几十万行渲染卡死界面）。
+const MAX_LOADED_LINES: usize = 5000;
+
+fn log_status_text(path: &std::path::Path, loaded: usize, total: u64) -> String {
+    let skipped = total.saturating_sub(MAX_LOADED_LINES as u64);
+    if skipped > 0 {
+        format!(
+            "{} | 末尾 {loaded} / {total} 条日志（大文件仅载入末尾 {MAX_LOADED_LINES} 行）",
+            path.display()
+        )
+    } else {
+        format!("{} | {loaded} / {total} 条日志", path.display())
+    }
+}
+
+/// 后台：读尾 + 解析 + 数总行数，分阶段回传（先快速显示末尾行，再校准精确总行数）。
+fn run_log_tail(seq: u64, path: PathBuf, tx: std::sync::mpsc::Sender<LogBgMsg>) {
+    match bot_sys::filelog::read_tail_chunks(&path, MAX_LOADED_LINES) {
+        Ok(raw) => {
+            let lines: Vec<(String, String, String)> = raw
+                .iter()
+                .filter_map(|line| bot_sys::filelog::parse_line(line))
+                .collect();
+            let _ = tx.send(LogBgMsg {
+                seq,
+                kind: LogBgKind::Tail {
+                    path: path.clone(),
+                    lines,
+                },
+            });
+            // 同一线程紧接着零分配数总行数，保证 Tail 一定先于 Total 到达。
+            match bot_sys::filelog::count_lines(&path) {
+                Ok(total) => {
+                    let _ = tx.send(LogBgMsg {
+                        seq,
+                        kind: LogBgKind::Total { path, total },
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(LogBgMsg {
+                        seq,
+                        kind: LogBgKind::CountError {
+                            path,
+                            msg: format!("统计总行数失败：{e}"),
+                        },
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            let _ = tx.send(LogBgMsg {
+                seq,
+                kind: LogBgKind::ReadError {
+                    path,
+                    msg: format!("读取失败：{e}"),
+                },
+            });
+        }
+    }
+}
+
+/// 后台：扫描目录 → 选中当前文件 → 读尾，分阶段回传。
+fn run_log_refresh(
+    seq: u64,
+    dir: PathBuf,
+    current: Option<PathBuf>,
+    tx: std::sync::mpsc::Sender<LogBgMsg>,
+) {
+    let files = bot_sys::filelog::list_files(&dir);
+    let sel = current
+        .and_then(|cur| files.iter().position(|f| f.path == cur))
+        .unwrap_or(0);
+    let path = files.get(sel).map(|f| f.path.clone());
+    let _ = tx.send(LogBgMsg {
+        seq,
+        kind: LogBgKind::Files { files, sel },
+    });
+    if let Some(path) = path {
+        run_log_tail(seq, path, tx);
+    }
+}
+
 /// 多行输出的最后一条非空行（子进程结论用来放进输入页那一行提示里）。
 fn last_line(text: &str) -> String {
     text.lines()
@@ -511,6 +619,11 @@ struct ConsoleApp {
     log_total: u64,
     /// 日志页底部状态行文案。
     log_status: String,
+    /// 日志加载请求序号：每次刷新/切文件递增，后台结果带回来对不上就丢弃。
+    log_req_seq: u64,
+    /// 日志后台加载的结果通道（结构化分阶段回传，不复用 `bg_tx` 纯文本日志）。
+    log_tx: std::sync::mpsc::Sender<LogBgMsg>,
+    log_rx: std::sync::mpsc::Receiver<LogBgMsg>,
     /// 诊断包：是否正在生成 / 状态行文案 / 后台回传通道
     feedback_window: Option<gpui::AnyWindowHandle>,
     last_abnormal_summary: Option<String>,
@@ -728,6 +841,7 @@ impl ConsoleApp {
         let (route_tx, route_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
         let (pad_tx, pad_rx) = std::sync::mpsc::channel();
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
 
         let custom_targets_path = exe_dir.join("data-beta").join("network-custom.json");
         let loaded_extra: Vec<(String, String, bool)> =
@@ -868,6 +982,9 @@ impl ConsoleApp {
             log_page_scroll: gpui::UniformListScrollHandle::new(),
             log_total: 0,
             log_status: String::new(),
+            log_req_seq: 0,
+            log_tx,
+            log_rx,
             feedback_window: None,
             last_abnormal_summary: None,
             diag_include_frames: bot_sys::diag::DEFAULT_INCLUDE_FRAMES,
@@ -1147,8 +1264,8 @@ impl ConsoleApp {
         }
 
         let mut opts = StartOptions::from_config(&cfg, real, hwnd)
-            .with_module_cfg(target_meta.id, &cfg);
-        // 接力目标由 `with_module_cfg` 按模块挑好；配了接力就不允许断点续挂。
+            .with_module(target_meta.id);
+        // 接力目标由 `with_module` 按模块挑好；配了接力就不允许断点续挂。
         if self.runs.queued {
             opts = opts.for_queue();
         }
@@ -1224,9 +1341,9 @@ impl ConsoleApp {
             // 上限已经被基线吃满时不恢复：`0` 在引擎里是「无限」，
             // 把上限扣成 0 会变成再跑一整轮，直接多跑。
             if let Some((base_m, base_k)) = resume_base {
-                let cap = opts.stop_after_matches;
-                let key_cap = opts.stop_after_key_matches;
-                if (cap > 0 && base_m >= cap) || (key_cap > 0 && base_k >= key_cap) {
+                let cap = opts.limits.matches;
+                let key_cap = opts.limits.key_matches;
+                if !opts.apply_resume_baseline(base_m, base_k) {
                     self.log(format!(
                         "[Warn] 断点续挂已取消：存档场次已达上限（{base_m}/{cap}，关键 {base_k}/{key_cap}）"
                     ));
@@ -1240,11 +1357,7 @@ impl ConsoleApp {
             }
         }
 
-        // 上限按剩余数执行：基线 + 本次新增不会超过用户设的上限。
-        if let Some((base_m, base_k)) = resume_base {
-            opts = opts.with_resume_baseline(base_m, base_k);
-        }
-        let target_matches = opts.stop_after_matches;
+        let target_matches = opts.limits.matches;
         let ok = self.engine.start(opts);
         for line in self.engine.drain_log() {
             self.log(line);
@@ -1884,6 +1997,15 @@ impl ConsoleApp {
             changed = true;
         }
 
+        // 日志历史页后台加载结果：序号过期（用户已切文件/刷新）直接丢弃。
+        while let Ok(msg) = self.log_rx.try_recv() {
+            if msg.seq != self.log_req_seq {
+                continue;
+            }
+            self.apply_log_msg(msg);
+            changed = true;
+        }
+
         // 诊断包：进度更新状态行，完成写日志并弹提示。
         while let Ok(msg) = self.diag_rx.try_recv() {
             match msg {
@@ -1999,14 +2121,16 @@ impl ConsoleApp {
                     let moment = self.feed_moment();
                     let total = self.engine_matches;
                     let key_total = self.engine_key_matches;
-                    // 关键场次也会同步上涨，所以「这一场是关键」只能近似判断：
-                    // 关键计数非零且在总场次之内就算。正式版由场景层直接告知，
-                    // 这里从统计差值推断——宁可标错一次，也不要漏推整场。
-                    let key_hit = key_total > 0 && key_total <= total;
+                    let key_hit = key_total > prev_key;
                     if let Some(out) = self.feed.match_done(moment, module, key_hit, total, key_total)
                     {
                         self.dispatch_notify(out);
                     }
+                }
+                // 同一拍的终场仍属于原模块。通知完成后再切换右栏名称与预计目标。
+                if let (Some(id), Some(target)) = (&msg.Mode, msg.TargetMatches) {
+                    self.session_module_id.clone_from(id);
+                    self.runs.target_matches = target;
                 }
                 if let Some(perf) = &msg.Perf {
                     self.engine_elapsed = perf
@@ -4761,71 +4885,79 @@ impl ConsoleApp {
     /// 重新扫描日志目录，并默认选中当前正在写的那个文件。
     ///
     /// 与正式版 `RefreshLogFileList` 一致：按创建时间倒序；选中的优先是
-    /// `FileLogger.CurrentLogPath`，其次是第一条。
+    /// `FileLogger.CurrentLogPath`，其次是第一条。扫描与读尾都丢进后台线程，
+    /// UI 只发起请求并立刻把状态改成「正在载入日志…」，结果从 `log_rx` 回主线程。
     pub(crate) fn refresh_log_files(&mut self, cx: &mut Context<Self>) {
-        self.log_files = bot_sys::filelog::list_files(&self.log_dir());
-        if self.log_files.is_empty() {
-            self.log_sel = 0;
-            self.log_lines.clear();
-            self.log_total = 0;
-            self.log_status = "暂无日志文件".into();
-            cx.notify();
-            return;
-        }
+        self.log_req_seq = self.log_req_seq.wrapping_add(1);
+        let seq = self.log_req_seq;
+        self.log_status = "正在载入日志…".into();
+        cx.notify();
+
+        let dir = self.log_dir();
         let current = self.filelog.as_ref().map(|l| l.path().to_path_buf());
-        self.log_sel = current
-            .and_then(|cur| self.log_files.iter().position(|f| f.path == cur))
-            .unwrap_or(0);
-        let sel = self.log_sel;
-        self.load_log_file(sel, cx);
+        let tx = self.log_tx.clone();
+        std::thread::spawn(move || run_log_refresh(seq, dir, current, tx));
     }
 
-    /// 载入第 `ix` 个文件的尾部。
+    /// 载入第 `ix` 个文件的尾部（后台线程读尾 + 数总行数，分阶段回传）。
     ///
     /// 只取末尾 5000 行：Debug 级跑 8 小时能写几十万行，全量渲染会卡死界面 ——
     /// 而那正是用户最需要它响应的时刻。
     pub(crate) fn load_log_file(&mut self, ix: usize, cx: &mut Context<Self>) {
-        const MAX_LOADED_LINES: usize = 5000;
         let Some(info) = self.log_files.get(ix) else {
             return;
         };
         let path = info.path.clone();
-        // `name` 只用来拼下拉框（选项本身来自 log_files），状态行改用完整路径 ——
-        // 与正式版一致：用户截图反馈时要能看出是哪个目录下的哪个文件。
-        let _ = &info.name;
-        match bot_sys::filelog::read_tail(&path, MAX_LOADED_LINES) {
-            Ok((raw, total)) => {
-                let skipped = total.saturating_sub(MAX_LOADED_LINES as u64);
-                // 文件头那几行（`# 注释` / `session:` / `pid:` / `logs:`）不是日志行。
-                // 之前把它们也塞进列表：没有时间戳、没有级别，一整块灰字占掉前九行，
-                // 用户实机截图直接反馈「日志还是有问题」。这里只保留 `parse_line`
-                // 认得出来的行 —— 版本号、命令行这些在同目录的 `about` 页有。
-                self.log_lines = raw
-                    .iter()
-                    .filter_map(|line| bot_sys::filelog::parse_line(line))
-                    .collect();
-                self.log_total = total;
-                self.log_status = if skipped > 0 {
-                    format!(
-                        "{} | 末尾 {} / {total} 条日志（大文件仅载入末尾 {MAX_LOADED_LINES} 行）",
-                        path.display(),
-                        self.log_lines.len()
-                    )
+        self.log_req_seq = self.log_req_seq.wrapping_add(1);
+        let seq = self.log_req_seq;
+        self.log_sel = ix;
+        self.log_status = "正在载入日志…".into();
+        cx.notify();
+
+        let tx = self.log_tx.clone();
+        std::thread::spawn(move || run_log_tail(seq, path, tx));
+    }
+
+    /// 后台结果落地：序号对不上（用户已切走/刷新）直接丢弃。
+    fn apply_log_msg(&mut self, msg: LogBgMsg) {
+        match msg.kind {
+            LogBgKind::Files { files, sel } => {
+                self.log_files = files;
+                if self.log_files.is_empty() {
+                    self.log_sel = 0;
+                    self.log_lines.clear();
+                    self.log_total = 0;
+                    self.log_status = "暂无日志文件".into();
                 } else {
-                    format!(
-                        "{} | {} / {total} 条日志",
-                        path.display(),
-                        self.log_lines.len()
-                    )
-                };
+                    self.log_sel = sel.min(self.log_files.len() - 1);
+                }
             }
-            Err(e) => {
+            LogBgKind::Tail { path, lines } => {
+                // 文件头那几行（`# 注释` / `session:` / `pid:` / `logs:`）不是日志行，
+                // 已经在后台 `parse_line` 时滤掉；这里先快速显示末尾行，精确总行数
+                // 随后由 `Total` 校准。
+                self.log_lines = lines;
+                self.log_total = self.log_lines.len() as u64;
+                self.log_status = format!(
+                    "{} | 末尾 {} 条日志（正在统计总行数…）",
+                    path.display(),
+                    self.log_lines.len()
+                );
+            }
+            LogBgKind::Total { path, total } => {
+                self.log_total = total;
+                self.log_status = log_status_text(&path, self.log_lines.len(), total);
+            }
+            LogBgKind::ReadError { path, msg } => {
                 self.log_lines.clear();
-                self.log_status = format!("读取失败：{e}");
+                self.log_total = 0;
+                self.log_status = format!("{} | {msg}", path.display());
+            }
+            LogBgKind::CountError { path, msg } => {
+                // 已显示的行保留，只在状态行标注统计失败，不崩溃。
+                self.log_status = format!("{} | {msg}", path.display());
             }
         }
-        self.log_sel = ix;
-        cx.notify();
     }
 
     /// 删除第 `ix` 个日志文件。
@@ -6619,8 +6751,10 @@ fn download_and_apply(
 
     // 取出新版 exe：裸 exe 直接用；zip 解压后找第一层（或根级）的 exe。
     let new_exe = if info.single_executable {
-        let head = std::fs::read(&bin).map_err(|e| format!("读取下载内容失败：{e}"))?;
-        if !head.starts_with(b"MZ") {
+        // 只读前 2 字节验 MZ 魔数，不再把整份 exe 读进内存。
+        if !bot_sys::applier::file_starts_with(&bin, b"MZ")
+            .map_err(|e| format!("读取下载内容失败：{e}"))?
+        {
             return Err("下载内容不是 PE 可执行文件（镜像可能返回了错误页）".to_string());
         }
         bin.clone()
@@ -6733,7 +6867,7 @@ fn try_delta_update(
 
     if std::fs::metadata(&patched_exe).ok()?.len() != info.total_bytes as u64
         || bot_sys::applier::sha256_file(&patched_exe).ok().as_deref() != Some(want_new)
-        || !std::fs::read(&patched_exe).ok()?.starts_with(b"MZ")
+        || !bot_sys::applier::file_starts_with(&patched_exe, b"MZ").unwrap_or(false)
     {
         let _ = std::fs::remove_file(&patched_exe);
         let _ = tx.send((0, "差量合成后校验失败，自动回退整包下载…".to_string()));
@@ -6918,15 +7052,7 @@ impl Render for ConsoleApp {
                         matches: self.engine_matches,
                         target_matches: if self.session_module_id.is_empty() {
                             self.settings.read_with(cx, |s, _| {
-                                let cfg = &s.cfg;
-                                match self.selected().id {
-                                    ids::INTL_WEEKLY => cfg.Weekly.StopAfterMatches,
-                                    ids::CN_WEEKLY => cfg.CnWeekly.StopAfterMatches,
-                                    ids::INTL_LADDER => cfg.AiLadder.StopAfterMatches,
-                                    ids::CN_MY_LEAGUE => cfg.CnMyLeague.StopAfterMatches,
-                                    ids::INTL_LEAGUE => cfg.MyLeague.StopAfterMatches,
-                                    _ => 0,
-                                }.max(0) as u64
+                                s.cfg.match_limits(self.selected().id).matches
                             })
                         } else {
                             self.runs.target_matches
@@ -8148,24 +8274,33 @@ fn final_cleanup_with(engine_stopped: bool) {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    if bot_padctl::has_pending_restore(&exe_dir) {
-        // 走 `unless_other_session`：退出兜底与引擎线程同进程，若标记里是**自己**
-        // 的 pid（引擎线程异常退出、没来得及撤标记），必须照样恢复 ——
-        // 否则用户的手柄永远禁用在设备管理器里，这是最难自救的故障。
-        match bot_padctl::restore_all_unless_other_session(&exe_dir) {
-            Some((n, msg)) => {
-                if n > 0 {
-                    eprintln!("[cleanup] 退出恢复手柄 {n} 个：{msg}");
+    // 手柄恢复与会话标记清理会动 PnP/会话状态：必须在引擎线程**已确认退出**时才做，
+    // 否则会与仍在收尾的引擎线程并发触发 PnP 风暴（设备反复枚举）。超时未退时
+    // 跳过、留给下次启动兜底——比现在强行恢复更安全。
+    if engine_stopped {
+        if bot_padctl::has_pending_restore(&exe_dir) {
+            // 走 `unless_other_session`：退出兜底与引擎线程同进程，若标记里是**自己**
+            // 的 pid（引擎线程异常退出、没来得及撤标记），必须照样恢复 ——
+            // 否则用户的手柄永远禁用在设备管理器里，这是最难自救的故障。
+            match bot_padctl::restore_all_unless_other_session(&exe_dir) {
+                Some((n, msg)) => {
+                    if n > 0 {
+                        eprintln!("[cleanup] 退出恢复手柄 {n} 个：{msg}");
+                    }
                 }
+                None => eprintln!("[cleanup] 新挂机会话已接管手柄，跳过恢复"),
             }
-            None => eprintln!("[cleanup] 新挂机会话已接管手柄，跳过恢复"),
         }
-    }
-    // 无论有没有待恢复记录，都把自己留下的会话标记清掉：留着一条指向已退出
-    // 进程的标记本身无害（pid 复用那一层已经挡住），但下次排障时看到它还在，
-    // 会误以为「上次退出时挂机还没结束」。
-    if !bot_padctl::is_other_bot_session_active(&exe_dir) {
-        bot_padctl::remove_session_marker(&exe_dir);
+        // 无论有没有待恢复记录，都把自己留下的会话标记清掉：留着一条指向已退出
+        // 进程的标记本身无害（pid 复用那一层已经挡住），但下次排障时看到它还在，
+        // 会误以为「上次退出时挂机还没结束」。
+        if !bot_padctl::is_other_bot_session_active(&exe_dir) {
+            bot_padctl::remove_session_marker(&exe_dir);
+        }
+    } else {
+        eprintln!(
+            "[cleanup] 引擎线程退出超时，跳过手柄恢复与会话标记清理（下次启动兜底，避免与仍在收尾的引擎线程并发触发 PnP 风暴）"
+        );
     }
 
     let killed = bot_sys::orphan::kill_orphans_named("vision-svc.exe");
@@ -8929,6 +9064,23 @@ fn main() {
                     report.deleted_files.join(", "),
                     report.removed_dir
                 );
+            }
+        });
+    // 后台静默回收更新残留：`staging-*` 暂存目录、超期备份、已 ready 的精确备份。
+    // 不阻塞首屏；作为更新子进程（EBOT_UPDATE_PARENT 已设置）时不动 ready 备份，
+    // 因为父进程还在 watch，此时备份仍是 pending。temp_root 用程序更新实际使用的
+    // `<exe>/data-beta/tmp/update`，不会去删通用临时目录里的无关目录。
+    let update_parent = std::env::var("EBOT_UPDATE_PARENT").is_ok();
+    let _ = std::thread::Builder::new()
+        .name("update-cleanup".into())
+        .spawn(move || {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let temp_root = exe.with_file_name("data-beta").join("tmp").join("update");
+            let _ = bot_sys::applier::cleanup_stale(&temp_root, &exe);
+            if !update_parent {
+                let _ = bot_sys::applier::reclaim_ready_backup(&exe);
             }
         });
 

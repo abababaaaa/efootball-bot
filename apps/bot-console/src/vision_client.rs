@@ -928,18 +928,74 @@ impl VisionClient {
     }
 
     /// 最多等 `timeout_ms` 毫秒收割在飞的 OCR 结果 `(请求序号, 词表, 宽, 高)`。
-    pub fn wait_ocr_full_seq(&mut self, request: u64, timeout_ms: u64) -> Option<(u64, Vec<VisionWord>, u32, u32)> {
-        if request != self.ocr_seq { return None; }
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    pub fn wait_ocr_full_seq(
+        &mut self,
+        request: u64,
+        timeout_ms: u64,
+    ) -> Option<(u64, Vec<VisionWord>, u32, u32)> {
+        if request != self.ocr_seq {
+            return None;
+        }
+        self.pump_replies();
+        if self
+            .ready_ocr
+            .as_ref()
+            .is_some_and(|(id, _, _, _)| *id == request)
+        {
+            return self.ready_ocr.take();
+        }
+        if self.pending_ocr.map(|(id, _)| id) != Some(request) || timeout_ms == 0 {
+            return None;
+        }
+        let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
         loop {
-            self.pump_replies();
-            if let Some(r) = self.ready_ocr.take() {
-                return Some(r);
+            let recv = match deadline {
+                Some(dl) => {
+                    let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                        return None;
+                    };
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    self.reply_rx.as_ref()?.recv_timeout(remaining)
+                }
+                None => self
+                    .reply_rx
+                    .as_ref()?
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match recv {
+                Ok(reply) => {
+                    self.handle_reply(reply);
+                    if self
+                        .ready_ocr
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| *id == request)
+                    {
+                        return self.ready_ocr.take();
+                    }
+                    if self.pending_ocr.map(|(id, _)| id) != Some(request) {
+                        return None;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.pump_replies();
+                    if self
+                        .ready_ocr
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| *id == request)
+                    {
+                        return self.ready_ocr.take();
+                    }
+                    return None;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending_ocr = None;
+                    self.pending_det = None;
+                    return None;
+                }
             }
-            if self.pending_ocr.is_none() || Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -998,31 +1054,43 @@ impl VisionClient {
         self.state = VisionState::Stopped;
     }
 
+    fn handle_reply(&mut self, reply: VisionReply) {
+        match reply {
+            VisionReply::Ocr(request, words, w, h) => {
+                if request < self.ocr_min_accept_seq
+                    || self.pending_ocr.map(|(id, _)| id) != Some(request)
+                {
+                    return;
+                }
+                self.pending_ocr = None;
+                self.ready_ocr = Some((request, words, w, h));
+            }
+            VisionReply::Detect(upload, boxes, ms) => {
+                if self.pending_det != Some(upload) || upload != self.frame_seq {
+                    return;
+                }
+                self.pending_det = None;
+                self.ready_det = Some((boxes, ms));
+            }
+            VisionReply::Log(line) => self.push_log(line),
+        }
+    }
+
     fn pump_replies(&mut self) {
-        let mut logs = Vec::new();
-        if let Some(rx) = self.reply_rx.as_ref() {
-            while let Ok(reply) = rx.try_recv() {
-                match reply {
-                    VisionReply::Ocr(request, words, w, h) => {
-                        if request < self.ocr_min_accept_seq
-                            || self.pending_ocr.map(|(id, _)| id) != Some(request)
-                        {
-                            continue;
-                        }
-                        self.pending_ocr = None;
-                        self.ready_ocr = Some((request, words, w, h));
-                    }
-                    VisionReply::Detect(upload, boxes, ms) => {
-                        if self.pending_det != Some(upload) || upload != self.frame_seq { continue; }
-                        self.pending_det = None;
-                        self.ready_det = Some((boxes, ms));
-                    }
-                    VisionReply::Log(line) => logs.push(line),
+        loop {
+            let next = match self.reply_rx.as_ref() {
+                Some(rx) => rx.try_recv(),
+                None => return,
+            };
+            match next {
+                Ok(reply) => self.handle_reply(reply),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_ocr = None;
+                    self.pending_det = None;
+                    return;
                 }
             }
-        }
-        for line in logs {
-            self.push_log(line);
         }
     }
 
@@ -1421,5 +1489,109 @@ mod tests {
             c.push_log(format!("line {i}"));
         }
         assert!(c.drain_log().len() <= 120);
+    }
+
+    #[test]
+    fn wait_ocr_full_seq_mismatched_request_returns_none_immediately() {
+        let (mut c, tx) = controlled_client();
+        let req = c.submit_ocr_roi(1, OcrRoi::Full).unwrap();
+        let t0 = Instant::now();
+        assert!(c.wait_ocr_full_seq(req + 1, 2_000).is_none());
+        assert!(c.wait_ocr_full_seq(0, 2_000).is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "请求号不符时不应阻塞等待"
+        );
+        // 未消费真实在飞请求
+        tx.send(VisionReply::Ocr(req, vec![], 1, 1)).unwrap();
+        let got = c.wait_ocr_full_seq(req, 200).unwrap();
+        assert_eq!(got.0, req);
+    }
+
+    #[test]
+    fn wait_ocr_full_seq_without_inflight_returns_none_immediately() {
+        let (mut c, _tx) = controlled_client();
+        // 从未提交过 OCR（ocr_seq == 0 且 pending_ocr == None）
+        let t0 = Instant::now();
+        assert!(c.wait_ocr_full_seq(0, 2_000).is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "无在飞请求时不应阻塞等待"
+        );
+
+        // 提交并消费完结果后再次等待，仍应立即返回 None
+        let req = c.submit_ocr_roi(1, OcrRoi::Full).unwrap();
+        _tx.send(VisionReply::Ocr(req, vec![], 1, 1)).unwrap();
+        assert!(c.wait_ocr_full_seq(req, 200).is_some());
+        let t1 = Instant::now();
+        assert!(c.wait_ocr_full_seq(req, 2_000).is_none());
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "已完成消费后再次等待不应阻塞"
+        );
+    }
+
+    #[test]
+    fn wait_ocr_full_seq_timeout_and_disconnect_boundaries() {
+        let (mut c, tx) = controlled_client();
+        let req = c.submit_ocr_roi(1, OcrRoi::Full).unwrap();
+
+        // timeout_ms == 0 立即返回 None
+        let t0 = Instant::now();
+        assert!(c.wait_ocr_full_seq(req, 0).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert!(c.has_pending_ocr());
+
+        // 有界超时正常返回 None 且仍保留在飞状态
+        let t1 = Instant::now();
+        assert!(c.wait_ocr_full_seq(req, 30).is_none());
+        let elapsed = t1.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(20) && elapsed < Duration::from_millis(500),
+            "超时边界异常：{elapsed:?}"
+        );
+        assert!(c.has_pending_ocr());
+
+        // 通道断连后立即唤醒返回 None，并清理在飞标记
+        drop(tx);
+        let t2 = Instant::now();
+        assert!(c.wait_ocr_full_seq(req, 2_000).is_none());
+        assert!(
+            t2.elapsed() < Duration::from_millis(200),
+            "通道断连后应立即返回，不应干等到超时"
+        );
+        assert!(!c.has_pending_ocr());
+    }
+
+    #[test]
+    fn wait_ocr_full_seq_wakes_promptly_and_ignores_stale_or_unrelated_replies() {
+        let (mut c, tx) = controlled_client();
+        c.yolo_enabled = true;
+        c.yolo_box = Some(FrameMailbox::new());
+        c.submit_detect_seq(Some(1));
+        let req = c.submit_ocr_roi(1, OcrRoi::Full).unwrap();
+
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(VisionReply::Log("bg-log".into()));
+            let _ = tx.send(VisionReply::Ocr(req + 99, vec![], 9, 9)); // 乱序/过期请求
+            let _ = tx.send(VisionReply::Detect(1, vec![], 12.5));
+            thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(VisionReply::Ocr(req, vec![], 640, 360));
+        });
+
+        let t0 = Instant::now();
+        let (got_seq, words, w, h) = c.wait_ocr_full_seq(req, 2_000).unwrap();
+        let elapsed = t0.elapsed();
+        producer.join().unwrap();
+
+        assert_eq!((got_seq, words.len(), w, h), (req, 0, 640, 360));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "收到匹配回包后应及时唤醒：{elapsed:?}"
+        );
+        assert!(!c.has_pending_ocr());
+        assert_eq!(c.drain_detect().unwrap().1, 12.5);
+        assert!(c.drain_log().iter().any(|l| l == "bg-log"));
     }
 }

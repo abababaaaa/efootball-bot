@@ -1274,6 +1274,7 @@ impl EngineIo for RealIo {
         true
     }
     fn refresh_navigation(&mut self) {
+        self.unchanged_since_submit = false;
         self.cached_probe = None;
         self.peeked_new = false;
         self.navigation_needs_frame = true;
@@ -1629,6 +1630,7 @@ impl EngineIo for RealIo {
                     hold: Some("比赛候选复核"),
                     frame_seq: self.frame_seq,
                     weak_fallback: false,
+                    key_match_hint: false,
                 });
             }
         } else {
@@ -1655,6 +1657,7 @@ impl EngineIo for RealIo {
         if matches!(screen, Screen::BootSplash | Screen::NotLoggedIn) {
             self.last_login_recovery_ms = Some(now);
         }
+        let key_match_hint = prepared.key_match_hint(screen);
         self.last_screen = screen;
         self.run_telemetry(screen, false);
 
@@ -1672,6 +1675,7 @@ impl EngineIo for RealIo {
             blind: self.last_was_black,
             frame_seq: self.frame_seq,
             weak_fallback,
+            key_match_hint,
         })
     }
 

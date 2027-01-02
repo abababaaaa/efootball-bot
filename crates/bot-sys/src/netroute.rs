@@ -134,27 +134,135 @@ pub fn p2p_status() -> P2pStatus {
     }
 }
 
-/// 开启强制 P2P（需管理员权限）。
-pub fn p2p_enable(block_tcp: bool) -> Result<String, String> {
-    let accs = running_accelerators();
-    if !accs.is_empty() {
-        return Err(format!(
-            "检测到正在运行的加速器（{}），开启强制 P2P 可能导致无法通过联机检测，请先关闭加速器",
-            accs.join(" / ")
-        ));
-    }
-    let profile = crate::gamepath::profile(true);
-    let exe = crate::gamepath::locate_game_exe(profile, None)
-        .ok_or_else(|| "未定位到国际服 eFootball.exe，请先启动一次游戏或在路径设置中定位".to_string())?;
-    let exe_str = exe.to_string_lossy().to_string();
+/// 判定 `netsh advfirewall firewall show rule` 输出是否为「无匹配规则」。
+fn no_matching_rule(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no rules match")
+        || text.contains("没有与指定标准相匹配的规则")
+        || text.contains("没有与指定条件相匹配的规则")
+        || text.contains("找不到与指定条件相匹配的规则")
+}
 
-    // 先清旧规则再新建，保证幂等
-    let _ = p2p_disable();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleState {
+    Absent,
+    Present,
+    /// 查询失败且输出不像「无匹配规则」：状态未知，不能静默当成不存在。
+    Unknown(String),
+}
+
+fn query_rule_state(exec: &mut dyn FnMut(&[&str]) -> (bool, String), name: &str) -> RuleState {
+    let arg = format!("name={name}");
+    let (ok, out) = exec(&["advfirewall", "firewall", "show", "rule", &arg]);
+    let out = out.trim();
+    if no_matching_rule(out) {
+        return RuleState::Absent;
+    }
+    if ok {
+        return RuleState::Present;
+    }
+    RuleState::Unknown(if out.is_empty() { "无输出".into() } else { out.to_string() })
+}
+
+fn delete_rule_with(
+    exec: &mut dyn FnMut(&[&str]) -> (bool, String),
+    name: &str,
+    label: &str,
+    reasons: &mut Vec<String>,
+) -> bool {
+    let arg = format!("name={name}");
+    let (ok, out) = exec(&["advfirewall", "firewall", "delete", "rule", &arg]);
+    if ok || no_matching_rule(&out) {
+        return true;
+    }
+    let out = out.trim();
+    reasons.push(format!(
+        "删除 {label} 规则（{name}）失败：{}",
+        if out.is_empty() { "无输出" } else { out }
+    ));
+    false
+}
+
+fn describe_rule_result(before: &RuleState, after: &RuleState, label: &str, name: &str) -> String {
+    match after {
+        RuleState::Absent => format!(
+            "{label} 规则（{name}）：{}",
+            if matches!(before, RuleState::Absent) {
+                "原本不存在（已确认）"
+            } else {
+                "已移除（复核确认）"
+            }
+        ),
+        RuleState::Present => format!("{label} 规则（{name}）：仍存在"),
+        RuleState::Unknown(err) => {
+            format!("{label} 规则（{name}）：复核失败，无法确认是否已移除（{err}）")
+        }
+    }
+}
+
+/// 关闭强制 P2P 的可测实现：`exec` 注入 `netsh` 调用（返回 `(是否成功, 输出)`）。
+fn p2p_disable_with(exec: &mut dyn FnMut(&[&str]) -> (bool, String)) -> Result<String, String> {
+    let udp_before = query_rule_state(exec, RULE_P2P_UDP);
+    let tcp_before = query_rule_state(exec, RULE_P2P_TCP);
+    if matches!(udp_before, RuleState::Absent) && matches!(tcp_before, RuleState::Absent) {
+        return Ok("强制 P2P 当前未开启（未发现对应防火墙规则）".into());
+    }
+
+    let mut reasons = Vec::new();
+    // 查询失败（非「无匹配规则」）时状态未知，仍尝试删除，避免残留规则被忽略。
+    if !matches!(udp_before, RuleState::Absent) {
+        delete_rule_with(exec, RULE_P2P_UDP, "UDP", &mut reasons);
+    }
+    if !matches!(tcp_before, RuleState::Absent) {
+        delete_rule_with(exec, RULE_P2P_TCP, "TCP", &mut reasons);
+    }
+
+    let udp_after = query_rule_state(exec, RULE_P2P_UDP);
+    let tcp_after = query_rule_state(exec, RULE_P2P_TCP);
+    if matches!(udp_after, RuleState::Absent)
+        && matches!(tcp_after, RuleState::Absent)
+        && reasons.is_empty()
+    {
+        return Ok("已关闭强制 P2P 并复核确认 UDP / TCP 防火墙规则均已移除".into());
+    }
+
+    for (label, before, after) in [
+        ("UDP", &udp_before, &udp_after),
+        ("TCP", &tcp_before, &tcp_after),
+    ] {
+        if let RuleState::Unknown(err) = before {
+            reasons.push(format!("删除前查询 {label} 规则状态失败：{err}"));
+        }
+        if let RuleState::Unknown(err) = after {
+            reasons.push(format!("删除后复核 {label} 规则状态失败：{err}"));
+        }
+    }
+    if reasons.is_empty() {
+        reasons.push("删除命令返回成功但复核发现规则仍存在".into());
+    }
+
+    let udp_desc = describe_rule_result(&udp_before, &udp_after, "UDP", RULE_P2P_UDP);
+    let tcp_desc = describe_rule_result(&tcp_before, &tcp_after, "TCP", RULE_P2P_TCP);
+    Err(format!(
+        "关闭强制 P2P 未完全成功：{udp_desc}；{tcp_desc}。失败原因：{}。可再次点击「关闭强制 P2P」重试清理，或以管理员身份运行后重试；如需恢复开启可点击「开启强制 P2P」。",
+        reasons.join("；")
+    ))
+}
+
+/// 开启强制 P2P 的可测实现：`exec` 注入 `netsh` 调用，`exe_path` 为游戏可执行文件路径。
+fn p2p_enable_with(
+    block_tcp: bool,
+    exe_path: &str,
+    exec: &mut dyn FnMut(&[&str]) -> (bool, String),
+) -> Result<String, String> {
+    if let Err(err) = p2p_disable_with(exec) {
+        return Err(format!("清理旧规则失败，未继续开启：{err}"));
+    }
 
     let name_udp = format!("name={RULE_P2P_UDP}");
-    let prog = format!("program={exe_str}");
+    let prog = format!("program={exe_path}");
     let ports_udp = format!("remoteport={UDP_PORTS}");
-    let (ok, out) = run_netsh(&[
+    let (ok, out) = exec(&[
         "advfirewall",
         "firewall",
         "add",
@@ -168,13 +276,13 @@ pub fn p2p_enable(block_tcp: bool) -> Result<String, String> {
         "enable=yes",
     ]);
     if !ok {
-        return Err(format!("添加 UDP 规则失败（请以管理员身份运行）：{out}"));
+        return Err(format!("添加 UDP 规则失败（请以管理员身份运行）：{}", out.trim()));
     }
 
     if block_tcp {
         let name_tcp = format!("name={RULE_P2P_TCP}");
         let ports_tcp = format!("remoteport={TCP_PORTS}");
-        let (ok2, out2) = run_netsh(&[
+        let (ok2, out2) = exec(&[
             "advfirewall",
             "firewall",
             "add",
@@ -188,7 +296,28 @@ pub fn p2p_enable(block_tcp: bool) -> Result<String, String> {
             "enable=yes",
         ]);
         if !ok2 {
-            return Err(format!("UDP 规则已添加，但添加 TCP 规则失败：{out2}"));
+            let (rollback_ok, rollback_out) =
+                exec(&["advfirewall", "firewall", "delete", "rule", &name_udp]);
+            let udp_after = query_rule_state(exec, RULE_P2P_UDP);
+            let rollback_clean = (rollback_ok || no_matching_rule(&rollback_out))
+                && matches!(udp_after, RuleState::Absent);
+            return if rollback_clean {
+                Err(format!(
+                    "添加 TCP 规则失败：{}；已回滚删除 UDP 规则并复核确认移除，未留下部分启用状态（请以管理员身份运行后重试）",
+                    out2.trim()
+                ))
+            } else {
+                let check = match &udp_after {
+                    RuleState::Absent => "复核显示已移除".to_string(),
+                    RuleState::Present => "复核显示仍存在".to_string(),
+                    RuleState::Unknown(err) => format!("复核失败（{err}）"),
+                };
+                Err(format!(
+                    "添加 TCP 规则失败：{}；UDP 规则回滚失败（删除结果：{}；{check}），{RULE_P2P_UDP} 可能仍残留，请手动删除该规则或再次点击「关闭强制 P2P」清理后重试",
+                    out2.trim(),
+                    rollback_out.trim()
+                ))
+            };
         }
         return Ok("已开启强制 P2P（已屏蔽服务器模式 UDP + TCP 端口）".into());
     }
@@ -196,13 +325,25 @@ pub fn p2p_enable(block_tcp: bool) -> Result<String, String> {
     Ok("已开启强制 P2P（已屏蔽服务器模式 UDP 端口）".into())
 }
 
+/// 开启强制 P2P（需管理员权限）。
+pub fn p2p_enable(block_tcp: bool) -> Result<String, String> {
+    let accs = running_accelerators();
+    if !accs.is_empty() {
+        return Err(format!(
+            "检测到正在运行的加速器（{}），开启强制 P2P 可能导致无法通过联机检测，请先关闭加速器",
+            accs.join(" / ")
+        ));
+    }
+    let profile = crate::gamepath::profile(true);
+    let exe = crate::gamepath::locate_game_exe(profile, None)
+        .ok_or_else(|| "未定位到国际服 eFootball.exe，请先启动一次游戏或在路径设置中定位".to_string())?;
+    let exe_str = exe.to_string_lossy().to_string();
+    p2p_enable_with(block_tcp, &exe_str, &mut run_netsh)
+}
+
 /// 关闭强制 P2P（删除防火墙规则）。
 pub fn p2p_disable() -> Result<String, String> {
-    let name_udp = format!("name={RULE_P2P_UDP}");
-    let name_tcp = format!("name={RULE_P2P_TCP}");
-    let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &name_udp]);
-    let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &name_tcp]);
-    Ok("已关闭强制 P2P 并移除对应防火墙规则".into())
+    p2p_disable_with(&mut run_netsh)
 }
 
 fn hosts_path() -> std::path::PathBuf {
@@ -598,5 +739,248 @@ pub fn probe_game_connections() -> InGameSnapshot {
         udp_ports,
         rtt_ms,
         detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const UDP_NAME: &str = "name=efootball-bot-p2p-udp";
+    const TCP_NAME: &str = "name=efootball-bot-p2p-tcp";
+    const NO_MATCH_EN: &str = "No rules match the specified criteria.";
+    const NO_MATCH_CN: &str = "没有与指定标准相匹配的规则。";
+    const ELEVATION_ERR: &str = "The requested operation requires elevation.";
+
+    #[derive(Default)]
+    struct FakeNetsh {
+        rules: HashSet<String>,
+        /// 所有 show 直接返回此结果，用于模拟查询权限错误或无匹配文案。
+        show_error: Option<(bool, String)>,
+        /// 指定规则的删除结果覆盖：`(规则名, 是否成功, 输出)`。
+        delete_override: Option<(String, bool, String)>,
+        /// 所有删除直接失败，用于模拟权限不足。
+        delete_all_error: Option<String>,
+        /// 指定规则删除返回成功但不移除，模拟「报成功但复核仍存在」。
+        delete_noop: Option<String>,
+        /// 指定协议的添加结果覆盖：`("UDP" / "TCP", 是否成功, 输出)`。
+        add_override: Option<(String, bool, String)>,
+        calls: Vec<Vec<String>>,
+    }
+
+    impl FakeNetsh {
+        fn with_rules(rules: &[&str]) -> Self {
+            Self {
+                rules: rules.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }
+        }
+
+        fn exec(&mut self, args: &[&str]) -> (bool, String) {
+            self.calls.push(args.iter().map(|s| s.to_string()).collect());
+            let v: Vec<&str> = args.iter().copied().collect();
+            match v.as_slice() {
+                ["advfirewall", "firewall", "show", "rule", name] => {
+                    if let Some((ok, out)) = &self.show_error {
+                        return (*ok, out.clone());
+                    }
+                    if self.rules.contains(*name) {
+                        (true, format!("规则名称: {name}\n已启用: Yes"))
+                    } else {
+                        (false, NO_MATCH_EN.into())
+                    }
+                }
+                ["advfirewall", "firewall", "delete", "rule", name] => {
+                    if let Some(out) = &self.delete_all_error {
+                        return (false, out.clone());
+                    }
+                    if let Some((target, ok, out)) = &self.delete_override {
+                        if target == name {
+                            return (*ok, out.clone());
+                        }
+                    }
+                    if self.delete_noop.as_deref() == Some(*name) {
+                        return (true, "Ok.".into());
+                    }
+                    if self.rules.remove(*name) {
+                        (true, "Ok.".into())
+                    } else {
+                        (false, NO_MATCH_EN.into())
+                    }
+                }
+                ["advfirewall", "firewall", "add", "rule", name, ..] => {
+                    if let Some((proto, ok, out)) = &self.add_override {
+                        let is_target = (proto == "UDP" && *name == UDP_NAME)
+                            || (proto == "TCP" && *name == TCP_NAME);
+                        if is_target {
+                            return (*ok, out.clone());
+                        }
+                    }
+                    self.rules.insert((*name).to_string());
+                    (true, "Ok.".into())
+                }
+                _ => (false, "未知命令".into()),
+            }
+        }
+
+        fn count(&self, verb: &str) -> usize {
+            self.calls
+                .iter()
+                .filter(|c| c.get(2).map(String::as_str) == Some(verb))
+                .count()
+        }
+    }
+
+    #[test]
+    fn disable_when_absent_and_repeated() {
+        let mut fake = FakeNetsh::default();
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let first = p2p_disable_with(&mut exec).unwrap();
+            let second = p2p_disable_with(&mut exec).unwrap();
+            assert!(first.contains("当前未开启"), "{first}");
+            assert!(second.contains("当前未开启"), "{second}");
+        }
+        assert!(fake.rules.is_empty());
+        assert_eq!(fake.count("delete"), 0);
+
+        // 中文 Windows 的「无匹配规则」文案（即便退出码为 0）同样视为不存在。
+        let mut fake = FakeNetsh::default();
+        fake.show_error = Some((true, NO_MATCH_CN.into()));
+        let mut exec = |args: &[&str]| fake.exec(args);
+        let msg = p2p_disable_with(&mut exec).unwrap();
+        assert!(msg.contains("当前未开启"), "{msg}");
+    }
+
+    #[test]
+    fn disable_single_and_both_rules_success() {
+        for rules in [
+            &[UDP_NAME][..],
+            &[TCP_NAME][..],
+            &[UDP_NAME, TCP_NAME][..],
+        ] {
+            let mut fake = FakeNetsh::with_rules(rules);
+            {
+                let mut exec = |args: &[&str]| fake.exec(args);
+                let msg = p2p_disable_with(&mut exec).unwrap();
+                assert!(msg.contains("复核确认"), "{msg}");
+            }
+            assert!(fake.rules.is_empty());
+            assert_eq!(fake.count("delete"), rules.len());
+            assert_eq!(fake.count("show"), 4);
+        }
+    }
+
+    #[test]
+    fn disable_delete_error_and_success_but_still_present() {
+        let mut fake = FakeNetsh::with_rules(&[UDP_NAME, TCP_NAME]);
+        fake.delete_override = Some((UDP_NAME.into(), false, "Access is denied.".into()));
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let err = p2p_disable_with(&mut exec).unwrap_err();
+            assert!(err.contains("UDP 规则"), "{err}");
+            assert!(err.contains("仍存在"), "{err}");
+            assert!(err.contains("Access is denied."), "{err}");
+            assert!(err.contains("TCP 规则"), "{err}");
+        }
+        assert_eq!(fake.rules, HashSet::from([UDP_NAME.to_string()]));
+
+        let mut fake = FakeNetsh::with_rules(&[TCP_NAME]);
+        fake.delete_noop = Some(TCP_NAME.into());
+        let mut exec = |args: &[&str]| fake.exec(args);
+        let err = p2p_disable_with(&mut exec).unwrap_err();
+        assert!(err.contains("TCP 规则"), "{err}");
+        assert!(err.contains("仍存在"), "{err}");
+        assert!(err.contains("删除命令返回成功但复核发现规则仍存在"), "{err}");
+    }
+
+    #[test]
+    fn disable_partial_success() {
+        let mut fake = FakeNetsh::with_rules(&[UDP_NAME, TCP_NAME]);
+        fake.delete_override = Some((TCP_NAME.into(), false, "Access is denied.".into()));
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let err = p2p_disable_with(&mut exec).unwrap_err();
+            assert!(err.contains("UDP 规则（efootball-bot-p2p-udp）：已移除（复核确认）"), "{err}");
+            assert!(err.contains("TCP 规则（efootball-bot-p2p-tcp）：仍存在"), "{err}");
+            assert!(err.contains("Access is denied."), "{err}");
+            assert!(err.contains("关闭强制 P2P"), "{err}");
+        }
+        assert_eq!(fake.rules, HashSet::from([TCP_NAME.to_string()]));
+    }
+
+    #[test]
+    fn disable_query_permission_error_not_treated_as_absent() {
+        let mut fake = FakeNetsh::with_rules(&[UDP_NAME, TCP_NAME]);
+        fake.show_error = Some((false, ELEVATION_ERR.into()));
+        fake.delete_all_error = Some(ELEVATION_ERR.into());
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let err = p2p_disable_with(&mut exec).unwrap_err();
+            assert!(err.contains("查询 UDP 规则状态失败"), "{err}");
+            assert!(err.contains("查询 TCP 规则状态失败"), "{err}");
+            assert!(err.contains(ELEVATION_ERR), "{err}");
+        }
+        // 查询状态未知时仍尝试删除两条规则，但不得误报为「规则不存在」。
+        assert_eq!(fake.count("delete"), 2);
+        assert_eq!(fake.rules.len(), 2);
+    }
+
+    #[test]
+    fn enable_cleanup_failure_aborts() {
+        let mut fake = FakeNetsh::with_rules(&[UDP_NAME]);
+        fake.show_error = Some((false, ELEVATION_ERR.into()));
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let err = p2p_enable_with(true, r"C:\Program Files\eFootball\eFootball.exe", &mut exec)
+                .unwrap_err();
+            assert!(err.starts_with("清理旧规则失败，未继续开启"), "{err}");
+            assert!(err.contains(ELEVATION_ERR), "{err}");
+        }
+        assert_eq!(fake.count("add"), 0);
+    }
+
+    #[test]
+    fn enable_tcp_failure_rolls_back_udp() {
+        let mut fake = FakeNetsh::default();
+        fake.add_override = Some(("TCP".into(), false, "Access is denied.".into()));
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let err = p2p_enable_with(true, r"C:\Program Files\eFootball\eFootball.exe", &mut exec)
+                .unwrap_err();
+            assert!(err.contains("添加 TCP 规则失败"), "{err}");
+            assert!(err.contains("已回滚删除 UDP 规则并复核确认移除"), "{err}");
+        }
+        assert!(fake.rules.is_empty());
+    }
+
+    #[test]
+    fn enable_tcp_failure_rollback_fails() {
+        let mut fake = FakeNetsh::default();
+        fake.add_override = Some(("TCP".into(), false, "Access is denied.".into()));
+        fake.delete_override = Some((UDP_NAME.into(), false, "Rollback delete failed.".into()));
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let err = p2p_enable_with(true, r"C:\Program Files\eFootball\eFootball.exe", &mut exec)
+                .unwrap_err();
+            assert!(err.contains("添加 TCP 规则失败"), "{err}");
+            assert!(err.contains("UDP 规则回滚失败"), "{err}");
+            assert!(err.contains("Rollback delete failed."), "{err}");
+            assert!(err.contains("仍残留"), "{err}");
+        }
+        assert_eq!(fake.rules, HashSet::from([UDP_NAME.to_string()]));
+    }
+
+    #[test]
+    fn enable_both_success() {
+        let mut fake = FakeNetsh::default();
+        {
+            let mut exec = |args: &[&str]| fake.exec(args);
+            let msg = p2p_enable_with(true, r"C:\Program Files\eFootball\eFootball.exe", &mut exec)
+                .unwrap();
+            assert!(msg.contains("UDP + TCP"), "{msg}");
+        }
+        assert_eq!(fake.rules.len(), 2);
     }
 }

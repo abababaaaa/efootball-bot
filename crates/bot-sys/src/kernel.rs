@@ -34,6 +34,35 @@ fn min_zip_bytes() -> u64 {
         .unwrap_or(MIN_ZIP_BYTES)
 }
 
+/// 预期的 FastGithub 1.2.0 安装包 SHA256。
+///
+/// **待人工补齐**：在拿到官方核准的 `FastGithub1.2.0_Windows.zip` SHA256 之前保持 `None`
+/// （跳过强校验，行为与历史一致）。填入后，下载的 ZIP 摘要不符即拒绝并保留已有安装。
+/// 环境变量 `PITCH_KERNEL_SHA256` 可在调试 / 自建镜像时覆盖。
+pub const PINNED_ZIP_SHA256: Option<&str> = None;
+
+/// 取本次期望的 ZIP SHA256：环境变量优先，其次内置常量。均无则返回 `None`。
+fn expected_zip_sha256() -> Option<String> {
+    if let Ok(v) = std::env::var("PITCH_KERNEL_SHA256") {
+        let v = v.trim().to_ascii_lowercase();
+        if v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Some(v);
+        }
+    }
+    PINNED_ZIP_SHA256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// 校验 ZIP 的 SHA256 是否等于期望值，不符返回错误（拒绝安装、保留已有内核）。
+fn verify_zip_sha256(path: &Path, want: &str) -> Result<(), String> {
+    if crate::applier::sha256_file(path).ok().as_deref() == Some(want) {
+        Ok(())
+    } else {
+        Err("内核包 SHA256 不符，已拒绝（保留现有内核）".to_string())
+    }
+}
+
 pub fn release_asset_url() -> String {
     // PITCH_KERNEL_URL 允许指到自建镜像/本地桩：企业内网拿不到 GitHub 时用得上，
     // 也是唯一能在不真下 38 MB 的前提下验证「校验 + 解包 + 安装」这条链的办法。
@@ -100,17 +129,72 @@ fn find_kernel_exe(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 校验：够大 + 头两字节是 `PK`。
+/// 校验：够大 + 头两字节是 `PK`（只读前 4 字节魔数，不整包读进内存）。
 fn validate_zip(path: &Path) -> Result<u64, String> {
     let size = std::fs::metadata(path).map_err(|e| format!("读不到安装包：{e}"))?.len();
     if size < min_zip_bytes() {
         return Err(format!("安装包不完整（{size} 字节，正常约 38 MB）"));
     }
-    let head = std::fs::read(path).map_err(|e| format!("读不到安装包：{e}"))?;
-    if head.len() < 4 || head[0] != 0x50 || head[1] != 0x4B {
+    if size < 4 {
+        return Err(format!("安装包不完整（{size} 字节，正常约 38 MB）"));
+    }
+    // 只读前 4 字节验 PK 魔数，不再把整份 38 MB 读进内存。
+    let is_zip = crate::applier::file_starts_with(path, b"PK")
+        .map_err(|e| format!("读不到安装包：{e}"))?;
+    if !is_zip {
         return Err("下载内容不是 ZIP（镜像返回了错误页）".to_string());
     }
     Ok(size)
+}
+
+/// 对归档条目做安全预检（纯函数，便于单测）。
+///
+/// 拒绝：空归档、`..` 路径穿越、盘符 / 绝对路径、缺失 `FastGithub.exe`。
+fn validate_zip_entries(entries: &[String]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Err("归档为空".to_string());
+    }
+    let has_exe = entries.iter().any(|e| {
+        e.rsplit(['/', '\\'])
+            .next()
+            .map(|n| n.eq_ignore_ascii_case(EXE_NAME))
+            .unwrap_or(false)
+    });
+    if !has_exe {
+        return Err("安装包里找不到 FastGithub.exe".to_string());
+    }
+    for e in entries {
+        let drive = e.as_bytes().get(1) == Some(&b':');
+        let absolute = e.starts_with('/') || e.starts_with('\\');
+        let traversal = e.split(['/', '\\']).any(|c| c == "..");
+        if drive || absolute || traversal {
+            return Err(format!("归档条目路径不安全：{e}"));
+        }
+    }
+    Ok(())
+}
+
+/// 解包前用 `tar.exe -tf` 列条目做安全预检。返回校验后的条目（调用方其实只关心成败）。
+fn preflight_zip_entries(zip: &Path) -> Result<(), String> {
+    let o = crate::exec::run(
+        "tar.exe",
+        &["-tf", &zip.to_string_lossy()],
+        Duration::from_secs(60),
+    );
+    if o.status != 0 || o.timed_out {
+        return Err(format!(
+            "读取归档条目失败（tar 退出码 {}）：{}",
+            o.status,
+            o.text.trim()
+        ));
+    }
+    let entries: Vec<String> = o
+        .text
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    validate_zip_entries(&entries)
 }
 
 /// 下载并安装内核。逐个镜像试，任一成功即返回。
@@ -153,12 +237,30 @@ pub fn download(
         }
         match validate_zip(&tmp_zip) {
             Ok(bytes) => {
+                // 有期望摘要时先校验 ZIP 的 SHA256，不符即拒绝并保留已有安装（不删旧内核）。
+                if let Some(want) = expected_zip_sha256() {
+                    if let Err(e) = verify_zip_sha256(&tmp_zip, &want) {
+                        last = format!("{host}：{e}");
+                        let _ = std::fs::remove_file(&tmp_zip);
+                        continue;
+                    }
+                }
+                // 解包前安全预检：空归档 / `..` 穿越 / 盘符绝对路径 / 缺 FastGithub.exe。
+                if let Err(e) = preflight_zip_entries(&tmp_zip) {
+                    last = format!("{host}：{e}");
+                    let _ = std::fs::remove_file(&tmp_zip);
+                    continue;
+                }
                 progress(format!("正在解包（{:.1} MB）…", bytes as f64 / 1_048_576.0));
                 let work = std::env::temp_dir().join(format!("fastgithub-x-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&work);
-                let step = extract_zip(&tmp_zip, &work).and_then(|_| {
+                let step = extract_zip(&tmp_zip, &work).and_then(|_| -> Result<(), String> {
                     let exe = find_kernel_exe(&work)
                         .ok_or_else(|| "安装包里找不到 FastGithub.exe".to_string())?;
+                    // 解包后再验一次 MZ 魔数：拿不到合法 PE 就放弃，保持原有内核不变。
+                    if !crate::applier::file_starts_with(&exe, b"MZ").unwrap_or(false) {
+                        return Err("FastGithub.exe 不是 PE 可执行文件（MZ 魔数校验失败）".to_string());
+                    }
                     let staged = exe_path(data_dir).with_extension("exe.new");
                     std::fs::copy(&exe, &staged).map_err(|e| format!("复制内核失败：{e}"))?;
                     // 先写 .new 再替换：中途失败不会在目标位置留下半个 exe。
@@ -239,5 +341,47 @@ mod tests {
         let e = validate_zip(&p).unwrap_err();
         assert!(e.contains("不是 ZIP"), "实际：{e}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn zip_entry_preflight_rejects_traversal_and_missing_exe() {
+        // 缺 FastGithub.exe
+        let e = validate_zip_entries(&["README.txt".to_string()]).unwrap_err();
+        assert!(e.contains("FastGithub.exe"), "实际：{e}");
+        // 空归档
+        assert!(validate_zip_entries(&[]).unwrap_err().contains("为空"));
+        // 路径穿越
+        let e = validate_zip_entries(&["../evil.exe".into(), "FastGithub.exe".into()]).unwrap_err();
+        assert!(e.contains("不安全"), "实际：{e}");
+        // 盘符 / 绝对路径
+        let e = validate_zip_entries(&["C:/evil.exe".into(), "FastGithub.exe".into()]).unwrap_err();
+        assert!(e.contains("不安全"), "实际：{e}");
+        let e = validate_zip_entries(&["/abs/FastGithub.exe".into()]).unwrap_err();
+        assert!(e.contains("不安全"), "实际：{e}");
+        // 正常：内层目录 + exe（注意条目首尾空白要能容忍）
+        assert!(validate_zip_entries(&[
+            "FastGithub_Light/FastGithub.exe".into(),
+            "FastGithub_Light/FastGithub 使用说明.txt".into(),
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn sha256_mismatch_is_rejected() {
+        let p = std::env::temp_dir().join("fg-sha-test.zip");
+        std::fs::write(&p, b"PK\x03\x04payload").unwrap();
+        let want = "f".repeat(64);
+        let e = verify_zip_sha256(&p, &want).unwrap_err();
+        assert!(e.contains("SHA256 不符"), "实际：{e}");
+        // 正确摘要应当通过（拿真实值复算一遍）
+        let real = crate::applier::sha256_file(&p).unwrap();
+        assert!(verify_zip_sha256(&p, &real).is_ok());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn pinned_sha256_is_none_until_officially_filled() {
+        // 官方核准摘要尚未拿到，常量必须保持 None，不得捏造假值。
+        assert_eq!(PINNED_ZIP_SHA256, None);
     }
 }

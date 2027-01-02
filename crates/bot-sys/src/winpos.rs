@@ -71,8 +71,8 @@ pub fn move_onscreen(hwnd: isize) -> Result<(i32, i32), String> {
     }
     #[link(name = "user32")]
     extern "system" {
-        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
-        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
+        fn MonitorFromWindow(hwnd: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+        fn GetMonitorInfoW(hmon: *mut std::ffi::c_void, info: *mut MonitorInfo) -> i32;
     }
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -83,8 +83,8 @@ pub fn move_onscreen(hwnd: isize) -> Result<(i32, i32), String> {
         bottom: 0,
     };
     let mut have_work = false;
-    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if hmon != 0 {
+    let hmon = unsafe { MonitorFromWindow(hwnd as *mut std::ffi::c_void, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.is_null() {
         let mut mi = MonitorInfo {
             cb_size: std::mem::size_of::<MonitorInfo>() as u32,
             rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
@@ -169,8 +169,8 @@ pub fn is_fullscreen(hwnd: isize) -> bool {
     extern "system" {
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
-        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
-        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
+        fn MonitorFromWindow(hwnd: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+        fn GetMonitorInfoW(hmon: *mut std::ffi::c_void, info: *mut MonitorInfo) -> i32;
     }
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -186,8 +186,8 @@ pub fn is_fullscreen(hwnd: isize) -> bool {
     if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
         return false;
     }
-    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if hmon != 0 {
+    let hmon = unsafe { MonitorFromWindow(hwnd as *mut std::ffi::c_void, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.is_null() {
         let mut mi = MonitorInfo {
             cb_size: std::mem::size_of::<MonitorInfo>() as u32,
             rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },

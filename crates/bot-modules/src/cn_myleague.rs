@@ -836,9 +836,21 @@ impl Scenario for CnMyLeague {
         self.purchase.phase() == crate::purchase::PurchasePhase::Buying
     }
 
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.cooldown = 0;
+        self.purchase.invalidate_plan();
+        if let Some(swap) = &mut self.swap {
+            swap.invalidate_plan();
+        }
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.queue.on_receipt(action, receipt);
         self.purchase.on_action_receipt(action, receipt);
+        if let Some(swap) = &mut self.swap {
+            swap.on_action_receipt(action, receipt);
+        }
     }
 
     fn id(&self) -> &'static str {

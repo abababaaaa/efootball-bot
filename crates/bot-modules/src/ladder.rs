@@ -677,6 +677,12 @@ impl Scenario for Ladder {
         self.post_match.reset();
     }
 
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.nav_cooldown = 0;
+        self.post_match.invalidate_plan();
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.queue.on_receipt(action, receipt);
         self.post_match.on_action_receipt(action, receipt);

@@ -310,8 +310,16 @@ impl GdiCapturer {
             Ok(Some(f)) => {
                 self.last_error = None;
                 self.frame_count = self.frame_count.saturating_add(1);
-                self.last = Some(f);
-                Ok(self.last.clone())
+                // `self.last` 只在「无新帧/出错回落」时被读取（见 Err 分支），但必须始终
+                // 保存最近一帧成功画面。GrabResult 是公开类型、`bgra: Vec<u8>` 为独占所有权，
+                // 零拷贝回落需要把它改成 Arc 之类的共享所有权，会破坏公共接口，故不强行改 trait。
+                // 改用「可复用槽位」：把新帧像素写进上一帧的缓冲（容量够时零分配、仅一次 memcpy），
+                // 行为与原 `self.last = Some(f); Ok(self.last.clone())` 100% 一致。
+                match self.last.as_mut() {
+                    Some(prev) => reuse_slot(prev, &f),
+                    None => self.last = Some(f.clone()),
+                }
+                Ok(Some(f))
             }
             Ok(None) => Ok(None),
             Err(e) => {
@@ -410,6 +418,20 @@ impl GdiCapturer {
             self.stale_streak = 0;
         }
     }
+}
+
+/// 把 `f` 的像素与元数据复用进 `slot`（可复用槽位），避免每帧为回落缓存重新分配。
+///
+/// `slot` 通常是上一帧 `self.last` 的缓冲：容量足够时这里只做一次 memcpy、零分配，
+/// 替代原先 `self.last.clone()` 每帧一次的「分配 + 拷贝 + 释放」。拆成自由函数便于单测。
+fn reuse_slot(slot: &mut GrabResult, f: &GrabResult) {
+    slot.w = f.w;
+    slot.h = f.h;
+    slot.stride = f.stride;
+    slot.bgra.clear();
+    slot.bgra.extend_from_slice(&f.bgra);
+    slot.dbg.clear();
+    slot.dbg.push_str(&f.dbg);
 }
 
 /// 粗黑帧判定：跳过顶部（标题栏是非客户区，PrintWindow 通常能取到），
@@ -545,5 +567,31 @@ mod tests {
         a[4099 * 3] = 200;
         c.update_signature(&a);
         assert_eq!(c.stale_streak(), 1);
+    }
+
+    #[test]
+    fn reuse_slot_copies_pixels_without_realloc() {
+        let mut slot = crate::GrabResult {
+            w: 1,
+            h: 1,
+            stride: 4,
+            bgra: vec![0u8; 16],
+            dbg: String::new(),
+        };
+        let cap = slot.bgra.capacity();
+        let f = crate::GrabResult {
+            w: 2,
+            h: 2,
+            stride: 8,
+            bgra: vec![7u8; 16],
+            dbg: "gdi 2×2".to_string(),
+        };
+        reuse_slot(&mut slot, &f);
+        assert_eq!(slot.w, 2);
+        assert_eq!(slot.h, 2);
+        assert_eq!(slot.stride, 8);
+        assert_eq!(slot.bgra, vec![7u8; 16], "像素必须完整复制");
+        assert_eq!(slot.bgra.capacity(), cap, "容量应复用，不得重新分配");
+        assert_eq!(slot.dbg, "gdi 2×2");
     }
 }

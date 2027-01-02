@@ -2685,6 +2685,17 @@ impl WeeklyEvent {
 }
 
 impl Scenario for WeeklyEvent {
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.cooldown = 0;
+        self.list_rechecking = false;
+        self.ch_inferred_confirmed = None;
+        self.ch_pending_confirm = None;
+        self.ch_pending_confirm_refreshed = false;
+        self.ch_last_focus_sig = None;
+        self.post_match.invalidate_plan();
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.queue.on_receipt(action, receipt);
         self.post_match.on_action_receipt(action, receipt);

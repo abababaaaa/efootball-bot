@@ -794,6 +794,15 @@ impl Scenario for MyLeague {
         self.purchase.phase() == crate::purchase::PurchasePhase::Buying
     }
 
+    fn invalidate_plan(&mut self) {
+        self.nav_queue.clear();
+        self.nav_cooldown = 0;
+        self.difficulty_cursor = None;
+        self.purchase.invalidate_plan();
+        self.swap.invalidate_plan();
+        self.post_match.invalidate_plan();
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.nav_queue.on_receipt(action, receipt);
         self.purchase.on_action_receipt(action, receipt);
@@ -1334,6 +1343,22 @@ mod tests {
         let mut m = ml();
         let c = ctx(&o, Screen::CampaignGridPage, ModuleConfig::default());
         assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Confirm));
+    }
+
+    #[test]
+    fn refresh_after_sent_revokes_same_page_confirm() {
+        use bot_engine::ActionReceipt;
+        let mut m = ml();
+        let page = Screen::MainMenu;
+        for receipt in [ActionReceipt::Sent, ActionReceipt::Failed, ActionReceipt::Deferred] {
+            assert_eq!(m.navigate_seq(page, vec![ActionKind::Down, ActionKind::Confirm]),
+                StepOutcome::Act(ActionKind::Down));
+            m.on_action_receipt(ActionKind::Down, receipt);
+            m.invalidate_plan();
+            m.on_action_receipt(ActionKind::Down, ActionReceipt::Sent);
+            assert_eq!(m.nav_queue.peek_for(page), None);
+            assert_eq!(m.nav_cooldown, 0);
+        }
     }
 
     #[test]

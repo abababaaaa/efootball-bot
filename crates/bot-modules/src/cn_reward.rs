@@ -53,7 +53,7 @@ pub const LEVEL_REWARD_MAX_SELECTABLE: i64 = 40;
 pub const CHOSEN_BLUE_REF: i32 = 300;
 /// 本页累计多少轮还没离开就按 B 脱身（正式版 25 轮 ≈ 40 秒）。
 pub const PAGE_ROUND_LIMIT: u32 = 25;
-/// 选卡阶段最多重认几拍（三拍都读不全就按优先级兜底选前锋）。
+/// 选卡阶段最多重认几拍（三拍仍读不全时，仅在确认可选按钮中择一；无可选证据则保留现场暂停）。
 pub const PICK_READ_TRIES: u32 = 3;
 
 // ===========================================================================
@@ -573,6 +573,7 @@ pub fn read_grade(
 /// （`complete=false`）；全读不出返回 None（调用方按重试处理，**不盲点**）。
 pub fn plan_squad_reward(ocr: &OcrResult, frame: Option<(&[u8], u32, u32)>) -> Option<RewardChoice> {
     let panels = panels(ocr, "捆绑包");
+    let disabled: [bool; 3] = std::array::from_fn(|s| is_slot_disabled(ocr, panels[s].x));
     let row = read_grade_row(ocr); // 六枚单字母可读时按 X 两两分组，作为期望位置读不出时的兜底
     let mut scores = [0i64; 3];
     let mut complete = [false; 3];
@@ -583,11 +584,12 @@ pub fn plan_squad_reward(ocr: &OcrResult, frame: Option<(&[u8], u32, u32)>) -> O
         scores[s] = grade_score(l) + grade_score(r);
         complete[s] = l.is_some() && r.is_some();
         desc[s] = format!(
-            "{} {}+{}={}",
+            "{} {}+{}={}{}",
             RewardSlot::from_index(s).name(),
             l.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
             r.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-            scores[s]
+            scores[s],
+            if disabled[s] { "[禁用]" } else { "" }
         );
     }
     let mut pick: Option<usize> = None;
@@ -598,6 +600,9 @@ pub fn plan_squad_reward(ocr: &OcrResult, frame: Option<(&[u8], u32, u32)>) -> O
         }
         let need_complete = pass == 0;
         for s in 0..3 {
+            if disabled[s] {
+                continue;
+            }
             if need_complete && !complete[s] {
                 continue;
             }
@@ -758,6 +763,7 @@ fn count_gold_badge_ref(frame: Option<(&[u8], u32, u32)>, panel_x: f64) -> i32 {
 /// 2. 读每张卡下方加成条（`y ∈ [0.57, 0.77]`，`+1 / +2` 求和）；
 /// 3. 选数字最高的；数字一样选加成总和最多的；还一样在并列项里随机选一张。
 pub fn plan_booster_coach_reward(ocr: &OcrResult) -> Option<RewardChoice> {
+    let disabled: [bool; 3] = std::array::from_fn(|s| is_slot_disabled(ocr, REWARD_PANEL_X[s]));
     let mut max_nums = [0i64; 3];
     let mut boosts = [0i64; 3];
     let mut desc: [String; 3] = std::array::from_fn(|_| String::new());
@@ -801,26 +807,30 @@ pub fn plan_booster_coach_reward(ocr: &OcrResult) -> Option<RewardChoice> {
         max_nums[s] = best_num;
         boosts[s] = boost_sum;
         desc[s] = format!(
-            "{} {}(+{})",
+            "{} {}(+{}){}",
             RewardSlot::from_index(s).name(),
             if best_num > 0 {
                 best_num.to_string()
             } else {
                 "?".into()
             },
-            boost_sum
+            boost_sum,
+            if disabled[s] { "[禁用]" } else { "" }
         );
     }
 
-    if max_nums.iter().all(|&n| n == 0) && boosts.iter().all(|&b| b == 0) {
+    let enabled: Vec<usize> = (0..3).filter(|&s| !disabled[s]).collect();
+    if enabled.is_empty() || enabled.iter().all(|&s| max_nums[s] == 0 && boosts[s] == 0) {
         return None;
     }
 
-    let best_key = (0..3)
-        .map(|s| (max_nums[s], boosts[s]))
+    let best_key = enabled
+        .iter()
+        .map(|&s| (max_nums[s], boosts[s]))
         .max()
         .unwrap_or((0, 0));
-    let tied: Vec<usize> = (0..3)
+    let tied: Vec<usize> = enabled
+        .into_iter()
         .filter(|&s| (max_nums[s], boosts[s]) == best_key)
         .collect();
     let pick = if tied.len() == 1 {
@@ -840,7 +850,7 @@ pub fn plan_booster_coach_reward(ocr: &OcrResult) -> Option<RewardChoice> {
         click_y: REWARD_TITLE_Y,
         value: max_nums[pick],
         detail: format!("{}（增能教练）", desc.join(" | ")),
-        complete: max_nums.iter().all(|&n| n > 0),
+        complete: (0..3).filter(|&s| !disabled[s]).all(|s| max_nums[s] > 0),
     })
 }
 
@@ -862,6 +872,7 @@ pub fn plan_level_reward_with_frame(
 ) -> Option<RewardChoice> {
     // 两形态的面板标题都含「球员」（「前锋球员等级提升」/「前场球员」），用同一个关键词定位
     let panels = panels(ocr, "球员");
+    let disabled: [bool; 3] = std::array::from_fn(|s| is_slot_disabled(ocr, panels[s].x));
     let mut nums: [Option<i64>; 3] = [None; 3];
     for s in 0..3 {
         nums[s] = read_level_number(ocr, panels[s].x);
@@ -872,13 +883,17 @@ pub fn plan_level_reward_with_frame(
         let mut desc: [String; 3] = std::array::from_fn(|_| String::new());
         for s in 0..3 {
             desc[s] = format!(
-                "{} {}级",
+                "{} {}级{}",
                 RewardSlot::from_index(s).name(),
-                nums[s].map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+                nums[s].map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                if disabled[s] { "[禁用]" } else { "" }
             );
         }
         let mut pick: Option<usize> = None;
         for s in 0..3 {
+            if disabled[s] {
+                continue;
+            }
             let Some(v) = nums[s] else { continue };
             if v > max_selectable {
                 continue;
@@ -899,7 +914,7 @@ pub fn plan_level_reward_with_frame(
             click_y: p.y,
             value: nums[pick].unwrap_or(0),
             detail: desc.join(" | "),
-            complete: nums.iter().all(|n| n.is_some()),
+            complete: (0..3).filter(|&s| !disabled[s]).all(|s| nums[s].is_some()),
         });
     }
 
@@ -911,13 +926,17 @@ pub fn plan_level_reward_with_frame(
     let mut desc: [String; 3] = std::array::from_fn(|_| String::new());
     for s in 0..3 {
         desc[s] = format!(
-            "{} 总评{}",
+            "{} 总评{}{}",
             RewardSlot::from_index(s).name(),
-            ratings[s].map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+            ratings[s].map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            if disabled[s] { "[禁用]" } else { "" }
         );
     }
     let mut pick: Option<usize> = None;
     for s in 0..3 {
+        if disabled[s] {
+            continue;
+        }
         let Some(v) = ratings[s] else { continue };
         // 严格大于才换：同分保留下标小的 = 前锋 > 中场 > 后场
         match pick {
@@ -935,23 +954,28 @@ pub fn plan_level_reward_with_frame(
             click_y: p.y,
             value: ratings[pick].unwrap_or(0),
             detail: format!("{}（卡面总评）", desc.join(" | ")),
-            complete: ratings.iter().all(|r| r.is_some()),
+            complete: (0..3)
+                .filter(|&s| !disabled[s])
+                .all(|s| ratings[s].is_some()),
         });
     }
 
     // ---- 形态 C：总评数字读不出 → 看卡面上方金色技能框数量（黄框多的优先，同数量选最左）----
     let golds: [i32; 3] = std::array::from_fn(|s| count_gold_badge_ref(frame, panels[s].x));
-    if golds.iter().all(|&g| g < 80) {
-        return None;
-    }
-    let mut best_slot = 0usize;
-    let mut best_gold = golds[0];
-    for s in 1..3 {
-        if golds[s] >= 80 && golds[s] * 100 > best_gold * 125 {
-            best_slot = s;
-            best_gold = golds[s];
+    let mut best: Option<(usize, i32)> = None;
+    for s in 0..3 {
+        if disabled[s] || golds[s] < 80 {
+            continue;
+        }
+        match best {
+            None => best = Some((s, golds[s])),
+            Some((_, best_gold)) if golds[s] * 100 > best_gold * 125 => {
+                best = Some((s, golds[s]));
+            }
+            _ => {}
         }
     }
+    let (best_slot, best_gold) = best?;
     let p = panels[best_slot];
     Some(RewardChoice {
         slot: RewardSlot::from_index(best_slot),
@@ -972,6 +996,70 @@ pub const RT_NEXT_BLUE_REF: i32 = 120;
 
 /// 卡片底部「选择」按钮的默认 Y 坐标（1280×720 实机 2026-12-14：y≈0.722）。
 pub const PICK_BUTTON_Y: f64 = 0.722;
+
+/// 明确表示该奖励槽位禁用/不可选的文案关键词。
+///
+/// 不包含「已选择 / 已选」（选中态）以及「等级 / 球员 / 特殊奖励」等正常标题词。
+const SLOT_DISABLED_KEYWORDS: [&str; 10] = [
+    "不可选",
+    "无法选择",
+    "已拥有",
+    "已满",
+    "已领取",
+    "禁用",
+    "未解锁",
+    "已达上限",
+    "暂不可用",
+    "无法领取",
+];
+
+/// 判断指定槽位列附近是否存在明确的禁用/不可选文案。
+///
+/// 仅检查该槽位卡片列范围内（`x ∈ panel_x ± 0.13`，`y ∈ [0.18, 0.82]`），
+/// 避开顶部页标题与底部提示/操作栏，防止误伤正常标题文案或串门到相邻槽位。
+pub fn is_slot_disabled(ocr: &OcrResult, panel_x: f64) -> bool {
+    ocr.words.iter().any(|w| {
+        let cy = w.center_y();
+        if !(0.18..=0.82).contains(&cy) {
+            return false;
+        }
+        if (w.x - panel_x).abs() > 0.13 {
+            return false;
+        }
+        let t = w.norm();
+        let s = t.norm();
+        SLOT_DISABLED_KEYWORDS.iter().any(|kw| s.contains(kw))
+    })
+}
+
+/// 在指定面板附近查找明确可点击的新「选择」按钮中心。
+///
+/// 与 `pick_button_for_slot` 的区别：
+/// - 仅接受精确的「选择」，不接受「已选择 / 已选」；
+/// - 若该槽位存在禁用/不可选文案（`is_slot_disabled`），一律返回 `None`。
+pub fn selectable_button_for_slot(ocr: &OcrResult, panel_x: f64) -> Option<(f64, f64)> {
+    if is_slot_disabled(ocr, panel_x) {
+        return None;
+    }
+    let mut best: Option<(f64, f64)> = None;
+    let mut best_dx = 0.13;
+    for w in &ocr.words {
+        let cy = w.center_y();
+        if !(0.64..=0.80).contains(&cy) {
+            continue;
+        }
+        let t = w.norm();
+        if t.norm() != "选择" {
+            continue;
+        }
+        let dx = (w.x - panel_x).abs();
+        if dx < best_dx {
+            best_dx = dx;
+            best = Some((w.x, cy));
+        }
+    }
+    best
+}
 
 /// 在指定面板附近查找 OCR 读到的「选择 / 已选择 / 已选」按钮中心。
 pub fn pick_button_for_slot(ocr: &OcrResult, panel_x: f64) -> Option<(f64, f64)> {
@@ -1054,7 +1142,34 @@ pub fn random_fallback_choice_with_seed(ocr: &OcrResult, seed: usize) -> RewardC
     }
 }
 
-/// 运行期随机三选一保底结论（按纳秒时间戳随机选左/中/右）。
+/// 连续读不出评分/等级时，只在存在 OCR 确认「选择」按钮且未禁用的槽位中
+/// 按确定顺序（前锋 → 中场 → 后场）选出首个；点击坐标严格采用 OCR 确认按钮坐标，
+/// 绝不使用 `REWARD_TITLE_Y` 标题兜底坐标。
+pub fn confirmed_fallback_choice(ocr: &OcrResult, page: RewardPage) -> Option<RewardChoice> {
+    let panel_xs: [f64; 3] = match page {
+        RewardPage::SquadPick => panels(ocr, "捆绑包").map(|p| p.x),
+        RewardPage::LevelPick if is_booster_coach_pick(ocr) => REWARD_PANEL_X,
+        RewardPage::LevelPick => panels(ocr, "球员").map(|p| p.x),
+        _ => REWARD_PANEL_X,
+    };
+    for (idx, &panel_x) in panel_xs.iter().enumerate() {
+        if let Some((click_x, click_y)) = selectable_button_for_slot(ocr, panel_x) {
+            let slot = RewardSlot::from_index(idx);
+            return Some(RewardChoice {
+                slot,
+                panel_x,
+                click_x,
+                click_y,
+                value: 0,
+                detail: format!("确认可选按钮保底（{}）", slot.name()),
+                complete: false,
+            });
+        }
+    }
+    None
+}
+
+/// 运行期随机三选一保底结论（保留公开接口兼容，正式 `RewardState::pick_step` 不再调用）。
 pub fn random_fallback_choice(ocr: &OcrResult) -> RewardChoice {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1185,9 +1300,13 @@ pub struct RewardState {
     /// 「重新挑战」确认弹窗连续出现几次（不设上限就是无限按 A —— 与「不许原地空点」
     /// 的原则冲突：万一那枚弹窗其实是别的东西，A 会一直按在一个不推进的按钮上）。
     rechallenge_clicks: u32,
-    /// 连续未命中奖励页的帧数（连续 ≥2 帧离开奖励页后复位 `screen/tries`，
-    /// 既容忍单帧 OCR 闪烁，又避免下一次弹窗继承上一次的重试计数直接按 B）。
+    /// 连续未命中奖励页的帧数（连续 ≥2 帧离开奖励页后复位 `screen/tries/paused_no_evidence`，
+    /// 既容忍单帧 OCR 闪烁，又避免下一次弹窗或奖励页继承上一次的状态）。
     miss_streak: u8,
+    /// 连续 `PICK_READ_TRIES` 拍仍读不全且无任何确认可选证据（空白/全禁用/弹窗遮挡/改版布局）时
+    /// 进入保留现场暂停态：不随机点、不点标题、不触发 `PAGE_ROUND_LIMIT` 的 Back 脱身，
+    /// 离开奖励页连续 ≥2 帧后由 `reset()` 自动解除。
+    paused_no_evidence: bool,
 }
 
 /// 「重新挑战」确认弹窗最多连点几次，超过就按 B 脱身交给外层重进活动。
@@ -1211,6 +1330,7 @@ impl RewardState {
             pad_queue: Vec::new(),
             rechallenge_clicks: 0,
             miss_streak: 0,
+            paused_no_evidence: false,
         }
     }
 
@@ -1228,6 +1348,16 @@ impl RewardState {
         self.pad_queue.clear();
         self.rechallenge_clicks = 0;
         self.miss_streak = 0;
+        self.paused_no_evidence = false;
+    }
+
+    pub(crate) fn invalidate_plan(&mut self) {
+        // 保留本页尝试次数和已经发出的推进记录。
+        self.choice = None;
+        self.pad_queue.clear();
+        if !self.advance_sent {
+            self.stage = 0;
+        }
     }
 
     pub fn current(&self) -> Option<RewardPage> {
@@ -1284,6 +1414,13 @@ impl RewardState {
             self.choice = None;
             self.advance_sent = false;
             self.pad_queue.clear();
+            self.paused_no_evidence = false;
+        }
+
+        // 无可选证据暂停态：保留现场，不累加轮数、不触发 Back 脱身、不再重复刷日志，
+        // 直到离开该奖励页连续 ≥2 帧后由 `reset()` 自动解除。
+        if self.paused_no_evidence {
+            return Some(StepOutcome::Wait);
         }
 
         self.page_rounds = self.page_rounds.saturating_add(1);
@@ -1323,8 +1460,8 @@ impl RewardState {
                         LEVEL_REWARD_MAX_SELECTABLE,
                     ),
                 };
-                let choice = match choice {
-                    Some(c) => c,
+                let (choice, from_confirmed_fallback) = match choice {
+                    Some(c) => (c, false),
                     None => {
                         self.tries = self.tries.saturating_add(1);
                         if self.tries < PICK_READ_TRIES {
@@ -1336,34 +1473,55 @@ impl RewardState {
                             )));
                             return StepOutcome::Wait;
                         }
-                        let fallback = random_fallback_choice(ctx.ocr);
-                        effects.push(log_warn(format!(
-                            "{}：{} 拍仍未读全，启用三选一随机保底选 {}（不在此页停留）",
-                            tag,
-                            PICK_READ_TRIES,
-                            fallback.slot.name()
-                        )));
-                        fallback
+                        if let Some(fallback) = confirmed_fallback_choice(ctx.ocr, page) {
+                            effects.push(log_warn(format!(
+                                "{}：{} 拍仍未读全，仅在确认可选槽位中按顺序选 {}，点击 OCR 确认「选择」按钮 ({:.3},{:.3})",
+                                tag,
+                                PICK_READ_TRIES,
+                                fallback.slot.name(),
+                                fallback.click_x,
+                                fallback.click_y
+                            )));
+                            (fallback, true)
+                        } else {
+                            self.paused_no_evidence = true;
+                            effects.push(log_err(format!(
+                                "{}：{} 拍仍未读全且无可选证据（空白/全禁用/弹窗遮挡/改版布局，未读到确认「选择」按钮），保留现场并暂停点击（不随机盲点、不按 B 脱身）",
+                                tag, PICK_READ_TRIES
+                            )));
+                            return StepOutcome::Wait;
+                        }
                     }
                 };
-                if !choice.complete {
-                    effects.push(log_warn(format!(
-                        "{}：有字段未读出（{}），按已读到的结论选 {}",
+                if from_confirmed_fallback {
+                    effects.push(log_info(format!(
+                        "{}：{} → 选 {}，鼠标点确认选择按钮 ({:.3},{:.3})",
                         tag,
                         choice.detail,
-                        choice.slot.name()
+                        choice.slot.name(),
+                        choice.click_x,
+                        choice.click_y
+                    )));
+                } else {
+                    if !choice.complete {
+                        effects.push(log_warn(format!(
+                            "{}：有字段未读出（{}），按已读到的结论选 {}",
+                            tag,
+                            choice.detail,
+                            choice.slot.name()
+                        )));
+                    }
+                    effects.push(log_info(format!(
+                        "{}：{} → 选 {}（{} {}），鼠标点面板标题 ({:.3},{:.3})",
+                        tag,
+                        choice.detail,
+                        choice.slot.name(),
+                        page.value_label(),
+                        choice.value,
+                        choice.click_x,
+                        choice.click_y
                     )));
                 }
-                effects.push(log_info(format!(
-                    "{}：{} → 选 {}（{} {}），鼠标点面板标题 ({:.3},{:.3})",
-                    tag,
-                    choice.detail,
-                    choice.slot.name(),
-                    page.value_label(),
-                    choice.value,
-                    choice.click_x,
-                    choice.click_y
-                )));
                 effects.push(click_effect(choice.click_x, choice.click_y));
                 self.choice = Some(choice);
                 self.stage = 1;
@@ -1989,10 +2147,13 @@ mod tests {
 
     #[test]
     fn unreadable_pick_page_retries_then_falls_back() {
-        // 面板标题在、评级一个都读不出 → 前两拍 Wait（再认一拍），第三拍随机保底选左/中/右之一。
+        // 面板标题在、评级一个都读不出，但存在确认「选择」按钮 → 前两拍 Wait（再认一拍），
+        // 第三拍仅在确认可选槽位中按确定顺序点击 OCR 确认的「选择」按钮（绝不点 REWARD_TITLE_Y）。
         let o = ocr(&[
             ("前锋捆绑包", 0.2215, 0.271),
             ("中场捆绑包", 0.508, 0.271),
+            ("选择", 0.222, 0.722),
+            ("选择", 0.508, 0.724),
         ]);
         let mut st = RewardState::new();
         let mut eff = Vec::new();
@@ -2000,31 +2161,30 @@ mod tests {
         assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
         assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
         assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
-        let clicks: Vec<f64> = eff
+        let clicks: Vec<(f64, f64)> = eff
             .iter()
             .filter_map(|e| match e {
-                SideEffect::Click { x, .. } => Some(*x),
+                SideEffect::Click { x, y, .. } => Some((*x, *y)),
                 _ => None,
             })
             .collect();
-        assert_eq!(clicks.len(), 1, "第三拍必须兜底点一次，不能一直空等");
-        assert!(
-            REWARD_PANEL_X.iter().any(|&px| (clicks[0] - px).abs() < 1e-9),
-            "随机保底必须落在三张卡片之一，实际 x={}",
-            clicks[0]
-        );
+        assert_eq!(clicks.len(), 1, "第三拍应仅点击确认可选按钮一次");
+        assert!((clicks[0].0 - 0.222).abs() < 1e-9);
+        assert!((clicks[0].1 - 0.722).abs() < 1e-9);
+        assert!((clicks[0].1 - REWARD_TITLE_Y).abs() > 0.1, "绝不能回退点击面板标题 Y");
         assert!(eff.iter().any(|e| match e {
-            SideEffect::Log { level, text } => *level == "Warn" && text.contains("三选一随机保底"),
+            SideEffect::Log { level, text } => *level == "Warn" && text.contains("确认可选槽位"),
             _ => false,
         }));
     }
 
     #[test]
     fn round_limit_escapes_instead_of_spinning_forever() {
-        // 2026-11-25 现场：同一页空点三千多次、卡了两小时。这里必须 25 轮就按 B。
+        // 2026-11-25 现场：同一页有效点击推进 25 轮仍未离开（被游戏吞掉）。这里必须 25 轮就按 B。
         let o = ocr(&[
             ("前锋捆绑包", 0.2215, 0.271),
             ("中场捆绑包", 0.508, 0.271),
+            ("选择", 0.222, 0.722),
         ]);
         let mut st = RewardState::new();
         let mut eff = Vec::new();
@@ -2254,5 +2414,342 @@ mod tests {
         eff.clear();
         assert_eq!(st.step(&ctx_popup, &mut eff), Some(StepOutcome::Wait));
         assert!(eff.iter().any(|e| matches!(e, SideEffect::Click { .. })));
+    }
+
+    // ---------------- 可选性分离 & 无证据保留现场暂停 ----------------
+
+    #[test]
+    fn slot_disabled_and_selectable_button_helpers() {
+        // 正常标题文案不误伤为禁用；禁用文案在卡片列内触发，且禁止 selectable_button_for_slot
+        let o = ocr(&[
+            ("特殊奖励", 0.22, 0.11), // 页眉
+            ("前锋球员等级提升", 0.2215, 0.271),
+            ("选择", 0.222, 0.722),
+            ("中场球员", 0.508, 0.271),
+            ("已拥有", 0.508, 0.550),
+            ("选择", 0.508, 0.722), // 即使有选择按钮，因已禁用也不可选
+            ("后场球员", 0.776, 0.271),
+            ("已选择", 0.776, 0.722), // 已选中文案不是禁用，但也不是新的可点「选择」按钮
+        ]);
+        assert!(!is_slot_disabled(&o, REWARD_PANEL_X[0]));
+        assert_eq!(
+            selectable_button_for_slot(&o, REWARD_PANEL_X[0]),
+            Some((0.222, 0.722))
+        );
+
+        assert!(is_slot_disabled(&o, REWARD_PANEL_X[1]));
+        assert_eq!(selectable_button_for_slot(&o, REWARD_PANEL_X[1]), None);
+
+        assert!(!is_slot_disabled(&o, REWARD_PANEL_X[2]));
+        assert_eq!(selectable_button_for_slot(&o, REWARD_PANEL_X[2]), None);
+
+        // 顶部页眉（y < 0.18）或底部提示栏（y > 0.82）的禁用词不得误伤卡片槽位
+        let outside = ocr(&[
+            ("已领取", 0.2215, 0.10),
+            ("不可选", 0.2215, 0.88),
+            ("选择", 0.222, 0.722),
+        ]);
+        assert!(!is_slot_disabled(&outside, REWARD_PANEL_X[0]));
+        assert_eq!(
+            selectable_button_for_slot(&outside, REWARD_PANEL_X[0]),
+            Some((0.222, 0.722))
+        );
+    }
+
+    #[test]
+    fn disabled_cards_are_skipped_in_planners_and_fallback() {
+        // 1. 阵容奖励：前锋 S+A=9 但带「不可选」，必须跳过并选中场 B+C=5
+        let squad = ocr(&[
+            ("前锋捆绑包", 0.2215, 0.271),
+            ("不可选", 0.2215, 0.520),
+            ("中场捆绑包", 0.508, 0.271),
+            ("后场捆绑包", 0.776, 0.271),
+            ("S", 0.2215 - 0.059, 0.710),
+            ("A", 0.2215 + 0.060, 0.710),
+            ("B", 0.508 - 0.059, 0.710),
+            ("C", 0.508 + 0.060, 0.710),
+            ("D", 0.776 - 0.059, 0.710),
+            ("D", 0.776 + 0.060, 0.710),
+        ]);
+        let c = plan_squad_reward(&squad, None).expect("应跳过禁用高分槽选中场");
+        assert_eq!(c.slot, RewardSlot::Midfield);
+        assert_eq!(c.value, 5);
+
+        // 2. 增能教练：前锋 98(+2) 带「已拥有」，必须跳过选后场 85(+1)
+        let coach = ocr(&[
+            ("选择一个增能教练加入球队", 0.50, 0.85),
+            ("98", 0.2215, 0.52),
+            ("+2", 0.2215, 0.65),
+            ("已拥有", 0.2215, 0.42),
+            ("80", 0.508, 0.52),
+            ("85", 0.776, 0.52),
+            ("+1", 0.776, 0.65),
+        ]);
+        let c = plan_booster_coach_reward(&coach).expect("应跳过已拥有教练选后场");
+        assert_eq!(c.slot, RewardSlot::Backfield);
+        assert_eq!(c.value, 85);
+
+        // 3. 等级奖励形态 A：前锋 15级（最低）但「已满」，必须跳过选中场 28级
+        let level_a = ocr(&[
+            ("特殊奖励", 0.5, 0.12),
+            ("前锋球员等级提升至", 0.2215, 0.271),
+            ("15级", 0.2215, 0.650),
+            ("已满", 0.2215, 0.500),
+            ("中场球员等级提升至", 0.508, 0.271),
+            ("28级", 0.508, 0.650),
+            ("后场球员等级提升至", 0.776, 0.271),
+            ("35级", 0.776, 0.650),
+        ]);
+        let c = plan_level_reward(&level_a, LEVEL_REWARD_MAX_SELECTABLE).expect("应跳过已满槽");
+        assert_eq!(c.slot, RewardSlot::Midfield);
+        assert_eq!(c.value, 28);
+
+        // 4. 等级奖励形态 B（单卡总评）：前锋 96 但「未解锁」，必须跳过选后场 84
+        let level_b = ocr(&[
+            ("特殊奖励", 0.5, 0.12),
+            ("前场球员", 0.2215, 0.271),
+            ("未解锁", 0.2215, 0.550),
+            ("中场球员", 0.508, 0.271),
+            ("后场球员", 0.776, 0.271),
+            ("96", 0.190, 0.397),
+            ("80", 0.468, 0.397),
+            ("84", 0.746, 0.397),
+        ]);
+        let c = plan_level_reward(&level_b, LEVEL_REWARD_MAX_SELECTABLE).expect("应跳过未解锁槽");
+        assert_eq!(c.slot, RewardSlot::Backfield);
+        assert_eq!(c.value, 84);
+
+        // 5. 等级奖励形态 C（金色技能框兜底）：前锋黄框多但「禁用」，必须跳过选中场
+        let gold_frame = frame(
+            1280,
+            720,
+            &[
+                (0.16, 0.28, 0.24, 0.32, (20, 180, 230)), // 前锋大块金色
+                (0.47, 0.54, 0.25, 0.31, (20, 180, 230)), // 中场金色
+            ],
+        );
+        let level_c = ocr(&[
+            ("特殊奖励", 0.5, 0.12),
+            ("前场球员", 0.2215, 0.271),
+            ("禁用", 0.2215, 0.520),
+            ("中场球员", 0.508, 0.271),
+            ("后场球员", 0.776, 0.271),
+        ]);
+        let c = plan_level_reward_with_frame(
+            &level_c,
+            Some((&gold_frame, 1280, 720)),
+            LEVEL_REWARD_MAX_SELECTABLE,
+        )
+        .expect("应跳过禁用槽选中场黄框");
+        assert_eq!(c.slot, RewardSlot::Midfield);
+
+        // 6. 读不全兜底：前锋带「已领取」且有「选择」，中场是「已选择」，仅后场确认可选 → 选后场按钮
+        let fallback_ocr = ocr(&[
+            ("前锋捆绑包", 0.2215, 0.271),
+            ("已领取", 0.2215, 0.500),
+            ("选择", 0.222, 0.722),
+            ("中场捆绑包", 0.508, 0.271),
+            ("已选择", 0.508, 0.722),
+            ("后场捆绑包", 0.776, 0.271),
+            ("选择", 0.775, 0.728),
+        ]);
+        let mut st = RewardState::new();
+        let mut eff = Vec::new();
+        let ctx = state_ctx(&fallback_ocr, None);
+        for _ in 0..PICK_READ_TRIES {
+            assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        }
+        let clicks: Vec<(f64, f64)> = eff
+            .iter()
+            .filter_map(|e| match e {
+                SideEffect::Click { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, vec![(0.775, 0.728)], "兜底绝不能选禁用卡或已选卡");
+
+        // 7. 全禁用（即使每个槽都有「选择」按钮）：任何 planner 都不选，兜底也不选，进入暂停态
+        let all_disabled = ocr(&[
+            ("前锋捆绑包", 0.2215, 0.271),
+            ("不可选", 0.2215, 0.500),
+            ("选择", 0.222, 0.722),
+            ("中场捆绑包", 0.508, 0.271),
+            ("已满", 0.508, 0.500),
+            ("选择", 0.508, 0.722),
+            ("后场捆绑包", 0.776, 0.271),
+            ("无法选择", 0.776, 0.500),
+            ("选择", 0.776, 0.722),
+        ]);
+        assert!(plan_squad_reward(&all_disabled, None).is_none());
+        assert!(confirmed_fallback_choice(&all_disabled, RewardPage::SquadPick).is_none());
+        let mut st_all = RewardState::new();
+        let mut eff_all = Vec::new();
+        let ctx_all = state_ctx(&all_disabled, None);
+        for _ in 0..(PAGE_ROUND_LIMIT + 5) {
+            assert_eq!(st_all.step(&ctx_all, &mut eff_all), Some(StepOutcome::Wait));
+        }
+        assert!(!eff_all.iter().any(|e| matches!(e, SideEffect::Click { .. })));
+        assert!(st_all.paused_no_evidence);
+    }
+
+    #[test]
+    fn blank_reward_page_pauses_without_clicking_or_back_past_round_limit() {
+        // 卡片区域空白（仅识别到奖励页壳子，连续 >=3 拍无任何选择按钮）
+        let blank = ocr(&[("特殊奖励", 0.13, 0.11), ("下一步", 0.93, 0.93)]);
+        let mut st = RewardState::new();
+        let mut eff = Vec::new();
+        let ctx = state_ctx(&blank, None);
+
+        for _ in 0..(PAGE_ROUND_LIMIT + 15) {
+            assert_eq!(
+                st.step(&ctx, &mut eff),
+                Some(StepOutcome::Wait),
+                "无可选证据暂停态下即使超过 PAGE_ROUND_LIMIT 也绝不能发 Act/Back"
+            );
+        }
+
+        assert!(
+            !eff.iter().any(|e| matches!(e, SideEffect::Click { .. })),
+            "空白奖励页不得发出任何 Click"
+        );
+        let pause_errors: Vec<&str> = eff
+            .iter()
+            .filter_map(|e| match e {
+                SideEffect::Log { level, text }
+                    if *level == "Error" && text.contains("暂停") && text.contains("无可选证据") =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pause_errors.len(),
+            1,
+            "进入无可选证据暂停态时应只打一次 Error 日志"
+        );
+    }
+
+    #[test]
+    fn partial_text_only_clicks_confirmed_selectable_button_not_title() {
+        // 仅读出部分文字且只有中场槽位有确认「选择」按钮（前锋为「已选」，后场缺失）
+        let partial = ocr(&[
+            ("特殊奖励", 0.13, 0.11),
+            ("前场球员", 0.2215, 0.271),
+            ("已选", 0.222, 0.722),
+            ("中场球员", 0.508, 0.271),
+            ("选择", 0.505, 0.726),
+            ("后场球员", 0.776, 0.271),
+        ]);
+        let mut st = RewardState::new();
+        let mut eff = Vec::new();
+        let ctx = state_ctx(&partial, None);
+
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        assert!(
+            !eff.iter().any(|e| matches!(e, SideEffect::Click { .. })),
+            "前两拍必须等待重识别，不得点击"
+        );
+
+        assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        let clicks: Vec<(f64, f64)> = eff
+            .iter()
+            .filter_map(|e| match e {
+                SideEffect::Click { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, vec![(0.505, 0.726)]);
+        assert!((clicks[0].1 - REWARD_TITLE_Y).abs() > 0.1);
+        assert!(eff.iter().any(|e| match e {
+            SideEffect::Log { level, text } => *level == "Warn" && text.contains("中场"),
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn popup_occlusion_or_layout_change_with_titles_only_preserves_scene() {
+        // 弹窗遮挡/改版布局：仅有面板标题、无评级也无「选择」按钮 → 绝不点标题、保留现场
+        let occluded = ocr(&[
+            ("前锋捆绑包", 0.2215, 0.271),
+            ("中场捆绑包", 0.508, 0.271),
+            ("后场捆绑包", 0.776, 0.271),
+            ("网络波动提示", 0.500, 0.500),
+        ]);
+        let mut st = RewardState::new();
+        let mut eff = Vec::new();
+        let ctx = state_ctx(&occluded, None);
+
+        for _ in 0..(PAGE_ROUND_LIMIT + 10) {
+            assert_eq!(st.step(&ctx, &mut eff), Some(StepOutcome::Wait));
+        }
+
+        assert!(
+            !eff.iter().any(|e| matches!(e, SideEffect::Click { .. })),
+            "无「选择」按钮时绝不能盲点标题坐标 REWARD_TITLE_Y"
+        );
+        let err_count = eff
+            .iter()
+            .filter(|e| matches!(e, SideEffect::Log { level: "Error", .. }))
+            .count();
+        assert_eq!(err_count, 1, "只应在进入暂停态时记录一次 Error 日志");
+    }
+
+    #[test]
+    fn pause_clears_after_leaving_reward_page_for_two_frames_and_resumes() {
+        let occluded = ocr(&[
+            ("前锋捆绑包", 0.2215, 0.271),
+            ("中场捆绑包", 0.508, 0.271),
+        ]);
+        let home = ocr(&[("前往比赛", 0.15, 0.25), ("活动设置", 0.15, 0.40)]);
+        let readable = ocr(&[
+            ("前锋捆绑包", 0.2215, 0.271),
+            ("中场捆绑包", 0.508, 0.271),
+            ("后场捆绑包", 0.776, 0.271),
+            ("A", 0.1625, 0.710),
+            ("B", 0.2815, 0.710),
+            ("D", 0.449, 0.710),
+            ("C", 0.568, 0.710),
+            ("S", 0.717, 0.710),
+            ("A", 0.836, 0.710),
+        ]);
+
+        let mut st = RewardState::new();
+        let mut eff = Vec::new();
+        let ctx_occ = state_ctx(&occluded, None);
+        let ctx_home = state_ctx(&home, None);
+        let ctx_ok = state_ctx(&readable, None);
+
+        // 连续 3 拍进入暂停态
+        for _ in 0..PICK_READ_TRIES {
+            assert_eq!(st.step(&ctx_occ, &mut eff), Some(StepOutcome::Wait));
+        }
+        assert!(st.paused_no_evidence);
+
+        // 单帧离开（OCR 闪烁）不复位暂停态
+        assert_eq!(st.step(&ctx_home, &mut eff), None);
+        assert!(st.paused_no_evidence);
+        eff.clear();
+        assert_eq!(st.step(&ctx_occ, &mut eff), Some(StepOutcome::Wait));
+        assert!(eff.is_empty(), "单帧闪烁后回到原页应继续静默暂停");
+
+        // 连续 2 帧离开奖励页 → reset() 清除暂停态
+        assert_eq!(st.step(&ctx_home, &mut eff), None);
+        assert_eq!(st.step(&ctx_home, &mut eff), None);
+        assert!(!st.paused_no_evidence);
+        assert_eq!(st.current(), None);
+
+        // 再次进入可读的新奖励页 → 恢复正常识别并点击最高分组（后场 S+A）
+        eff.clear();
+        assert_eq!(st.step(&ctx_ok, &mut eff), Some(StepOutcome::Wait));
+        let clicks: Vec<(f64, f64)> = eff
+            .iter()
+            .filter_map(|e| match e {
+                SideEffect::Click { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, vec![(0.776, REWARD_TITLE_Y)]);
     }
 }

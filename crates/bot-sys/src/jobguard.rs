@@ -94,7 +94,7 @@ mod win {
         ) -> i32;
         pub fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
         pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        pub fn GetCurrentProcess() -> isize;
+        pub fn GetCurrentProcess() -> *mut std::ffi::c_void;
         pub fn CloseHandle(h: isize) -> i32;
     }
 }
@@ -158,7 +158,7 @@ impl JobGuard {
         {
             let guard = Self::create_detached()?;
             unsafe {
-                let me = win::GetCurrentProcess();
+                let me = win::GetCurrentProcess() as isize;
                 if win::AssignProcessToJobObject(guard.handle, me) == 0 {
                     let e = std::io::Error::last_os_error();
                     return Err(format!("AssignProcessToJobObject(自身) 失败（{e}）"));

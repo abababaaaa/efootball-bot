@@ -360,8 +360,22 @@ pub struct ItemPurchase {
 }
 
 impl ItemPurchase {
+    pub(crate) fn invalidate_plan(&mut self) {
+        // 未发出的选择直接取消。已发出的选择只用于回列表核对“使用中”，不再授权付款。
+        if !self.queue.is_empty() && !self.selection_sent {
+            self.pending = None;
+        }
+        self.queue.clear();
+        self.cooldown = 0;
+        self.candidate = None;
+        self.selection_sent = false;
+        self.panel_recheck = false;
+        self.focus_recheck = false;
+        self.item_last_rows = None;
+    }
+
     pub fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
-        if action == ActionKind::Confirm && !self.queue.is_empty() && self.pending.is_some() && !self.selection_sent {
+        if action == ActionKind::Confirm && self.queue.awaiting(action) && self.pending.is_some() && !self.selection_sent {
             self.selection_sent = receipt == bot_engine::ActionReceipt::Sent;
             if receipt == bot_engine::ActionReceipt::Invalidated {
                 self.pending = None;
@@ -1661,6 +1675,34 @@ mod tests {
         b.pending = Some(Selection { idx: 0, text: "经验值:2x".into(), y: 0.75, price: Some(3000) });
         b.selection_sent = true;
         let dialog = ocr(vec![word("使用物品", 0.5, 0.34), word("3,000", 0.51, 0.55),
+            word("取消", 0.5, 0.65)]);
+        assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), Some(StepOutcome::Act(ActionKind::Back)));
+    }
+
+    #[test]
+    fn refreshed_purchase_checks_the_list_before_any_retry() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        sent_exp4(&mut b);
+        b.invalidate_plan();
+        b.invalidate_plan();
+        let page = items_page(&[("经验值:3x", 0.4), ("经验值:4x", 0.55)]);
+        assert_eq!(b.step(Screen::ItemList, &page, None), Some(StepOutcome::Act(ActionKind::Back)));
+        assert_eq!(b.phase(), PurchasePhase::Returning);
+    }
+
+    #[test]
+    fn plan_invalidation_revokes_even_matching_payment() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.pending = Some(Selection { idx: 0, text: "经验值:4x".into(), y: 0.75, price: Some(9000) });
+        b.selection_sent = true;
+        b.verify_retries = 1;
+        b.invalidate_plan();
+        assert_eq!(b.phase(), PurchasePhase::Buying);
+        assert_eq!(b.verify_retries, 1);
+        assert!(b.pending.is_some() && b.candidate.is_none() && !b.selection_sent);
+        let dialog = ocr(vec![word("使用物品", 0.5, 0.34), word("9,000", 0.51, 0.55),
             word("取消", 0.5, 0.65)]);
         assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), Some(StepOutcome::Act(ActionKind::Back)));
     }

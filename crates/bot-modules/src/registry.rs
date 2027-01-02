@@ -1,7 +1,8 @@
 //! 模块工厂：id → `Box<dyn Scenario>`。
 //!
-//! 对应 C# `BotModuleCatalog` 的 `Factory` 字段。这里的**唯一入口**是 [`create`]，
-//! 其它地方不许 `new` 具体模块——这样「加模块只动注册表」这条锁才成立。
+//! 对应 C# `BotModuleCatalog` 的 `Factory` 字段。这里的具体状态机入口是
+//! [`create_dedicated`]（仅显式注册的专用工厂）与 [`create`]（未命中时对场景项回退
+//! `GenericScenario`），其它地方不许 `new` 具体模块——这样「加模块只动注册表」这条锁才成立。
 //!
 //! 架构锁（对应 `ARCH-SCENARIO-CREATE`）：
 //! - 具体模块类型只在本文件里出现；
@@ -15,13 +16,15 @@ use crate::stud::Stud;
 use crate::weekly::WeeklyEvent;
 use crate::Scenario;
 
-/// 为某个模块 id 创建状态机。
+/// 仅按显式注册表为模块 id 创建**专用**状态机（不走 `GenericScenario` 兜底）。
 ///
-/// 返回 `None` 表示这个 id 不是「场景」（工具模块没有状态机）。
+/// 返回 `None` 表示该 id 没有显式注册的专用工厂（可能是工具模块、未知 id，
+/// 或目录里新增但漏写工厂的场景模块）。自检与单测必须调用本函数而非 [`create`]，
+/// 否则会被兜底对象欺骗而放过「场景缺工厂」。
 ///
 /// **这是唯一 `new` 具体状态机的地方**（对应 C# `ARCH-SCENARIO-CREATE`）。
 /// 引擎只认 `Box<dyn Scenario>`，不认识任何具体类型。
-pub fn create(module_id: &str) -> Option<Box<dyn Scenario>> {
+pub fn create_dedicated(module_id: &str) -> Option<Box<dyn Scenario>> {
     match module_id {
         ids::INTL_LEAGUE => Some(Box::new(MyLeague::new())),
         ids::INTL_WEEKLY => Some(Box::new(WeeklyEvent::new())),
@@ -57,14 +60,24 @@ pub fn create(module_id: &str) -> Option<Box<dyn Scenario>> {
         ids::CN_GIFT_CODE => Some(Box::new(crate::cn_giftcode::CnGiftCode::new())),
         // 训练帧采集：开发者选项，自己走一遍菜单抓样本，不参与挂机
         ids::INTL_TRAIN_FRAMES => Some(Box::new(crate::trainframes::TrainFrames::new())),
-        _ => {
-            let meta = catalog::find(module_id)?;
-            if meta.kind != bot_core::ModuleKind::Scenario {
-                return None;
-            }
-            Some(Box::new(GenericScenario::new(meta.id)))
-        }
+        _ => None,
     }
+}
+
+/// 为某个模块 id 创建状态机。
+///
+/// 优先调用 [`create_dedicated`]；仅当未命中专用工厂且目录项为
+/// `ModuleKind::Scenario` 时，回退到带告警的 `GenericScenario`。
+/// 返回 `None` 表示这个 id 不是「场景」（工具模块没有状态机或未注册）。
+pub fn create(module_id: &str) -> Option<Box<dyn Scenario>> {
+    if let Some(scenario) = create_dedicated(module_id) {
+        return Some(scenario);
+    }
+    let meta = catalog::find(module_id)?;
+    if meta.kind != bot_core::ModuleKind::Scenario {
+        return None;
+    }
+    Some(Box::new(GenericScenario::new(meta.id)))
 }
 
 /// 某个模块 id 是否有状态机（= 是不是场景）。
@@ -78,7 +91,7 @@ pub fn has_scenario(module_id: &str) -> bool {
 /// 工厂侧自检的问题清单（空 = 通过）。
 ///
 /// 补的是 `bot-core::catalog::self_check_problems()` **看不见**的两项
-/// —— 那两项要看 `create()` 才知道：
+/// —— 那两项必须看 [`create_dedicated`]（不能看带兜底的 [`create`]）才知道：
 ///
 /// - **场景缺工厂**：正式版在构建期就拦（`BotModuleCatalog.cs:202`），
 ///   运行期的表现是「模块下拉框里能选、点开始什么也不发生」，日志只有一行
@@ -89,9 +102,17 @@ pub fn has_scenario(module_id: &str) -> bool {
 /// 依赖方向是 `bot-modules -> bot-core`，反不过来，所以只能两边各查一半，
 /// 由 `self_check()` 拼在一起。
 pub fn self_check_problems() -> Vec<String> {
+    check_problems_with(catalog::all(), |id| create_dedicated(id).is_some())
+}
+
+/// 纯函数形式的工厂自检逻辑，便于单测注入模拟目录验证「缺工厂/工具带工厂」必被拦下。
+fn check_problems_with<F>(modules: &[bot_core::BotModule], mut has_dedicated: F) -> Vec<String>
+where
+    F: FnMut(&str) -> bool,
+{
     let mut problems = Vec::new();
-    for module in catalog::all() {
-        let has = create(module.id).is_some();
+    for module in modules {
+        let has = has_dedicated(module.id);
         match module.kind {
             bot_core::ModuleKind::Scenario => {
                 if !has {
@@ -287,14 +308,75 @@ mod tests {
 
     #[test]
     fn every_scenario_has_a_dedicated_machine() {
-        // 这条是「场景缺工厂」的直接断言：只要有场景落进 `_` 分支就会被抓出来。
+        // 这条是「场景缺工厂」的直接断言：必须走 create_dedicated（不走 GenericScenario 兜底），
+        // 只要有场景没在专用工厂列表里注册就会被抓出来。
         for m in catalog::all() {
             if m.kind != bot_core::ModuleKind::Scenario {
                 continue;
             }
-            let s = create(m.id).unwrap_or_else(|| panic!("{} 没有状态机", m.id));
+            let s = create_dedicated(m.id)
+                .unwrap_or_else(|| panic!("{} 没有专用状态机工厂", m.id));
             assert_eq!(s.id(), m.id, "{} 造出的状态机 id 不一致", m.id);
         }
+    }
+
+    #[test]
+    fn create_dedicated_returns_none_for_unregistered_id() {
+        assert!(
+            create_dedicated("unregistered-scenario-id").is_none(),
+            "未注册的测试 id 不得通过 create_dedicated 拿到兜底状态机"
+        );
+        assert!(
+            create_dedicated(ids::INTL_PRE_MATCH).is_none(),
+            "工具模块不应有专用工厂"
+        );
+        assert!(
+            create_dedicated(ids::CN_PRE_MATCH).is_none(),
+            "工具模块不应有专用工厂"
+        );
+    }
+
+    #[test]
+    fn self_check_catches_scenario_missing_dedicated_factory() {
+        let fake_catalog = [
+            bot_core::BotModule::new(
+                "fake-missing-scenario",
+                bot_core::ServerRegion::Intl,
+                bot_core::ModuleKind::Scenario,
+                "未接线场景",
+                "测试：目录里有但忘了写专用工厂",
+                false,
+            ),
+            bot_core::BotModule::new(
+                ids::INTL_LEAGUE,
+                bot_core::ServerRegion::Intl,
+                bot_core::ModuleKind::Scenario,
+                "我的联赛",
+                "正常有专用工厂",
+                true,
+            ),
+            bot_core::BotModule::new(
+                "fake-tool-with-factory",
+                bot_core::ServerRegion::Cn,
+                bot_core::ModuleKind::Tool,
+                "误绑工厂的工具页",
+                "测试：工具页不应绑定专用工厂",
+                false,
+            ),
+        ];
+
+        let problems = check_problems_with(&fake_catalog, |id| {
+            id == "fake-tool-with-factory" || create_dedicated(id).is_some()
+        });
+        assert_eq!(problems.len(), 2, "应同时检出缺工厂场景与带工厂工具页：{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("fake-missing-scenario") && p.contains("缺少工厂")),
+            "必须报出缺少工厂的场景 id：{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("fake-tool-with-factory") && p.contains("工具页")),
+            "必须报出误带工厂的工具页 id：{problems:?}"
+        );
     }
 
     #[test]

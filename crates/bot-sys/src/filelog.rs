@@ -18,7 +18,7 @@
 //! 5. 任何 IO 失败都静默降级为「不写文件」——日志问题绝不允许拖垮挂机。
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// 单段日志大小上限（正式版 `RotateAtBytes = 32 MB`）。
@@ -391,6 +391,132 @@ pub fn read_tail(path: &Path, max_lines: usize) -> std::io::Result<(Vec<String>,
     Ok((ring.into_iter().collect(), total))
 }
 
+/// 倒序分块读文件尾部，只留最后 `max_lines` 行。
+///
+/// 与 [`read_tail`] 的差异：不从头到尾整读一遍，而是从文件末尾按固定块（64 KiB）
+/// 倒着 `seek`，只把末尾 `max_lines` 行读进内存。行顺序、去尾 `\r`、无尾换行、
+/// 超长跨块单行、UTF-8 多字节跨块边界都与 [`read_tail`] 逐字对齐。
+///
+/// 代价是**不返回总行数**——精确总行数用 [`count_lines`] 单独按字节流统计，
+/// 避免「先数行再回读」的两遍全扫卡住界面。
+pub fn read_tail_chunks(path: &Path, max_lines: usize) -> std::io::Result<Vec<String>> {
+    const CHUNK: u64 = 64 * 1024;
+    let cap = max_lines.max(1);
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // 文件是否以换行结尾：决定「最后 cap 行」的起点要跳过几个换行。
+    let ends_with_newline = {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1))?;
+        f.read_exact(&mut last)?;
+        last[0] == b'\n'
+    };
+    // 以换行结尾时，最后一行是「最后一个换行之前」的那段，起点要再多跳一个换行。
+    let needed = if ends_with_newline {
+        cap.saturating_add(1) as u64
+    } else {
+        cap as u64
+    };
+
+    // 从末尾倒着数换行，定位「最后 cap 行」的起始偏移。
+    let mut start = 0u64;
+    let mut seen = 0u64;
+    let mut pos = len;
+    while pos > 0 {
+        let s = pos.saturating_sub(CHUNK);
+        let n = (pos - s) as usize;
+        f.seek(SeekFrom::Start(s))?;
+        let mut chunk = vec![0u8; n];
+        f.read_exact(&mut chunk)?;
+        let mut hit = None;
+        for (i, &b) in chunk.iter().enumerate().rev() {
+            if b == b'\n' {
+                seen += 1;
+                if seen == needed {
+                    hit = Some(s + i as u64);
+                    break;
+                }
+            }
+        }
+        if let Some(nl) = hit {
+            start = nl + 1;
+            break;
+        }
+        pos = s;
+    }
+
+    // 读 [start, len)：start 要么是 0、要么正好在某换行之后，都是合法 UTF-8 边界。
+    // 这里一次性连续读入再解码，任何跨块的多字节字符都不会被拦腰切断。
+    let want = (len - start) as usize;
+    let mut buf = vec![0u8; want];
+    f.seek(SeekFrom::Start(start))?;
+    f.read_exact(&mut buf)?;
+    Ok(decode_tail_lines(&buf, cap))
+}
+
+/// 把一段「从行边界开始、到文件末尾结束」的字节，按 [`read_tail`] 的语义切成行。
+///
+/// 语义与 `BufRead::split(b'\n')` 一致：末尾换行不产生一条空行，但「无尾换行」时
+/// 末尾那半段仍算一行；每行去尾 `\r`。
+fn decode_tail_lines(buf: &[u8], cap: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(cap.min(buf.len()));
+    let mut line_start = 0usize;
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            out.push(decode_line(&buf[line_start..i]));
+            line_start = i + 1;
+        }
+    }
+    if line_start < buf.len() {
+        out.push(decode_line(&buf[line_start..]));
+    }
+    if out.len() > cap {
+        out.drain(..out.len() - cap);
+    }
+    out
+}
+
+/// 把一行的原始字节解码成 `String` 并去尾 `\r`（文件是 CRLF 写的）。
+fn decode_line(bytes: &[u8]) -> String {
+    let mut s = String::from_utf8_lossy(bytes).into_owned();
+    if s.ends_with('\r') {
+        s.pop();
+    }
+    s
+}
+
+/// 零 `String` 分配地数一个文件的行数（按字节流统计 `\n`，末尾非空行 +1）。
+///
+/// 与 [`read_tail`] 返回的 `total` 完全一致：换行数 + （末尾无换行且有内容 ? 1 : 0）。
+/// 空文件返回 `0`。供后台线程紧接着 [`read_tail_chunks`] 补算精确总行数。
+pub fn count_lines(path: &Path) -> std::io::Result<u64> {
+    let mut f = File::open(path)?;
+    let mut total = 0u64;
+    let mut last = 0u8;
+    let mut any = false;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        any = true;
+        total += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+        last = buf[n - 1];
+    }
+    if !any {
+        return Ok(0);
+    }
+    if last != b'\n' {
+        total += 1;
+    }
+    Ok(total)
+}
+
 /// 文件名去掉 `.yml` 后缀（下拉框里显示用）。
 pub fn display_name(name: &str) -> String {
     name.to_string()
@@ -688,6 +814,186 @@ mod tests {
         let (lines, _) = read_tail(&path, 100).unwrap();
         assert!(!lines.iter().any(|l| l.contains("不该出现")));
         assert!(lines.iter().any(|l| l.contains("必须出现")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 建一个独立临时目录，避免测试之间互相踩。
+    fn tmp_log_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bot-filelog-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_tail_chunks_matches_read_tail() {
+        let dir = tmp_log_dir("chunks-match");
+        let fixtures: Vec<(&str, &str)> = vec![
+            ("empty", ""),
+            ("single-no-nl", "hello"),
+            ("single-crlf", "hello\r\n"),
+            ("crlf-mixed", "a\r\nb\nc\r\nd\n"),
+            ("lf-only", "1\n2\n3\n4\n"),
+            ("no-trailing-nl", "x\ny\nz"),
+            ("trailing-emptyish", "\n"),
+        ];
+        for (tag, content) in fixtures {
+            let p = dir.join(format!("{tag}.txt"));
+            std::fs::write(&p, content).unwrap();
+            for cap in [1usize, 2, 3, 5, 100] {
+                let expect = read_tail(&p, cap).unwrap();
+                let got = read_tail_chunks(&p, cap).unwrap();
+                assert_eq!(got, expect.0, "fixture {tag} cap {cap} 逐行不一致");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_chunks_handles_long_line_crossing_blocks() {
+        let dir = tmp_log_dir("chunks-long");
+        let path = dir.join("bot-long.yml");
+        // 一条 200 KiB 的超长单行夹在短行之间：倒读必须跨过多个 64 KiB 块把它完整拼回来。
+        let long = "L".repeat(200 * 1024);
+        let mut content = String::new();
+        for i in 0..50 {
+            content.push_str(&format!("short{i}\n"));
+        }
+        content.push_str(&long);
+        content.push('\n');
+        content.push_str("tail-after-long\n");
+        std::fs::write(&path, content).unwrap();
+
+        for cap in [1usize, 5, 10] {
+            let expect = read_tail(&path, cap).unwrap();
+            let got = read_tail_chunks(&path, cap).unwrap();
+            assert_eq!(got, expect.0, "cap {cap} 与 read_tail 不一致");
+        }
+        let lines = read_tail_chunks(&path, 10).unwrap();
+        assert!(lines.iter().any(|l| *l == long), "超长行必须一字不差地出现");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_chunks_multibyte_across_block_boundary() {
+        let dir = tmp_log_dir("chunks-utf8");
+        let path = dir.join("bot-utf8.yml");
+        // 构造让 3 字节中文「中」的第二个字节正好落在 64 KiB 块边界上：
+        // 从末尾倒读时第一块覆盖 [len-65536, len)，边界即 len-65536。
+        // 令「中」占 [k, k+3)，要求 k+1 == len-65536，即「中」之后还有 65534 字节到 EOF。
+        let mut content = String::from("前置行\n"); // 10 字节，让「中」自成一行
+        let k = content.len() as u64;
+        content.push('中');
+        content.push_str(&"B".repeat(65533)); // 与「中」共同组成一条跨边界、长于 64 KiB 的单行
+        content.push('\n');
+        let len = content.len() as u64;
+        let boundary = len - 65536;
+        assert!(
+            boundary > k && boundary < k + 3,
+            "构造错误：块边界 {boundary} 未落在「中」({k}..{}) 内",
+            k + 3
+        );
+        std::fs::write(&path, content.as_bytes()).unwrap();
+
+        let expect = read_tail(&path, 10).unwrap();
+        let got = read_tail_chunks(&path, 10).unwrap();
+        assert_eq!(got, expect.0);
+        let joined = got.join("\n");
+        assert!(joined.contains('中'), "中文行必须完整出现");
+        assert!(!joined.contains('\u{FFFD}'), "不得出现替换字符（多字节被拦腰切断）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_lines_matches_read_tail_total() {
+        let dir = tmp_log_dir("count-lines");
+        let path = dir.join("bot-count.yml");
+        for content in [
+            "",
+            "a",
+            "a\n",
+            "a\nb\nc\n",
+            "a\nb\nc",
+            "\n",
+            "x\r\ny\r\n",
+            "line0\nline1\nline2",
+        ] {
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let (_, total) = read_tail(&path, 10).unwrap();
+            let counted = count_lines(&path).unwrap();
+            assert_eq!(counted, total, "content: {content:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_chunks_missing_file_errors() {
+        let dir = tmp_log_dir("chunks-missing");
+        let path = dir.join("does-not-exist.yml");
+        assert!(read_tail_chunks(&path, 10).is_err());
+        assert!(count_lines(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_chunks_matches_read_tail_on_1mib_synthetic() {
+        let dir = tmp_log_dir("chunks-1mib");
+        let path = dir.join("bot-1mib.yml");
+        let mut content = String::with_capacity(1024 * 1024);
+        let mut i = 0u64;
+        while content.len() < 1024 * 1024 {
+            // 混入中文与超长行，逼倒读路径覆盖跨块与多字节拼接。
+            if i % 17 == 0 {
+                content.push_str(&format!("长行{} {}", i, "中".repeat(64)));
+            } else {
+                content.push_str(&format!("普通行{i} 日志内容"));
+            }
+            content.push_str("\r\n");
+            i += 1;
+        }
+        std::fs::write(&path, content).unwrap();
+
+        for cap in [1usize, 500, 5000, 20000] {
+            let expect = read_tail(&path, cap).unwrap();
+            let got = read_tail_chunks(&path, cap).unwrap();
+            assert_eq!(got, expect.0, "cap {cap} 与 read_tail 不一致");
+        }
+        let counted = count_lines(&path).unwrap();
+        let (_, total) = read_tail(&path, 1).unwrap();
+        assert_eq!(counted, total, "count_lines 与 read_tail total 不一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 32 MiB 级合成日志上的慢速全量比对（默认忽略，跑通性能也可直接看数值）。
+    #[test]
+    #[ignore]
+    fn read_tail_chunks_matches_read_tail_on_32mib_synthetic() {
+        let dir = tmp_log_dir("chunks-32mib");
+        let path = dir.join("bot-32mib.yml");
+        let mut content = String::with_capacity(32 * 1024 * 1024);
+        let mut i = 0u64;
+        while content.len() < 32 * 1024 * 1024 {
+            content.push_str(&format!("- {{time: \"2026-12-01 12:00:00.000\", level: \"INFO\", msg: \"第 {i} 条日志内容，中文混合 测试\"}}\r\n"));
+            i += 1;
+        }
+        std::fs::write(&path, content).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let (tail_lines, tail_total) = read_tail(&path, 5000).unwrap();
+        let t1 = std::time::Instant::now();
+        let chunk_lines = read_tail_chunks(&path, 5000).unwrap();
+        let t2 = std::time::Instant::now();
+        let counted = count_lines(&path).unwrap();
+        let t3 = std::time::Instant::now();
+
+        assert_eq!(chunk_lines, tail_lines, "32 MiB 上倒序分块与整读逐行一致");
+        assert_eq!(counted, tail_total, "count_lines 与 read_tail total 一致");
+        eprintln!(
+            "32MiB: read_tail={:?} read_tail_chunks={:?} count_lines={:?} total={counted}",
+            t1 - t0,
+            t2 - t1,
+            t3 - t2
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

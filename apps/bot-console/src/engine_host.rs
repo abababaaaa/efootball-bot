@@ -22,6 +22,7 @@
 //!     │  rx_evt.recv() ◄──────────────  tx_evt.send(Msg)
 //! ```
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -80,15 +81,17 @@ pub struct LocalEngine {
     rx_evt: Receiver<Msg>,
     tx_evt: Sender<Msg>,
     log: Vec<String>,
-    /// 引擎线程是否还活着（用于检测崩溃）。
-    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 当前会话引擎线程是否还活着（每轮独立 Arc，绝不跨会话复用）。
+    alive: Arc<AtomicBool>,
     /// 引擎线程句柄（用于退出时确定性等待安全收尾）。
     worker: Option<thread::JoinHandle<()>>,
-    /// 引擎线程退出通知信号（配合超时等待，避免进程硬退撕裂 WGC/手柄/停靠清理）。
+    /// 当前会话的退出通知信号（每轮独立 Arc，配合 Condvar 立即唤醒看门狗与等待方）。
     done: Arc<(Mutex<bool>, Condvar)>,
+    /// 递增的会话编号：每轮 start 分配一次，用于诊断线程命名与会话隔离。
+    session_id: u64,
     /// 每帧统计（供 UI 显示）。
     last_stats: EngineStats,
-    /// 最新预览帧槽位：引擎线程写，GUI 线程取。
+    /// 历史预览帧槽位：DWM 接管预览后引擎不再写入，仅保留供 main.rs 排空调用。
     frame_slot: Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>,
     /// 非正常结束时的现场快照与简易判断槽位：引擎线程写，GUI 线程取走并弹窗。
     abnormal_stop_slot: Arc<Mutex<Option<crate::abnormal_stop::AbnormalStopReport>>>,
@@ -105,9 +108,10 @@ impl LocalEngine {
             rx_evt,
             tx_evt,
             log: Vec::new(),
-            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(false)),
             worker: None,
             done: Arc::new((Mutex::new(true), Condvar::new())),
+            session_id: 0,
             last_stats: EngineStats::default(),
             frame_slot: Arc::new(Mutex::new(None)),
             abnormal_stop_slot: Arc::new(Mutex::new(None)),
@@ -127,7 +131,11 @@ impl LocalEngine {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub fn drain_log(&mut self) -> Vec<String> {
@@ -161,11 +169,14 @@ impl LocalEngine {
 
         let (tx_cmd, rx_cmd) = channel::<Msg>();
         let tx_evt = self.tx_evt.clone();
-        let alive = self.alive.clone();
+        // 每轮会话独占 alive / done / session_id：
+        // 停后 5 秒内重启时，旧看门狗只盯旧 Arc，绝不会读到新会话的心跳或误判新会话已死。
+        let alive = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let alive_for_watchdog = alive.clone();
+        let alive_for_host = alive.clone();
+        let done_for_watchdog = done.clone();
         let done_for_thread = done.clone();
-        // 最新帧槽位：引擎线程写，GUI 线程取（取走即清空）
-        let frame_slot = self.frame_slot.clone();
         // 新会话启动前清空上一次残留的异常停止报告
         if let Ok(mut slot) = self.abnormal_stop_slot.lock() {
             *slot = None;
@@ -191,7 +202,7 @@ impl LocalEngine {
                 }
                 impl Drop for ExitSignal {
                     fn drop(&mut self) {
-                        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        self.alive.store(false, Ordering::SeqCst);
                         let (lock, cvar) = &*self.done;
                         if let Ok(mut finished) = lock.lock() {
                             *finished = true;
@@ -203,7 +214,7 @@ impl LocalEngine {
                     alive: alive.clone(),
                     done: done_for_thread,
                 };
-                alive.store(true, std::sync::atomic::Ordering::SeqCst);
+                alive.store(true, Ordering::SeqCst);
 
                 let mut engine_cfg = EngineConfig {
                     ocr_interval_ms: io.ocr_interval_ms,
@@ -213,8 +224,8 @@ impl LocalEngine {
                     match_timeout_min: io.match_timeout_min,
                     tap_hold_ms: io.tap_hold_ms,
                     poll_ms: 100,
-                    stop_after_matches: io.stop_after_matches,
-                    stop_after_key_matches: io.stop_after_key_matches,
+                    stop_after_matches: io.limits.matches,
+                    stop_after_key_matches: io.limits.key_matches,
                     capture: io.capture_backend.clone(),
                     // 手柄后端名要反映**实际**情况：
                     // attach_pad 为真时下面会换成真实后端，日志不能还写 DryRun。
@@ -438,9 +449,10 @@ impl LocalEngine {
         // 引擎侧一个类型都看不到。
         match crate::brain_adapter::create_runtime_scenario(&module_id, &data_dir_for_cleanup) {
             Some(scenario) => {
-                let brain = crate::brain_adapter::BrainAdapter::new(
+                let brain = crate::brain_adapter::BrainAdapter::with_limits(
                     scenario,
-                    io.module_config.clone(),
+                    &io.module_config,
+                    io.limits,
                 );
                 let _ = tx_evt.send(Msg::ev_log(
                     "Debug",
@@ -488,6 +500,7 @@ impl LocalEngine {
 
                 let mut should_exit = false;
                 // 上一次推给 GUI 的场次（变化立刻发，没变化 5 秒补一发）。
+                let mut stats_module = module_id.clone();
                 let mut last_pushed_matches = u64::MAX;
                 let mut last_pushed_key = u64::MAX;
                 let mut last_pushed_maxed = u64::MAX;
@@ -520,7 +533,7 @@ impl LocalEngine {
                                     &abnormal_stop_slot,
                                 ) {
                                     engine.stop().ok();
-                                    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    alive.store(false, Ordering::SeqCst);
                                     should_exit = true;
                                     break;
                                 }
@@ -528,7 +541,7 @@ impl LocalEngine {
                             Err(TryRecvError::Empty) => break,
                             Err(TryRecvError::Disconnected) => {
                                 engine.stop().ok();
-                                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                alive.store(false, Ordering::SeqCst);
                                 // **不能 return** —— 会跳过下面的 restore_all，
                                 // 导致用户的物理手柄被永久禁用（要手动去设备管理器启用）。
                                 // 跳出内层循环，让控制流走到线程尾部的清理。
@@ -563,7 +576,7 @@ impl LocalEngine {
                         }
                         let _ = engine.stop();
                         terminal = Some(Msg::ev_exited(reason));
-                        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        alive.store(false, Ordering::SeqCst);
                         should_exit = true;
                     }
 
@@ -602,7 +615,7 @@ impl LocalEngine {
                                 }
                                 // 自然结束/异常停机同样直接走尾部确定性清理（先 drop WGC/手柄，再还原窗口），
                                 // 避免在循环内 WGC 仍活跃时提前调用 parker.stop() 引发游戏闪退。
-                                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                alive.store(false, Ordering::SeqCst);
                                 should_exit = true;
                             }
                             LoopOutcome::Failed(reason) => {
@@ -627,7 +640,7 @@ impl LocalEngine {
                                     *slot = Some(report);
                                 }
                                 terminal = Some(Msg::ev_exited(reason));
-                                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                alive.store(false, Ordering::SeqCst);
                                 should_exit = true;
                             }
                             LoopOutcome::Continue => {}
@@ -649,7 +662,9 @@ impl LocalEngine {
 
                     // 统计上报。
                     let stats = engine.stats();
-                    let changed = stats.matches_done != last_pushed_matches
+                    let active = engine.session().module_id().unwrap_or(&stats_module);
+                    let handoff = active != stats_module;
+                    let changed = handoff || stats.matches_done != last_pushed_matches
                         || stats.key_matches != last_pushed_key
                         || stats.players_maxed != last_pushed_maxed
                         || stats.skipped != last_pushed_skipped;
@@ -663,6 +678,16 @@ impl LocalEngine {
                             stats.matches_done as i32,
                             stats.key_matches as i32,
                         );
+                        if handoff {
+                            // 总计继续累加，预计结束场次也要包含前一模块的基线。
+                            let cap = io.module_config.match_limits(active).matches;
+                            msg.TargetMatches = Some(if cap == 0 { 0 } else {
+                                stats.matches_done.saturating_sub(engine.session().module_matches_done())
+                                    .saturating_add(cap)
+                            });
+                            stats_module = active.to_owned();
+                            msg.Mode = Some(stats_module.clone());
+                        }
                         msg.PlayersMaxed = Some(stats.players_maxed as i32);
                         msg.Skipped = Some(stats.skipped as i32);
                         msg.Perf = Some(format!("用时 {}s", stats.elapsed_seconds));
@@ -776,16 +801,12 @@ impl LocalEngine {
                         }
                     }
 
-                    // 预览帧：单独走一条无锁的「最新帧」槽位，不挤事件通道。
-                    // 帧是几 MB 的像素，走 Msg（String 字段）要么 base64 膨胀 33%，
-                    // 要么每帧分配——都不合适。这里只保留最新一帧，旧的直接丢弃。
-                    if !should_exit {
-                        if let Some((bgra, w, h)) = engine.preview_frame() {
-                            if let Ok(mut slot) = frame_slot.lock() {
-                                *slot = Some((bgra, w, h));
-                            }
-                        }
-                    }
+                    // Item 7：实时预览已全面改走 DWM 缩略图（见 main.rs 的 tick_dwm_preview），
+                    // 这里不再每 100ms 无消费地调用 engine.preview_frame()。
+                    // RealIo::preview_frame 内部会 take() 移走 last_frame，而静帧对比/菜单 OCR
+                    // 复用窗口依赖上一帧；无消费取帧会让静帧判定恒假、把 5 秒复用退回 2.5 秒。
+                    // 异常停止取证仍走下方各自的 snapshot_frame_bgra().or_else(|| preview_frame())，
+                    // frame_slot / take_frame() 保留以兼容 main.rs 的排空调用。
 
                     if should_exit {
                         break;
@@ -795,7 +816,7 @@ impl LocalEngine {
 
                     heartbeat.store(
                         hb_start.elapsed().as_millis() as u64,
-                        std::sync::atomic::Ordering::SeqCst,
+                        Ordering::SeqCst,
                     );
                 }
 
@@ -836,49 +857,29 @@ impl LocalEngine {
             Ok(handle) => {
                 self.tx_cmd = Some(tx_cmd);
                 self.worker = Some(handle);
+                self.alive = alive_for_host;
                 self.done = done;
+                self.session_id = self.session_id.wrapping_add(1);
                 self.state = HostState::Connected;
                 self.log.push("引擎已就绪（进程内）".into());
                 let _ = self.tx_evt.send(Msg::ev_pid(std::process::id() as i32));
 
-                // 看门狗：引擎主循环 20 秒没有推进就报一条日志。
-                //
-                // 只报不杀——杀掉会丢失「卡在哪一步」的现场，而用户需要的是
-                // 知道该去关掉哪个东西。心跳值每轮都被覆盖，所以「值不再变化」
-                // 就等价于「循环不再转」。
+                // 看门狗只盯本轮独立的 alive / done / heartbeat，只报不杀。
+                // 引擎退出时 ExitSignal 会置 done=true 并 notify_all，
+                // 等待中的看门狗立即醒来退出，不会在快速重启后残留并误盯新会话。
                 let hb = heartbeat.clone();
                 let tx_hb = self.tx_evt.clone();
-                let alive_hb = self.alive.clone();
-                let mut last = (0u64, std::time::Instant::now());
+                let session_id = self.session_id;
                 thread::Builder::new()
-                    .name("engine-watchdog".into())
+                    .name(format!("engine-watchdog-{session_id}"))
                     .spawn(move || {
-                        use std::sync::atomic::Ordering;
-                        let mut warned = false;
-                        loop {
-                            thread::sleep(Duration::from_secs(5));
-                            if !alive_hb.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            let now = hb.load(Ordering::SeqCst);
-                            if now != last.0 {
-                                last = (now, std::time::Instant::now());
-                                if warned {
-                                    let _ = tx_hb.send(Msg::ev_log("Info", "引擎主循环已恢复"));
-                                    warned = false;
-                                }
-                                continue;
-                            }
-                            // 启动瞬间心跳还是 0，给 30 秒宽限（建模 + 加载模型很慢）
-                            let idle = last.1.elapsed().as_secs();
-                            if idle >= 20 && !warned && now > 0 {
-                                warned = true;
-                                let _ = tx_hb.send(Msg::ev_log(
-                                    "Warn",
-                                    format!("引擎主循环已 {idle} 秒没有推进（可能卡在抓帧或视觉服务）"),
-                                ));
-                            }
-                        }
+                        run_watchdog(
+                            hb,
+                            alive_for_watchdog,
+                            done_for_watchdog,
+                            tx_hb,
+                            WatchdogTimings::default(),
+                        );
                     })
                     .ok();
 
@@ -1006,8 +1007,7 @@ pub struct StartOptions {
     pub loading_timeout_s: u64,
     pub match_timeout_min: u64,
     pub tap_hold_ms: u32,
-    pub stop_after_matches: u64,
-    pub stop_after_key_matches: u64,
+    pub limits: bot_core::config::MatchLimits,
     pub timing: bot_core::config::TimingConfig,
     /// 是否挂真实 OCR（需要 vision-svc + 模型目录）。
     pub attach_vision: bool,
@@ -1071,8 +1071,7 @@ impl StartOptions {
             loading_timeout_s: cfg.Timing.LoadingTimeoutS.max(0) as u64,
             match_timeout_min: cfg.Timing.MatchTimeoutMin.max(0) as u64,
             tap_hold_ms: cfg.Timing.TapHoldMs.max(0) as u32,
-            stop_after_matches: cfg.MyLeague.StopAfterMatches.max(0) as u64,
-            stop_after_key_matches: cfg.MyLeague.StopAfterKeyMatches.max(0) as u64,
+            limits: cfg.match_limits(bot_core::catalog::ids::INTL_LEAGUE),
             timing: cfg.Timing.clone(),
             // 真实抓帧时挂 OCR；影子模式（`cfg.DryRun`）照常抓帧+识别，但拦截真实手柄输出。
             attach_vision: real_capture,
@@ -1127,22 +1126,11 @@ impl StartOptions {
     }
 
     /// 指定要跑的模块（决定挂哪个状态机、比赛内按键与对应的完成场次上限）。
-    pub fn with_module_cfg(mut self, module_id: impl Into<String>, cfg: &AppConfig) -> Self {
-        use bot_core::catalog::ids;
+    pub fn with_module(mut self, module_id: impl Into<String>) -> Self {
         self.module_id = module_id.into();
-        let (matches_cap, key_cap) = match self.module_id.as_str() {
-            ids::INTL_LEAGUE => (cfg.MyLeague.StopAfterMatches, cfg.MyLeague.StopAfterKeyMatches),
-            ids::INTL_WEEKLY => (cfg.Weekly.StopAfterMatches, 0),
-            ids::INTL_LADDER => (cfg.AiLadder.StopAfterMatches, 0),
-            ids::CN_WEEKLY => (cfg.CnWeekly.StopAfterMatches, 0),
-            ids::CN_MY_LEAGUE => (cfg.CnMyLeague.StopAfterMatches, 0),
-            _ => (0, 0),
-        };
-        self.stop_after_matches = matches_cap.max(0) as u64;
-        self.stop_after_key_matches = key_cap.max(0) as u64;
-        // 比赛中统一按 A（国际服与国服一致；国服赛中 RT 为误判项）。
+        self.limits = self.module_config.match_limits(&self.module_id);
         self.idle_use_trigger = false;
-        self.handoff_target = self.handoff_target_for(&self.module_id.clone());
+        self.handoff_target = self.handoff_target_for(&self.module_id);
         self
     }
 
@@ -1153,10 +1141,10 @@ impl StartOptions {
         self.after_complete_intl.clear();
         self.after_complete_cn.clear();
         self.handoff_target = None;
-        if self.stop_after_matches == 0 && self.stop_after_key_matches == 0
+        if self.limits.matches == 0 && self.limits.key_matches == 0
             && crate::checkpoint::is_safe_module(&self.module_id)
         {
-            self.stop_after_matches = 1;
+            self.limits.matches = 1;
         }
         self
     }
@@ -1165,25 +1153,17 @@ impl StartOptions {
     ///
     /// 只改上限，**不恢复任何导航状态、不重放任何按键队列** —— 引擎照常从
     /// 「识别当前画面」开始。`cap == 0`（无限）保持 0。
-    /// 上限已被基线吃满时保持原值，由调用方在恢复前拒绝（`0` 会被引擎当成无限）。
-    pub fn with_resume_baseline(mut self, base_matches: u64, base_key_matches: u64) -> Self {
-        if self.stop_after_matches > 0 && base_matches < self.stop_after_matches {
-            self.stop_after_matches =
-                crate::checkpoint::remaining(self.stop_after_matches, base_matches);
+    /// 任一目标已完成就拒绝续挂，不能把剩余 0 场解释为无限。
+    pub fn apply_resume_baseline(&mut self, matches: u64, key_matches: u64) -> bool {
+        let cap = self.limits;
+        if (cap.matches > 0 && matches >= cap.matches)
+            || (cap.key_matches > 0 && key_matches >= cap.key_matches)
+        {
+            return false;
         }
-        if self.stop_after_key_matches > 0 && base_key_matches < self.stop_after_key_matches {
-            self.stop_after_key_matches =
-                crate::checkpoint::remaining(self.stop_after_key_matches, base_key_matches);
-        }
-        self
-    }
-
-    pub fn with_module(mut self, module_id: impl Into<String>) -> Self {
-        self.module_id = module_id.into();
-        // 比赛中统一按 A（国际服与国服一致；国服赛中 RT 为误判项）。
-        self.idle_use_trigger = false;
-        self.handoff_target = self.handoff_target_for(&self.module_id.clone());
-        self
+        self.limits.matches = crate::checkpoint::remaining(cap.matches, matches);
+        self.limits.key_matches = crate::checkpoint::remaining(cap.key_matches, key_matches);
+        true
     }
 
     /// 按模块挑接力目标（只对周活动有意义，其它模块返回 `None`）。
@@ -1214,10 +1194,145 @@ impl StartOptions {
     }
 }
 
+/// 看门狗巡检节奏（生产用默认值，单测可注入短时长加速）。
+#[derive(Debug, Clone, Copy)]
+struct WatchdogTimings {
+    /// 等待本轮 `done` 的超时，即心跳巡检间隔。
+    poll: Duration,
+    /// 运行中心跳停滞告警阈值。
+    stalled: Duration,
+    /// 首轮心跳前的启动宽限（模型加载 / 抓帧初始化较慢）。
+    startup_grace: Duration,
+}
+
+impl Default for WatchdogTimings {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(5),
+            stalled: Duration::from_secs(20),
+            startup_grace: Duration::from_secs(30),
+        }
+    }
+}
+
+/// 引擎看门狗核心：等待本轮 `done` 信号（超时则巡检心跳），只发日志告警。
+///
+/// - `done` 为真或 `alive` 为假时立刻退出，不残留到下一轮会话；
+/// - 首次心跳仍为 `0` 且超过 `startup_grace` 时报告启动停滞，
+///   运行中心跳停滞超过 `stalled` 时报告主循环卡住，心跳恢复时打恢复日志；
+/// - 不杀线程、不伪造 `ev_exited` —— 保留「卡在哪一步」的现场。
+fn run_watchdog(
+    hb: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    tx_hb: Sender<Msg>,
+    timings: WatchdogTimings,
+) {
+    let mut warned = false;
+    let mut last_hb = (0u64, Instant::now());
+    let (lock, cvar) = &*done;
+    loop {
+        let finished = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = cvar
+            .wait_timeout(finished, timings.poll)
+            .unwrap_or_else(|p| p.into_inner());
+        let is_done = *guard;
+        drop(guard);
+        if is_done || !alive.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let now = hb.load(Ordering::SeqCst);
+        if now != last_hb.0 {
+            last_hb = (now, Instant::now());
+            if warned {
+                let _ = tx_hb.send(Msg::ev_log("Info", "引擎主循环已恢复"));
+                warned = false;
+            }
+            continue;
+        }
+
+        let idle = last_hb.1.elapsed();
+        let startup_stalled = now == 0 && idle >= timings.startup_grace;
+        let runtime_stalled = now > 0 && idle >= timings.stalled;
+        if !warned && (startup_stalled || runtime_stalled) {
+            warned = true;
+            let text = if startup_stalled {
+                format!(
+                    "引擎启动已超过 {} 秒仍未完成首轮循环（可能卡在初始化、抓帧或视觉服务）",
+                    idle.as_secs()
+                )
+            } else {
+                format!(
+                    "引擎主循环已 {} 秒没有推进（可能卡在抓帧或视觉服务）",
+                    idle.as_secs()
+                )
+            };
+            // `Trace` 无对外写接口（仅 snapshot/status 为 pub，写入方法均为 pub(crate)），
+            // 且不可跨 crate 触碰其内部锁；诊断通过 tx_hb -> ev_log 落盘，避免阻塞主锁。
+            let _ = tx_hb.send(Msg::ev_log("Warn", text));
+        }
+    }
+}
+
 #[cfg(test)]
 mod queue_tests {
     use super::*;
     use bot_core::catalog::ids;
+
+    #[test]
+    fn all_catalog_entries_get_only_their_own_limits() {
+        use bot_engine::ModuleBrain;
+        let mut cfg = AppConfig::default();
+        cfg.MyLeague.StopAfterMatches = 1;
+        cfg.MyLeague.StopAfterKeyMatches = 2;
+        cfg.CnMyLeague.StopAfterMatches = 3;
+        cfg.CnMyLeague.StopAfterKeyMatches = 4;
+        cfg.Weekly.StopAfterMatches = 5;
+        cfg.CnWeekly.StopAfterMatches = 6;
+        cfg.AiLadder.StopAfterMatches = 7;
+        for module in bot_core::catalog::all() {
+            let expected = match module.id {
+                ids::INTL_LEAGUE => (1, 2),
+                ids::CN_MY_LEAGUE => (3, 4),
+                ids::INTL_WEEKLY => (5, 0),
+                ids::CN_WEEKLY => (6, 0),
+                ids::INTL_LADDER => (7, 0),
+                _ => (0, 0),
+            };
+            let opts = StartOptions::from_config(&cfg, false, 0).with_module(module.id);
+            assert_eq!((opts.limits.matches, opts.limits.key_matches), expected, "{}", module.id);
+            if let Some(scene) = bot_modules::create(module.id) {
+                let brain = crate::brain_adapter::BrainAdapter::new(scene, cfg.clone());
+                assert_eq!(brain.match_limits(), opts.limits, "{}", module.id);
+            }
+            if module.id == ids::CN_DAILY {
+                assert_eq!(opts.for_queue().limits.matches, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn key_only_queue_and_resume_share_the_remaining_limit() {
+        use bot_engine::ModuleBrain;
+        let mut cfg = AppConfig::default();
+        cfg.CnMyLeague.StopAfterMatches = 0;
+        cfg.CnMyLeague.StopAfterKeyMatches = 3;
+        let options = || StartOptions::from_config(&cfg, false, 0).with_module(ids::CN_MY_LEAGUE);
+        let queued = options().for_queue();
+        assert_eq!((queued.limits.matches, queued.limits.key_matches), (0, 3));
+        let mut resumed = options();
+        assert!(resumed.apply_resume_baseline(8, 2));
+        assert_eq!((resumed.limits.matches, resumed.limits.key_matches), (0, 1));
+        let mut brain = crate::brain_adapter::BrainAdapter::with_limits(
+            bot_modules::create(ids::CN_MY_LEAGUE).unwrap(), &cfg, resumed.limits,
+        );
+        brain.reset();
+        assert_eq!(brain.match_limits(), resumed.limits);
+        assert!(!options().apply_resume_baseline(9, 3));
+        assert!(!options().apply_resume_baseline(9, 4));
+        assert_eq!(cfg.CnMyLeague.StopAfterKeyMatches, 3);
+    }
 
     #[test]
     fn plan_excludes_nested_handoff_and_preserves_user_settings() {
@@ -1225,10 +1340,10 @@ mod queue_tests {
         cfg.CnWeekly.AfterCompleteModule = ids::CN_MY_LEAGUE.to_owned();
         cfg.CnWeekly.StopAfterMatches = 0;
         let opts = StartOptions::from_config(&cfg, false, 0)
-            .with_module_cfg(ids::CN_WEEKLY, &cfg).for_queue();
+            .with_module(ids::CN_WEEKLY).for_queue();
         assert!(opts.module_config.CnWeekly.AfterCompleteModule.is_empty());
         assert!(opts.handoff_target.is_none());
-        assert_eq!(opts.stop_after_matches, 0);
+        assert_eq!(opts.limits.matches, 0);
         assert_eq!(cfg.CnWeekly.AfterCompleteModule, ids::CN_MY_LEAGUE);
     }
 
@@ -1239,10 +1354,177 @@ mod queue_tests {
         for (limit, expected) in [(0, 1), (3, 3)] {
             cfg.MyLeague.StopAfterMatches = limit;
             let opts = StartOptions::from_config(&cfg, false, 0)
-                .with_module_cfg(ids::INTL_LEAGUE, &cfg);
-            assert_eq!(opts.stop_after_matches, limit as u64);
-            assert_eq!(opts.for_queue().stop_after_matches, expected);
+                .with_module(ids::INTL_LEAGUE);
+            assert_eq!(opts.limits.matches, limit as u64);
+            assert_eq!(opts.for_queue().limits.matches, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    /// 一轮会话的独立信号集合 + 日志接收端。
+    struct SessionSignals {
+        hb: Arc<AtomicU64>,
+        alive: Arc<AtomicBool>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+        tx: Sender<Msg>,
+        rx: Receiver<Msg>,
+    }
+
+    impl SessionSignals {
+        fn new() -> Self {
+            let (tx, rx) = channel();
+            Self {
+                hb: Arc::new(AtomicU64::new(0)),
+                alive: Arc::new(AtomicBool::new(true)),
+                done: Arc::new((Mutex::new(false), Condvar::new())),
+                tx,
+                rx,
+            }
+        }
+
+        /// 模拟 ExitSignal::drop：置 false + 置 done + notify_all。
+        fn stop(&self) {
+            self.alive.store(false, Ordering::SeqCst);
+            let (lock, cvar) = &*self.done;
+            if let Ok(mut finished) = lock.lock() {
+                *finished = true;
+            }
+            cvar.notify_all();
+        }
+
+        fn logs(&self) -> Vec<String> {
+            let mut out = Vec::new();
+            while let Ok(msg) = self.rx.try_recv() {
+                if msg.is_ev(ev::LOG) {
+                    out.push(msg.Text.unwrap_or_default());
+                } else {
+                    panic!("看门狗不应发送非日志事件：{:?}", msg.Ev);
+                }
+            }
+            out
+        }
+
+        fn spawn_watchdog(&self, timings: WatchdogTimings) -> (thread::JoinHandle<()>, Receiver<()>) {
+            let (hb, alive, done, tx) = (
+                self.hb.clone(),
+                self.alive.clone(),
+                self.done.clone(),
+                self.tx.clone(),
+            );
+            let (finished_tx, finished_rx) = channel();
+            let handle = thread::spawn(move || {
+                run_watchdog(hb, alive, done, tx, timings);
+                let _ = finished_tx.send(());
+            });
+            (handle, finished_rx)
+        }
+    }
+
+    fn fast_timings() -> WatchdogTimings {
+        WatchdogTimings {
+            poll: Duration::from_millis(15),
+            stalled: Duration::from_millis(50),
+            startup_grace: Duration::from_millis(60),
+        }
+    }
+
+    #[test]
+    fn done_signal_wakes_watchdog_immediately() {
+        let s = SessionSignals::new();
+        let (handle, finished) = s.spawn_watchdog(WatchdogTimings {
+            poll: Duration::from_secs(5),
+            ..Default::default()
+        });
+        thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        s.stop();
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("done 信号应立刻唤醒看门狗，不应等满 5 秒");
+        handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "看门狗退出耗时 {:?}，应远小于 5 秒",
+            started.elapsed()
+        );
+        assert!(s.logs().is_empty());
+    }
+
+    #[test]
+    fn startup_stall_warns_once_when_heartbeat_never_leaves_zero() {
+        let s = SessionSignals::new();
+        let (handle, finished) = s.spawn_watchdog(fast_timings());
+        thread::sleep(Duration::from_millis(220));
+        s.stop();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        let logs = s.logs();
+        assert_eq!(logs.len(), 1, "启动停滞只应告警一次：{logs:?}");
+        assert!(
+            logs[0].contains("引擎启动已超过") && logs[0].contains("首轮循环"),
+            "启动停滞告警文案不符：{logs:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_stall_warns_then_recovers() {
+        let s = SessionSignals::new();
+        s.hb.store(100, Ordering::SeqCst);
+        let (handle, finished) = s.spawn_watchdog(fast_timings());
+        thread::sleep(Duration::from_millis(140));
+        let before = s.logs();
+        assert_eq!(before.len(), 1, "运行停滞应告警一次：{before:?}");
+        assert!(
+            before[0].contains("引擎主循环已") && before[0].contains("没有推进"),
+            "运行停滞告警文案不符：{before:?}"
+        );
+        s.hb.store(200, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(60));
+        s.stop();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        let mut logs = before;
+        logs.extend(s.logs());
+        assert_eq!(logs.len(), 2, "心跳推进应打一条恢复日志：{logs:?}");
+        assert_eq!(logs[1], "引擎主循环已恢复");
+    }
+
+    #[test]
+    fn two_rapid_sessions_keep_isolated_signals() {
+        let first = SessionSignals::new();
+        let second = SessionSignals::new();
+        let (h1, done1) = first.spawn_watchdog(WatchdogTimings {
+            poll: Duration::from_secs(5),
+            ..Default::default()
+        });
+        thread::sleep(Duration::from_millis(30));
+        // 上一轮尚未退出，第二轮立刻启动；两套 Arc 互不重叠。
+        let (h2, done2) = second.spawn_watchdog(fast_timings());
+        thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        first.stop();
+        done1
+            .recv_timeout(Duration::from_secs(2))
+            .expect("第一轮看门狗应随本轮 done 立即退出");
+        h1.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // 第一轮的 alive=false 不能再影响第二轮。
+        thread::sleep(Duration::from_millis(200));
+        assert!(second.alive.load(Ordering::SeqCst));
+        assert!(!h2.is_finished(), "第二轮看门狗不应被第一轮信号带走");
+        second.stop();
+        done2.recv_timeout(Duration::from_secs(2)).unwrap();
+        h2.join().unwrap();
+        let logs1 = first.logs();
+        let logs2 = second.logs();
+        assert!(logs1.is_empty(), "第一轮日志不应被第二轮污染：{logs1:?}");
+        assert_eq!(logs2.len(), 1, "第二轮仍应独立报出启动停滞：{logs2:?}");
+        assert!(logs2[0].contains("引擎启动已超过"), "{logs2:?}");
     }
 }
 

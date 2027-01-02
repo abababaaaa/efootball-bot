@@ -131,8 +131,11 @@ impl OcrResult {
     /// 找包含关键词的词（关键词与文本都先归一化）。
     pub fn find_all(&self, keyword: &str) -> Vec<&OcrWord> {
         let key = normalize(keyword);
+        if key.is_empty() {
+            return Vec::new();
+        }
         self.words.iter()
-            .filter(|w| !key.is_empty() && normalize(&w.text).contains(&key))
+            .filter(|w| normalize(&w.text).contains(&key))
             .collect()
     }
 
@@ -223,12 +226,139 @@ impl OcrResult {
     /// 单行只有一个词时这里会得到一枚与原始词等价的副本 —— 与 C# 只 append
     /// `Count >= 2` 的行略有差异，但调用方都是 `Any`/`Max` 语义，重复项不影响结果。
     pub fn merged_words(&self) -> Vec<OcrWord> {
-        let mut out = self.words.clone();
-        for line in self.lines() {
+        let lines = self.lines();
+        // 预分配容量，避免 `push` 触发多次扩容（合并行数量通常与词数量级相当）。
+        let mut out = Vec::with_capacity(self.words.len() + lines.len());
+        out.extend(self.words.iter().cloned());
+        for line in lines {
             if line.text.chars().count() < 2 {
                 continue;
             }
             out.push(OcrWord::new(line.text, line.x, line.y, line.w, line.h));
+        }
+        out
+    }
+
+    /// 构建只读单帧索引。
+    ///
+    /// 一帧的 OCR 结果在同一帧内通常会被反复查询（菜单判定、弹窗判定、取词……），
+    /// 每次都重新分行、拼接、归一化会浪费大量 CPU。`OcrIndex` 在构造时一次性完成：
+    /// 分行（`lines`）、拼接（`joined`）、拼接归一化（`joined_norm`）、每词/每行归一化缓存，
+    /// 之后任意多次 `contains` / `contains_any` / `joined_contains` / `find_lines` /
+    /// `merged_words` 都零重复排序、零重复词典调用。
+    ///
+    /// 索引借用 `&self`，索引存活期间 `words` 不可变（借用检查器兜底），因此不存在
+    /// 「外部改掉 `words` 后缓存变脏」的脏读风险；这正是刻意不把缓存放进 `OcrResult`
+    /// 内部的原因——`words` 是公开可变字段，任何内嵌缓存都可能被悄悄改脏。
+    pub fn index(&self) -> OcrIndex<'_> {
+        OcrIndex::new(self)
+    }
+}
+
+/// 一帧 OCR 结果的只读索引：一次构建、反复查询，避免每帧重复分行/拼接/归一化。
+///
+/// 参见 [`OcrResult::index`]。构造时预计算 `lines`、`joined`、`joined_norm`，
+/// 以及每词、每行的归一化文本缓存；所有查询方法返回结果与 [`OcrResult`] 上同名
+/// 方法**逐字节一致**。
+pub struct OcrIndex<'a> {
+    words: &'a [OcrWord],
+    /// 每词归一化文本（与 `words` 一一对应）。
+    word_norms: Vec<String>,
+    /// 一次分行结果。
+    lines: Vec<OcrLine>,
+    /// 每行归一化文本（与 `lines` 一一对应）。
+    line_norms: Vec<String>,
+    /// 一次拼接结果（所有行文本按序相接）。
+    joined: String,
+    /// 一次归一化拼接结果。
+    joined_norm: String,
+}
+
+impl<'a> OcrIndex<'a> {
+    /// 由 [`OcrResult`] 构造索引：一次性完成分行、拼接与所有归一化。
+    pub fn new(result: &'a OcrResult) -> Self {
+        let lines = result.lines();
+        let joined: String = lines.iter().map(|l| l.text.as_str()).collect();
+        let joined_norm = normalize(&joined);
+        let line_norms: Vec<String> = lines.iter().map(|l| normalize(&l.text)).collect();
+        let word_norms: Vec<String> = result.words.iter().map(|w| normalize(&w.text)).collect();
+        Self {
+            words: &result.words,
+            word_norms,
+            lines,
+            line_norms,
+            joined,
+            joined_norm,
+        }
+    }
+
+    /// 预计算的分行结果（等价于 [`OcrResult::lines`] 的返回值，零拷贝只读）。
+    pub fn lines(&self) -> &[OcrLine] {
+        &self.lines
+    }
+
+    /// 预计算的全部行拼接文本。
+    pub fn joined(&self) -> &str {
+        &self.joined
+    }
+
+    /// 预计算的归一化拼接文本。
+    pub fn joined_norm(&self) -> &str {
+        &self.joined_norm
+    }
+
+    /// 与 [`OcrResult::contains`] 语义一致。
+    pub fn contains(&self, keyword: &str) -> bool {
+        let key = normalize(keyword);
+        !key.is_empty() && self.word_norms.iter().any(|n| n.contains(&key))
+    }
+
+    /// 与 [`OcrResult::contains_any`] 语义一致。
+    pub fn contains_any(&self, keywords: &[&str]) -> bool {
+        let keys: Vec<String> = keywords
+            .iter()
+            .map(|k| normalize(k))
+            .filter(|k| !k.is_empty())
+            .collect();
+        !keys.is_empty() && self.word_norms.iter().any(|n| keys.iter().any(|key| n.contains(key)))
+    }
+
+    /// 与 [`OcrResult::joined_contains`] 语义一致。
+    pub fn joined_contains(&self, keyword: &str) -> bool {
+        self.joined_contains_any(&[keyword])
+    }
+
+    /// 与 [`OcrResult::joined_contains_any`] 语义一致。
+    pub fn joined_contains_any(&self, keywords: &[&str]) -> bool {
+        keywords.iter().any(|k| {
+            let key = normalize(k);
+            !key.is_empty() && self.joined_norm.contains(&key)
+        })
+    }
+
+    /// 与 [`OcrResult::find_lines`] 语义一致（返回拥有所有权的行）。
+    pub fn find_lines(&self, keyword: &str) -> Vec<OcrLine> {
+        let key = normalize(keyword);
+        if key.is_empty() {
+            return Vec::new();
+        }
+        self.lines
+            .iter()
+            .zip(self.line_norms.iter())
+            .filter(|(_, norm)| norm.contains(&key))
+            .map(|(line, _)| line.clone())
+            .collect()
+    }
+
+    /// 与 [`OcrResult::merged_words`] 语义一致。
+    pub fn merged_words(&self) -> Vec<OcrWord> {
+        let mut out = Vec::with_capacity(self.words.len() + self.lines.len());
+        out.extend(self.words.iter().cloned());
+        for line in &self.lines {
+            if line.text.chars().count() < 2 {
+                continue;
+            }
+            out.push(OcrWord::new(line.text.clone(), line.x, line.y, line.w, line.h));
         }
         out
     }
@@ -351,5 +481,76 @@ mod tests {
         };
         assert!(r.contains_any(&["下一步", "继续", "确认"]));
         assert!(!r.contains_any(&["取消", "返回"]));
+    }
+
+    #[test]
+    fn index_matches_result_on_mixed_input() {
+        // 覆盖繁简、全角标点、英文大小写、跨词合并、单字词、空关键词的混合样本。
+        let r = OcrResult {
+            words: vec![
+                word("聯賽", 0.2, 0.3),    // 繁体词
+                word("３／１０", 0.4, 0.3), // 全角数字/斜杠
+                word("Next", 0.6, 0.3),    // 英文（大小写）
+                word("关键", 0.2, 0.6),    // 跨词短语前半
+                word("比赛", 0.35, 0.6),   // 跨词短语后半
+                word("重", 0.2, 0.8),      // 单字（merged_words 不并成行）
+            ],
+            ..Default::default()
+        };
+        let idx = r.index();
+
+        // contains / contains_any
+        for kw in ["联赛", "聯賽", "３／１０", "3/10", "next", "NEXT", "比赛", "找不到", ""] {
+            assert_eq!(idx.contains(kw), r.contains(kw), "contains({kw:?})");
+        }
+        assert_eq!(
+            idx.contains_any(&["联赛", "next", "关键比赛", "找不到"]),
+            r.contains_any(&["联赛", "next", "关键比赛", "找不到"])
+        );
+        assert_eq!(
+            idx.contains_any(&["", "！", "不存在"]),
+            r.contains_any(&["", "！", "不存在"])
+        );
+
+        // joined_contains / joined_contains_any（跨行/跨词短语）
+        for kw in ["联赛", "关键比赛", "场次3/10", "next", "联赛３／１０", "找不到", ""] {
+            assert_eq!(
+                idx.joined_contains(kw),
+                r.joined_contains(kw),
+                "joined_contains({kw:?})"
+            );
+        }
+        assert_eq!(
+            idx.joined_contains_any(&["关键比赛", "next", "找不到"]),
+            r.joined_contains_any(&["关键比赛", "next", "找不到"])
+        );
+
+        // find_lines
+        for kw in ["联赛", "关键比赛", "next", "比赛", "", "不存在"] {
+            assert_eq!(idx.find_lines(kw), r.find_lines(kw), "find_lines({kw:?})");
+        }
+
+        // merged_words
+        assert_eq!(idx.merged_words(), r.merged_words());
+
+        // 预计算结果与一次性方法逐字节一致
+        assert_eq!(idx.lines(), &r.lines()[..]);
+        assert_eq!(idx.joined(), r.joined_text().as_str());
+        assert_eq!(idx.joined_norm(), crate::ocr::normalize(idx.joined()).as_str());
+    }
+
+    #[test]
+    fn index_empty_result_matches() {
+        let r = OcrResult::empty();
+        let idx = r.index();
+        assert!(idx.lines().is_empty());
+        assert_eq!(idx.joined(), "");
+        assert_eq!(idx.joined_norm(), "");
+        assert!(!idx.contains("任何"));
+        assert!(!idx.contains_any(&["任何", ""]));
+        assert!(!idx.joined_contains("任何"));
+        assert!(!idx.joined_contains_any(&["任何", ""]));
+        assert!(idx.find_lines("任何").is_empty());
+        assert!(idx.merged_words().is_empty());
     }
 }

@@ -39,6 +39,45 @@ fn ensure_winrt() {
     });
 }
 
+// Map 成功后无论因何退出都解除映射。
+struct MappedTexture<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+
+impl Drop for MappedTexture<'_> {
+    fn drop(&mut self) {
+        unsafe { self.0.Unmap(self.1, 0) }
+    }
+}
+
+/// Safety: src 指向映射中的 height 行，每行至少 stride 字节可读，与 dst 不重叠。
+unsafe fn copy_rows(
+    src: *const u8,
+    pitch: usize,
+    stride: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    if src.is_null() || pitch < stride || stride == 0 || height == 0
+        || pitch.checked_mul(height).is_none_or(|n| n > isize::MAX as usize)
+    {
+        return Err(io::Error::other("WGC 映射行距或尺寸无效"));
+    }
+    dst.resize(stride * height, 0);
+    for (row, out) in dst.chunks_exact_mut(stride).enumerate() {
+        std::ptr::copy_nonoverlapping(src.add(row * pitch), out.as_mut_ptr(), stride);
+    }
+    Ok(())
+}
+
+/// `recycle_buf` 的核心逻辑（拆成自由函数，便于无窗口单测）。
+fn recycle_buffer(slot: &mut Vec<u8>, mut buf: Vec<u8>) {
+    const MAX_RECYCLE_BUF: usize = 64 * 1024 * 1024;
+    if buf.capacity() > slot.capacity() && buf.capacity() <= MAX_RECYCLE_BUF {
+        buf.clear();
+        *slot = buf;
+    }
+    // 不满足条件时 `buf` 在此 drop 并释放内存，防止超大块被长期占用。
+}
+
 pub struct WgcCapturer {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -218,6 +257,16 @@ impl WgcCapturer {
         "wgc"
     }
 
+    /// 回收一帧用完的 BGRA 缓冲，供下一帧复用。
+    ///
+    /// 调用方把 `GrabResult.bgra` 移回来。仅当传入缓冲的容量大于当前 `self.buf`
+    /// 的容量、且尺寸合理（≤ 64 MiB）时才清空长度并回收；否则直接丢弃，防止外部
+    /// 塞入超大块内存被长期占用。回收后 `self.buf` 容量保留、长度清零，下一帧
+    /// `copy_rows` 的 `resize` 无需重新分配，消除每帧 3.7–8.3 MiB 的重分配。
+    pub fn recycle_buf(&mut self, buf: Vec<u8>) {
+        recycle_buffer(&mut self.buf, buf);
+    }
+
     /// 取最新一帧（事件驱动等待 `FrameArrived`，零忙轮询）；超时返回 Ok(None)。
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
         let deadline =
@@ -270,17 +319,19 @@ impl WgcCapturer {
         if (fw, fh) != self.frame_size {
             // 窗口尺寸变化：重建帧池与 staging，并重新量客户区偏移
             // （窗口被拖动/缩放/改 DPI 后客户区在窗口内的位置会变，不重量就会裁歪）
-            self.frame_size = (fw, fh);
             self.staging = None;
             if let Ok((ox, oy, w, h)) = client_box_of(HWND(self.hwnd as *mut _)) {
                 self.client = (ox, oy, w, h);
             }
-            let _ = self.pool.Recreate(
+            self.pool.Recreate(
                 &self.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 windows::Graphics::SizeInt32 { Width: fw as i32, Height: fh as i32 },
-            );
+            ).map_err(|e| io::Error::other(format!("WGC 重建帧池失败: {e}")))?;
+            self.frame_size = (fw, fh);
+            // 本帧仍来自旧尺寸的纹理，不能按新尺寸裁剪。
+            return Ok(None);
         }
 
         let surface = frame
@@ -345,28 +396,16 @@ impl WgcCapturer {
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped as *mut _))
             .map_err(|e| io::Error::other(format!("Map(staging) 失败: {e}")))?;
 
-        let src_ptr = mapped.pData as *const u8;
-        let src_pitch = mapped.RowPitch as usize;
+        let guard = MappedTexture(&self.ctx, staging);
         let stride = box_w * 4;
-        let need = (stride as usize) * (box_h as usize);
-        if self.buf.len() != need {
-            self.buf.resize(need, 0);
-        }
-        for row in 0..box_h as usize {
-            let src = src_ptr.add(row * src_pitch);
-            let dst = self.buf.as_mut_ptr().add(row * stride as usize);
-            std::ptr::copy_nonoverlapping(src, dst, stride as usize);
-        }
-
-        let mut probe_nonzero = 0usize;
-        let probe_len = (src_pitch * 64).min(1 << 20);
-        for i in (0..probe_len).step_by(16) {
-            if *src_ptr.add(i) != 0 {
-                probe_nonzero += 1;
-            }
-        }
-
-        self.ctx.Unmap(staging, 0);
+        copy_rows(
+            mapped.pData.cast(),
+            mapped.RowPitch as usize,
+            stride as usize,
+            box_h as usize,
+            &mut self.buf,
+        )?;
+        drop(guard);
 
         let _: Option<IDXGIResource> = None; // 保持 import 使用，避免 cfg 差异
         Ok(Some(GrabResult {
@@ -375,16 +414,14 @@ impl WgcCapturer {
             stride,
             bgra: std::mem::take(&mut self.buf),
             dbg: format!(
-                "backend=wgc RowPitch={} frame={}x{} crop={}x{}@({},{}) probe_nonzero={}/{}",
+                "backend=wgc RowPitch={} frame={}x{} crop={}x{}@({},{})",
                 mapped.RowPitch,
                 fw,
                 fh,
                 box_w,
                 box_h,
                 off_x,
-                off_y,
-                probe_nonzero,
-                probe_len / 16
+                off_y
             ),
         }))
     }
@@ -401,5 +438,120 @@ impl Drop for WgcCapturer {
         unsafe {
             self.ctx.Flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{copy_rows, recycle_buffer};
+
+    #[test]
+    fn recycle_buffer_keeps_capacity_and_zeroes_len() {
+        let mut slot = Vec::new();
+        let mut buf = Vec::with_capacity(1024);
+        buf.extend_from_slice(&[7u8; 512]);
+        recycle_buffer(&mut slot, buf);
+        assert_eq!(slot.capacity(), 1024, "容量必须保留供下一帧复用");
+        assert_eq!(slot.len(), 0, "长度必须清零");
+    }
+
+    #[test]
+    fn recycle_buffer_rejects_oversized_buffer() {
+        let mut slot = Vec::new();
+        let oversized = Vec::<u8>::with_capacity(64 * 1024 * 1024 + 1);
+        recycle_buffer(&mut slot, oversized);
+        assert_eq!(slot.capacity(), 0, "超过 64 MiB 的缓冲不得被回收");
+    }
+
+    #[test]
+    fn recycle_buffer_keeps_larger_existing_slot() {
+        let mut slot = Vec::with_capacity(4096);
+        let smaller = Vec::with_capacity(1024);
+        recycle_buffer(&mut slot, smaller);
+        assert_eq!(slot.capacity(), 4096, "容量更小的缓冲不应覆盖更大的复用槽");
+    }
+
+    #[test]
+    fn copy_only_visible_bgra_across_resizes() {
+        let mut out = Vec::new();
+        for (stride, pitch, height) in [
+            (12, 64, 1), (12, 64, 16), (8, 8, 63), (24, 32, 64),
+            (12, 64, 65), (5120, 5120, 720), (5120, 5632, 720), (4, 4096, 1),
+        ] {
+            // 末行之后不留填充。
+            let mut src = vec![0xff; (height - 1) * pitch + stride];
+            for row in 0..height {
+                src[row * pitch..row * pitch + stride].fill((row % 255) as u8);
+            }
+            unsafe { copy_rows(src.as_ptr(), pitch, stride, height, &mut out).unwrap() };
+            assert_eq!(out.len(), stride * height);
+            for (i, row) in out.chunks_exact(stride).enumerate() {
+                assert!(row.iter().all(|&p| p == (i % 255) as u8));
+            }
+        }
+    }
+
+    /// 用自建的底层白色小窗测试真正的 D3D 映射和帧池重建。
+    #[test]
+    #[ignore = "需要支持 Windows Graphics Capture 的交互桌面"]
+    fn wgc_resize_roundtrip() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::Win32::Graphics::Gdi::{GetDC, PatBlt, ReleaseDC, WHITENESS};
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!(""),
+                WS_POPUP | WS_VISIBLE | WINDOW_STYLE(6), // SS_WHITERECT
+                -128, 0, 128, 64, None, None, None, None,
+            ).unwrap();
+            {
+                let mut cap = super::WgcCapturer::new(hwnd.0 as isize).unwrap();
+                for h in [64, 16, 1, 63, 65, 64] {
+                    let width = if h == 64 { 128 } else { 130 };
+                    SetWindowPos(hwnd, HWND_BOTTOM, 5, 5, width, h, SWP_NOACTIVATE).unwrap();
+                    let mut good = false;
+                    for _ in 0..25 {
+                        let mut msg = MSG::default();
+                        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&msg);
+                        }
+                        let dc = GetDC(hwnd);
+                        assert!(PatBlt(dc, 0, 0, width, h, WHITENESS).as_bool());
+                        ReleaseDC(hwnd, dc);
+                        std::thread::sleep(std::time::Duration::from_millis(32));
+                        if let Some(frame) = cap.next_frame(100).unwrap() {
+                            if (frame.w, frame.h) != (width as u32, h as u32) {
+                                continue;
+                            }
+                            assert_eq!(frame.stride, frame.w * 4);
+                            assert_eq!(frame.bgra.len(), (frame.stride * frame.h) as usize);
+                            // DWM 可能先交付还没绘制完成的空白帧。
+                            if crate::mostly_black(&frame) {
+                                continue;
+                            }
+                            let center = frame.bgra.len() / 2;
+                            assert!(frame.bgra[center..center + 3].iter().all(|&v| v > 200));
+                            eprintln!("{}", frame.dbg);
+                            good = true;
+                            break;
+                        }
+                    }
+                    assert!(good, "WGC 未收到目标帧 {width}x{h}");
+                }
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_mapping_is_rejected_before_copy() {
+        let mut out = vec![42];
+        unsafe {
+            assert!(copy_rows([0; 4].as_ptr(), 4, 4, 0, &mut out).is_err());
+            assert!(copy_rows(std::ptr::null(), 4, 4, 1, &mut out).is_err());
+            assert!(copy_rows([0; 4].as_ptr(), 3, 4, 1, &mut out).is_err());
+        }
+        assert_eq!(out, [42]);
     }
 }

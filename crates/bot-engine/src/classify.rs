@@ -27,6 +27,9 @@
 //! | 草地守卫先于磁贴/主页词 | 进球 CG 判成 `MatchHub` → 场次跟踪器把 21 秒的「比赛」凭空计入完成场次 |
 //! | 比赛历史页先于通用 `btn_confirm` | 底栏「B 返回」蓝框被检成确认键 → 在无 A 推进键的列表页盲按 A 三十轮 |
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use crate::decide::Screen;
 use crate::OcrSnapshot;
 
@@ -202,6 +205,92 @@ fn joined(ocr: &OcrSnapshot) -> String {
     out
 }
 
+/// 静态基础归一化（与 `bot_vision::ocr::normalize` 中词表改写之前的步骤逐字同口径：
+/// 全角转半角 → `bot_vision::REPLACEMENTS` 繁简映射 → 保留 `/` 与 `-` → 小写 → 去标点空白）。
+///
+/// 只缓存这一纯静态阶段的结果；动态 `bot_vision::lexicon` 改写仍实时执行，
+/// 以确保切换区服或热更新词表后绝不命中旧结果。
+fn base_normalize(input: &str) -> String {
+    static MAP: OnceLock<Vec<char>> = OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut map = vec!['\0'; 0xa000 - 0x4e00];
+        for &(from, to) in bot_vision::REPLACEMENTS {
+            for (a, b) in from.chars().zip(to.chars()) {
+                map[a as usize - 0x4e00] = b;
+            }
+        }
+        map
+    });
+    let mut out = String::with_capacity(input.len());
+    let mut unicode_case = false;
+    for c in input.chars() {
+        let c = match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        };
+        match c {
+            '\u{4e00}'..='\u{9fff}' => {
+                let mapped = map[c as usize - 0x4e00];
+                out.push(if mapped == '\0' { c } else { mapped });
+            }
+            '/' | '-' => out.push(c),
+            c if c.is_ascii_alphanumeric() => out.push(c.to_ascii_lowercase()),
+            c if c.is_alphanumeric() || matches!(c, '\u{3400}'..='\u{4dbf}') => {
+                unicode_case = true;
+                out.push(c);
+            }
+            _ => {}
+        }
+    }
+    if unicode_case {
+        out.to_lowercase()
+    } else {
+        out
+    }
+}
+
+/// 无锁固定槽位静态关键词基础归一化缓存（仅接受 `&'static str` 字面量）。
+///
+/// 使用指针+长度做直接映射（4 路线性探测），读路径零 TLS、零 `RefCell`、零 `HashMap`、零锁；
+/// 槽位满或碰撞未命中时安全退回 `bot_vision::ocr::normalize`，内存严格有界。
+const STATIC_KW_CACHE_SLOTS: usize = 512;
+const STATIC_KW_CACHE_MASK: usize = STATIC_KW_CACHE_SLOTS - 1;
+const STATIC_KW_PROBE_LEN: usize = 4;
+
+type StaticKwSlot = OnceLock<(usize, usize, Cow<'static, str>)>;
+const EMPTY_STATIC_KW_SLOT: StaticKwSlot = OnceLock::new();
+static STATIC_KW_BASE_CACHE: [StaticKwSlot; STATIC_KW_CACHE_SLOTS] =
+    [EMPTY_STATIC_KW_SLOT; STATIC_KW_CACHE_SLOTS];
+
+/// 静态关键词归一化：基础归一化走无锁静态缓存，动态 `lexicon` 覆写实时生效。
+#[inline]
+fn norm_static_kw(kw: &'static str) -> String {
+    let ptr = kw.as_ptr() as usize;
+    let len = kw.len();
+    let hash = (ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (len as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let base_idx = ((hash >> 55) as usize) & STATIC_KW_CACHE_MASK;
+    for step in 0..STATIC_KW_PROBE_LEN {
+        let slot = &STATIC_KW_BASE_CACHE[(base_idx + step) & STATIC_KW_CACHE_MASK];
+        if let Some((p, l, base)) = slot.get() {
+            if *p == ptr && *l == len {
+                return bot_vision::lexicon::apply_overrides(base);
+            }
+            continue;
+        }
+        let norm = base_normalize(kw);
+        let entry = if norm == kw {
+            Cow::Borrowed(kw)
+        } else {
+            Cow::Owned(norm)
+        };
+        let out = bot_vision::lexicon::apply_overrides(&entry);
+        let _ = slot.set((ptr, len, entry));
+        return out;
+    }
+    bot_vision::ocr::normalize(kw)
+}
+
 /// 与 `bot_vision::ocr::normalize` 同一口径（繁简替换 + 去标点空白 + 小写）。
 ///
 /// **必须**走 `bot_vision::OcrText` 而不是自己写一份：两套归一化就是两套判据，
@@ -211,12 +300,12 @@ fn norm_text(text: &str) -> String {
     bot_vision::ocr::normalize(text)
 }
 
-fn contains(joined: &str, kw: &str) -> bool {
-    joined.contains(&norm_text(kw))
+fn contains(joined: &str, kw: &'static str) -> bool {
+    joined.contains(&norm_static_kw(kw))
 }
 
-fn contains_any(joined: &str, kws: &[&str]) -> bool {
-    kws.iter().any(|k| contains(joined, k))
+fn contains_any(joined: &str, kws: &[&'static str]) -> bool {
+    kws.iter().any(|&k| contains(joined, k))
 }
 
 /// (中心 x, 中心 y, 高度, 原始文本, 归一化文本)
@@ -262,14 +351,20 @@ fn lines_of(ws: &[W]) -> Vec<(f64, String)> {
 }
 
 /// 某一行里去掉空白后的文本是否含关键词。
-fn line_has(lines: &[(f64, String)], kw: &str) -> bool {
-    let k = norm_text(kw);
+fn line_has(lines: &[(f64, String)], kw: &'static str) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    let k = norm_static_kw(kw);
     lines.iter().any(|(_, t)| t.contains(&k))
 }
 
 /// 「某一行满足 y 条件且含关键词」。
-fn line_at(lines: &[(f64, String)], max_y: f64, kw: &str) -> bool {
-    let k = norm_text(kw);
+fn line_at(lines: &[(f64, String)], max_y: f64, kw: &'static str) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    let k = norm_static_kw(kw);
     lines.iter().any(|(y, t)| *y < max_y && t.contains(&k))
 }
 
@@ -306,7 +401,7 @@ fn has_ok_button(joined: &str, ws: &[W]) -> bool {
 fn has_difficulty_list(ws: &[W]) -> bool {
     let mut ys: Vec<i64> = Vec::new();
     for d in DIFFICULTIES {
-        let k = norm_text(d);
+        let k = norm_static_kw(d);
         if let Some(w) = ws.iter().find(|w| w.norm.contains(&k)) {
             // C# `Math.Round(w.CenterY, 1)`：坐标保留 1 位小数后去重。
             ys.push((w.y * 10.0).round() as i64);
@@ -725,6 +820,13 @@ impl<'a> PreparedOcr<'a> {
         let lines = lines_of(&ws);
         let j = ws.iter().map(|w| w.norm.as_str()).collect();
         Self { ocr, ws, lines, j }
+    }
+
+    /// 只采信与本场有关的页面，联赛日程中也会出现“关键比赛”。
+    pub fn key_match_hint(&self, screen: Screen) -> bool {
+        matches!(screen, Screen::DifficultyPage | Screen::MatchStartPage | Screen::InMatch | Screen::FullTime)
+            && contains_any(&self.j, &["关键比赛", "重要比赛"])
+            && !contains_any(&self.j, &["非关键比赛", "非重要比赛", "不是关键比赛", "不是重要比赛"])
     }
 
     pub fn candidate(&self, p: &ProbeInput, d: DetCounts) -> bool {
@@ -1775,6 +1877,16 @@ mod tests {
             ClassifyContext::default(),
         );
         assert_eq!(s, Screen::DifficultyPage);
+    }
+
+    #[test]
+    fn key_hint_excludes_schedule_and_negation() {
+        for (label, expected) in [("即将进行的是关键比赛", true), ("重要比赛", true), ("非关键比赛", false)] {
+            let ocr = OcrSnapshot { words: vec![w(label, 0.5, 0.3)], ..Default::default() };
+            let prepared = PreparedOcr::new(&ocr);
+            assert!(!prepared.key_match_hint(Screen::LeaguePage));
+            assert_eq!(prepared.key_match_hint(Screen::DifficultyPage), expected);
+        }
     }
 
     #[test]
@@ -3056,5 +3168,132 @@ mod tests {
             Thresholds::default(),
         );
         assert_eq!(res.screen, Screen::DifficultyPage, "evidence={}", res.evidence);
+    }
+
+    #[test]
+    fn static_kw_cache_matches_bot_vision_normalize_across_variants() {
+        let samples: &[&'static str] = &[
+            // 简体中文
+            "选择赛事等级",
+            "前往比赛",
+            "消耗我的联赛积分",
+            // 繁体中文
+            "選擇賽事等級",
+            "聯賽積分",
+            "比賽回放",
+            "今天的進球",
+            "本場進球",
+            "確認按鈕",
+            // 标点、空白、全角字符与斜杠/连字符
+            "我的聯賽：第 3 / 10 場！",
+            "等級：２ｘ - 傳奇",
+            "！@#￥%……&*（）",
+            // 英文大小写与混合词
+            "Stadium",
+            "RT",
+            "NEXT",
+            "KEY MATCH",
+            "MATCH END",
+            "Playing Style",
+            "对阵AI",
+            "eFootball™联赛",
+        ];
+        // 首轮填充缓存 + 二轮命中缓存，均必须与 bot_vision::ocr::normalize 完全一致
+        for _ in 0..2 {
+            for &kw in samples {
+                assert_eq!(
+                    norm_static_kw(kw),
+                    bot_vision::ocr::normalize(kw),
+                    "static keyword cache mismatch for {kw:?}"
+                );
+            }
+        }
+        // 核验全部难度词与常见繁简混合场景的 contains / line_has 口径一致
+        for &d in &DIFFICULTIES {
+            assert_eq!(norm_static_kw(d), bot_vision::ocr::normalize(d));
+        }
+        let j = bot_vision::ocr::normalize("選擇 賽事 等級：２ｘ / Stadium 確認");
+        assert!(contains(&j, "選擇賽事等級"));
+        assert!(contains(&j, "等级：2X"));
+        assert!(contains(&j, "STADIUM"));
+        assert!(contains(&j, "确认"));
+
+        // 快速对比：1000 次典型 contains_any（未命中全扫 17 个静态词），对比直调 ocr::normalize 与缓存版
+        const BENCH_KWS: &[&str] = &[
+            "确定", "确认", "取消", "付款确认", "购买", "挑战清单", "对阵电脑", "活动设置",
+            "前往比赛", "比赛历史", "主要奖励", "对阵表", "比赛活动", "重试", "重新连接",
+            "今天的进球", "比赛回放",
+        ];
+        let hay = "我的联赛第3场比赛进行中比分1-0";
+        // 预热缓存
+        let _ = contains_any(hay, BENCH_KWS);
+        let t0 = std::time::Instant::now();
+        let mut hits_direct = 0usize;
+        for _ in 0..1_000 {
+            if BENCH_KWS.iter().any(|k| hay.contains(&bot_vision::ocr::normalize(k))) {
+                hits_direct += 1;
+            }
+        }
+        let direct_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let mut hits_cached = 0usize;
+        for _ in 0..1_000 {
+            if contains_any(hay, BENCH_KWS) {
+                hits_cached += 1;
+            }
+        }
+        let cached_us = t1.elapsed().as_micros();
+
+        assert_eq!(hits_direct, hits_cached);
+        eprintln!(
+            "[classify bench] 1000x contains_any (17 kws): direct={direct_us}us, cached={cached_us}us"
+        );
+    }
+
+    #[test]
+    fn static_kw_cache_respects_dynamic_lexicon_switches() {
+        use std::collections::BTreeMap;
+        struct LexResetGuard;
+        impl Drop for LexResetGuard {
+            fn drop(&mut self) {
+                bot_vision::lexicon::reset_to_default();
+            }
+        }
+        let _guard = LexResetGuard;
+
+        // 使用测试专用唯一词，避免并行测试间串扰真实分类词
+        const PROBE_KW: &str = "Classify Cache Probe！";
+        assert_eq!(norm_static_kw(PROBE_KW), "classifycacheprobe");
+        assert_eq!(norm_static_kw(PROBE_KW), bot_vision::ocr::normalize(PROBE_KW));
+
+        // 切入区服 A 词表覆写后，已缓存静态词绝不能返回旧值
+        let mut cn_aliases = BTreeMap::new();
+        cn_aliases.insert("classifycacheprobe".to_string(), "cnregiontarget".to_string());
+        bot_vision::lexicon::activate_managed(bot_vision::lexicon::LexiconOverrides {
+            version: 1,
+            phrase_aliases: cn_aliases,
+            never_rewrite: Vec::new(),
+        });
+        assert_eq!(norm_static_kw(PROBE_KW), "cnregiontarget");
+        assert_eq!(norm_static_kw(PROBE_KW), bot_vision::ocr::normalize(PROBE_KW));
+        assert!(contains("xxx cnregiontarget yyy", PROBE_KW));
+        assert!(!contains("xxx classifycacheprobe yyy", PROBE_KW));
+
+        // 切换至区服 B 词表覆写
+        let mut intl_aliases = BTreeMap::new();
+        intl_aliases.insert("classifycacheprobe".to_string(), "intlregiontarget".to_string());
+        bot_vision::lexicon::activate_managed(bot_vision::lexicon::LexiconOverrides {
+            version: 1,
+            phrase_aliases: intl_aliases,
+            never_rewrite: Vec::new(),
+        });
+        assert_eq!(norm_static_kw(PROBE_KW), "intlregiontarget");
+        assert_eq!(norm_static_kw(PROBE_KW), bot_vision::ocr::normalize(PROBE_KW));
+
+        // 重置为默认词表后立刻回退原值
+        bot_vision::lexicon::reset_to_default();
+        assert_eq!(norm_static_kw(PROBE_KW), "classifycacheprobe");
+        assert_eq!(norm_static_kw(PROBE_KW), bot_vision::ocr::normalize(PROBE_KW));
     }
 }

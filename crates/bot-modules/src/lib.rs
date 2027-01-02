@@ -215,6 +215,9 @@ pub trait Scenario {
     /// 复位（游戏重启后由引擎调用）。
     fn reset(&mut self);
 
+    /// 引擎放弃整批导航动作。保留业务进度、重试预算及待核对交易。
+    fn invalidate_plan(&mut self) {}
+
     /// 引擎完成本拍动作执行后的回执通知（两阶段动作回执）。
     fn on_action_receipt(&mut self, _action: ActionKind, _receipt: bot_engine::ActionReceipt) {}
 

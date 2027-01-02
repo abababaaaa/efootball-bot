@@ -857,6 +857,13 @@ fn extract_points(text: &str) -> u32 {
 
 /// 巡检器也实现 Scenario，这样能挂进引擎（作为「我的联赛」的子流程时不用）。
 impl Scenario for MaxLevelSwap {
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.queue_page = None;
+        self.sort_cursor = None;
+        self.filter_cursor = None;
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         self.queue.on_receipt(action, receipt);
     }

@@ -80,7 +80,7 @@ mod win {
 
     #[link(name = "kernel32")]
     extern "system" {
-        pub fn GetCurrentProcess() -> isize;
+        pub fn GetCurrentProcess() -> *mut std::ffi::c_void;
         pub fn CloseHandle(h: isize) -> i32;
     }
 
@@ -142,7 +142,7 @@ fn se_error(code: isize) -> String {
 pub fn is_elevated() -> bool {
     unsafe {
         let mut token: isize = 0;
-        if win::OpenProcessToken(win::GetCurrentProcess(), win::TOKEN_QUERY, &mut token) == 0 {
+        if win::OpenProcessToken(win::GetCurrentProcess() as isize, win::TOKEN_QUERY, &mut token) == 0 {
             // 连自己的令牌都打不开，只能按「没提权」处理（这是保守方向：
             // 误判成没提权最多多弹一次 UAC，误判成提权会让挂机静默失败）。
             return false;

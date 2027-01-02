@@ -708,7 +708,30 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// 一次模块运行的停止条件。两个维度相互独立，0 表示该维度不限。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchLimits {
+    pub matches: u64,
+    pub key_matches: u64,
+}
+
 impl AppConfig {
+    pub fn match_limits(&self, module: &str) -> MatchLimits {
+        use crate::catalog::ids;
+        let (matches, key_matches) = match module {
+            ids::INTL_LEAGUE => (self.MyLeague.StopAfterMatches, self.MyLeague.StopAfterKeyMatches),
+            ids::CN_MY_LEAGUE => (self.CnMyLeague.StopAfterMatches, self.CnMyLeague.StopAfterKeyMatches),
+            ids::INTL_WEEKLY => (self.Weekly.StopAfterMatches, 0),
+            ids::CN_WEEKLY => (self.CnWeekly.StopAfterMatches, 0),
+            ids::INTL_LADDER => (self.AiLadder.StopAfterMatches, 0),
+            _ => (0, 0),
+        };
+        MatchLimits {
+            matches: matches.max(0) as u64,
+            key_matches: key_matches.max(0) as u64,
+        }
+    }
+
     pub fn export_sanitized_json(&self) -> std::io::Result<String> {
         use serde_json::Value;
         fn scrub(value: &mut Value) {

@@ -50,6 +50,9 @@ pub struct Msg {
     pub Matches: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub KeyMatches: Option<i32>,
+    /// 接力后的会话累计目标。0 表示总场次不限。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub TargetMatches: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub PlayersMaxed: Option<i32>,
     /// 只打关键比赛模式下跳过（重启放弃）的普通场次，不计入 Matches。

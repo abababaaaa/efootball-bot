@@ -97,31 +97,28 @@ impl GuardedQueue {
         next
     }
 
+    pub(crate) fn awaiting(&self, action: ActionKind) -> bool {
+        self.in_flight == Some(action) && self.actions.front().copied() == Some(action)
+    }
+
     /// 接收引擎动作回执：
     /// - `Sent`：真正弹出队头；
     /// - `Deferred` / `Failed`：保留队头，清掉在途标记以便下一拍重试；
     /// - `Invalidated`：作废整条队列。
     pub fn on_receipt(&mut self, action: ActionKind, receipt: ActionReceipt) {
+        if !self.awaiting(action) {
+            return;
+        }
+        self.in_flight = None;
         match receipt {
             ActionReceipt::Sent => {
-                if self.in_flight == Some(action) && self.actions.front().copied() == Some(action) {
-                    self.actions.pop_front();
-                }
-                self.in_flight = None;
+                self.actions.pop_front();
                 if self.actions.is_empty() {
                     self.allowed_screens.clear();
                 }
             }
-            ActionReceipt::Deferred | ActionReceipt::Failed => {
-                if self.in_flight == Some(action) {
-                    self.in_flight = None;
-                }
-            }
-            ActionReceipt::Invalidated => {
-                if self.in_flight == Some(action) {
-                    self.clear();
-                }
-            }
+            ActionReceipt::Deferred | ActionReceipt::Failed => {}
+            ActionReceipt::Invalidated => self.clear(),
         }
     }
 }
@@ -185,6 +182,19 @@ mod tests {
         q.replace_on(Screen::MainMenu, [ActionKind::Right, ActionKind::Confirm]);
 
         assert_eq!(q.peek_for(Screen::MainMenu), Some(ActionKind::Right));
+        q.on_receipt(ActionKind::Right, ActionReceipt::Invalidated);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn late_receipt_does_not_detach_new_in_flight_action() {
+        let mut q = GuardedQueue::new();
+        q.replace_on(Screen::MainMenu, [ActionKind::Down]);
+        q.peek_for(Screen::MainMenu);
+        q.clear();
+        q.replace_on(Screen::MainMenu, [ActionKind::Right, ActionKind::Confirm]);
+        q.peek_for(Screen::MainMenu);
+        q.on_receipt(ActionKind::Down, ActionReceipt::Sent);
         q.on_receipt(ActionKind::Right, ActionReceipt::Invalidated);
         assert!(q.is_empty());
     }

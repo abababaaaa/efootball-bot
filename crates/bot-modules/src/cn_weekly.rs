@@ -1787,6 +1787,15 @@ impl CnWeekly {
 }
 
 impl Scenario for CnWeekly {
+    fn invalidate_plan(&mut self) {
+        self.queue.clear();
+        self.cooldown = 0;
+        self.pending_event_slot = None;
+        self.event_move = None;
+        self.queue_from_home_nav = false;
+        self.reward.invalidate_plan();
+    }
+
     fn on_action_receipt(&mut self, action: ActionKind, receipt: bot_engine::ActionReceipt) {
         if action == ActionKind::Right && receipt != bot_engine::ActionReceipt::Sent {
             self.event_move = None;

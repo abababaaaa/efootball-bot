@@ -193,7 +193,16 @@ impl MatchTracker {
     /// `saw_key_hint`：这一帧是否见到关键比赛证据（弹窗/文案）。
     pub fn observe(&mut self, screen: Screen, now_ms: u64, saw_key_hint: bool) -> MatchTick {
         self.last_screen = screen;
-        if saw_key_hint {
+        // 预告在开赛前出现。取消返回菜单、重启或终场后不再沿用。
+        if !self.active
+            && (screen.is_hub_screen()
+                || matches!(screen, Screen::BootSplash | Screen::TitleScreen | Screen::NotLoggedIn))
+        {
+            self.saw_key = false;
+        }
+        if saw_key_hint
+            && (self.active || matches!(screen, Screen::KeyMatchDialog | Screen::DifficultyPage | Screen::MatchStartPage))
+        {
             self.saw_key = true;
         }
         self.menu_close_suppressed = false;
@@ -222,10 +231,7 @@ impl MatchTracker {
                     }
                 }
                 self.started_at_ms = Some(now_ms);
-                // 新一场从干净状态开始：上一场的「关键比赛」标记绝不能继承，
-                // 否则打过一次关键场之后，后面每一场都会被记成关键场
-                // （正式版 `MatchSessionTracker.Observe` 同样在开赛处重置）。
-                self.saw_key = saw_key_hint;
+                self.saw_key |= saw_key_hint;
             }
             self.last_in_match_ms = now_ms;
             self.active = true;
@@ -269,7 +275,7 @@ impl MatchTracker {
         self.active = false;
         self.need_menu_before_restart = true;
         self.need_menu_since_ms = now_ms;
-        self.was_key = self.saw_key;
+        self.was_key = std::mem::take(&mut self.saw_key);
         self.last_end_reason = if match_over {
             MatchEndReason::FullTime
         } else if back_to_menus {
@@ -402,6 +408,19 @@ mod tests {
             assert!(!tick.ended, "{screen:?} 不该关场");
         }
         assert!(t.active());
+    }
+
+    #[test]
+    fn cancelled_key_dialog_and_repeated_results_do_not_tag_next_match() {
+        let mut t = MatchTracker::new();
+        t.observe(Screen::KeyMatchDialog, 0, true);
+        feed(&mut t, Screen::LeaguePage, 1_000);
+        feed(&mut t, Screen::InMatch, 5_000);
+        assert!(!feed(&mut t, Screen::FullTime, 605_000).key_match);
+        feed(&mut t, Screen::LeaguePage, 610_000);
+        t.observe(Screen::FullTime, 620_000, true);
+        feed(&mut t, Screen::InMatch, 710_000);
+        assert!(!feed(&mut t, Screen::FullTime, 1_310_000).key_match);
     }
 
     #[test]

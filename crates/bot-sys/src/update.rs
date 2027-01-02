@@ -492,22 +492,34 @@ impl Default for CheckOptions {
 ///
 /// 同步阻塞，最长约 10 + 15 秒（两个源各自超时）；调用方必须放后台线程。
 pub fn check(options: &CheckOptions, current: &str) -> Check {
-    match check_primary(options, current) {
+    resolve_with_fallback(check_primary(options, current), || check_github(options, current))
+}
+
+/// 主源结论 + 备用源（GitHub）兜底。
+///
+/// 备用源以闭包惰性求值：主源已经给出结论（`Resolved`）时不再多打一次网络。
+/// 只有「主源不可用」或「主源清单旧于当前版本」才真的去问 GitHub。
+///
+/// 主源清单滞后且备用源也失败时**不再静默折叠成 UpToDate**——那会把「没检查成功」
+/// 伪装成「已是最新」，用户会因此错过真正的更新。此时明确报错并提示稍后重试。
+fn resolve_with_fallback(primary: PrimaryOutcome, github: impl FnOnce() -> Check) -> Check {
+    match primary {
         PrimaryOutcome::Resolved(result) => result,
-        PrimaryOutcome::StaleUpToDate(fallback_msg) => match check_github(options, current) {
+        PrimaryOutcome::StaleUpToDate => match github() {
             Check::Available(info) => Check::Available(info),
-            // 主源清单滞后于本机版本（例如 CI 未同步到 R2），静默尝试 GitHub 兜底；
-            // 若 GitHub 连不上或无更新，仍沿用主源的 UpToDate，不误报网络错误。
-            Check::UpToDate(_) | Check::Error(_) => Check::UpToDate(fallback_msg),
+            Check::UpToDate(msg) => Check::UpToDate(msg),
+            Check::Error(err) => Check::Error(format!(
+                "主源清单版本旧于当前版本，且备用源检查失败，本次无法确认最新版本，请稍后重试：{err}"
+            )),
         },
-        PrimaryOutcome::Unavailable => check_github(options, current),
+        PrimaryOutcome::Unavailable => github(),
     }
 }
 
 enum PrimaryOutcome {
     Resolved(Check),
-    /// 主源返回的清单版本严格旧于本机版本（主源滞后），带默认 UpToDate 文案。
-    StaleUpToDate(String),
+    /// 主源返回的清单版本严格旧于本机版本（主源滞后），需要再问备用源确认。
+    StaleUpToDate,
     Unavailable,
 }
 
@@ -585,7 +597,7 @@ fn resolve_manifest(options: &CheckOptions, current: &str, manifest: Manifest, g
     if !is_newer(&manifest.version, current) {
         let msg = format!("已是最新版本 {}", format_version(current));
         if is_newer(current, &manifest.version) {
-            return PrimaryOutcome::StaleUpToDate(msg);
+            return PrimaryOutcome::StaleUpToDate;
         }
         return PrimaryOutcome::Resolved(Check::UpToDate(msg));
     }
@@ -1023,5 +1035,66 @@ mod tests {
         assert!(!is_rust_channel_asset("EfootballBot.exe"));
         assert!(!is_rust_channel_asset("EfootballBot-7.4.0.exe"));
         assert!(!is_rust_channel_asset("README.md"));
+    }
+
+    fn sample_update_info(version: &str) -> UpdateInfo {
+        UpdateInfo {
+            published_at: None,
+            prerelease: Some(false),
+            from_github: false,
+            version: version.to_string(),
+            name: format!("v{version}"),
+            urls: Vec::new(),
+            total_bytes: 100,
+            body: None,
+            single_executable: true,
+            expected_sha256: Some("a".repeat(64)),
+            delta_urls: Vec::new(),
+            delta_bytes: 0,
+            delta_sha256: None,
+            delta_from_sha256: None,
+        }
+    }
+
+    #[test]
+    fn resolve_with_fallback_covers_four_paths() {
+        // 同版：主源已给结论，备用源绝不能被问（惰性验证）。
+        let asked = std::cell::Cell::new(false);
+        let out = resolve_with_fallback(
+            PrimaryOutcome::Resolved(Check::UpToDate("已是最新版本 v1.0".into())),
+            || {
+                asked.set(true);
+                Check::Error("不该被调用".into())
+            },
+        );
+        assert_eq!(out, Check::UpToDate("已是最新版本 v1.0".into()));
+        assert!(!asked.get());
+
+        // 主源旧 + 备用最新 → Available
+        let info = sample_update_info("2.0");
+        let out = resolve_with_fallback(PrimaryOutcome::StaleUpToDate, || {
+            Check::Available(info.clone())
+        });
+        assert_eq!(out, Check::Available(info));
+
+        // 主源旧 + 备用失败 → 必须 Error，不得再折叠成 UpToDate。
+        let out = resolve_with_fallback(PrimaryOutcome::StaleUpToDate, || {
+            Check::Error("GitHub API 限流".into())
+        });
+        match out {
+            Check::Error(msg) => {
+                assert!(msg.contains("备用源检查失败"), "实际：{msg}");
+                assert!(msg.contains("GitHub API 限流"), "实际：{msg}");
+                assert!(msg.contains("请稍后重试"), "实际：{msg}");
+            }
+            other => panic!("应为 Error，实际 {other:?}"),
+        }
+
+        // 主源不可达 + 备用可用 → Available
+        let info2 = sample_update_info("3.0");
+        let out = resolve_with_fallback(PrimaryOutcome::Unavailable, || {
+            Check::Available(info2.clone())
+        });
+        assert_eq!(out, Check::Available(info2));
     }
 }
