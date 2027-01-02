@@ -44,6 +44,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & .\dist\Ebot-r.exe --selftest-all | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "dist\Ebot-r.exe --selftest-all failed ($LASTEXITCODE)" }
+          & .\dist\Ebot-r.exe --replay-seq | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dist\Ebot-r.exe --replay-seq failed ($LASTEXITCODE)" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

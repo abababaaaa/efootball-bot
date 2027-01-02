@@ -2685,6 +2685,12 @@ impl WeeklyEvent {
 }
 
 impl Scenario for WeeklyEvent {
+    fn on_page_change(&mut self, page: Screen) {
+        if !self.queue.permits(page) {
+            self.invalidate_plan();
+        }
+    }
+
     fn invalidate_plan(&mut self) {
         self.queue.clear();
         self.cooldown = 0;
@@ -2949,6 +2955,7 @@ mod tests {
 
     fn ctx<'a>(o: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr: o,
             streak: 1,
@@ -2961,6 +2968,7 @@ mod tests {
 
     fn ctx_cfg<'a>(o: &'a OcrResult, screen: Screen, cfg: ModuleConfig) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr: o,
             streak: 1,
@@ -3268,6 +3276,7 @@ mod tests {
             }
         }
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -3380,6 +3389,7 @@ mod tests {
             }
         }
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -3431,6 +3441,7 @@ mod tests {
         dets: &'a [bot_engine::DetBox],
     ) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr: o,
             streak: 1,

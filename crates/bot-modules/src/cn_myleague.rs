@@ -836,6 +836,15 @@ impl Scenario for CnMyLeague {
         self.purchase.phase() == crate::purchase::PurchasePhase::Buying
     }
 
+    fn on_page_change(&mut self, page: Screen) {
+        self.queue.clear();
+        self.cooldown = 0;
+        if let Some(swap) = &mut self.swap {
+            swap.invalidate_plan();
+        }
+        self.purchase.on_page_change(page);
+    }
+
     fn invalidate_plan(&mut self) {
         self.queue.clear();
         self.cooldown = 0;
@@ -1061,8 +1070,19 @@ impl Scenario for CnMyLeague {
         if is_cn_myleague_home(ctx.ocr) {
             self.seen_league_home = true;
         }
-        if let Some(out) = self.purchase.step(ctx.screen, ctx.ocr, ctx.frame) {
-            return out;
+        // 任务级前瞻守卫：已达到本轮目标场次上限时不再新开商店购买流程。
+        let at_match_limit = ctx.config.stop_after_matches > 0
+            && ctx.matches_done >= ctx.config.stop_after_matches;
+        if !(at_match_limit && self.purchase.phase() == crate::purchase::PurchasePhase::Idle) {
+            if let Some(out) = self.purchase.step_with_context(
+                ctx.screen,
+                ctx.ocr,
+                ctx.frame,
+                ctx.dets,
+                ctx.known_points,
+            ) {
+                return out;
+            }
         }
 
         // ---- ③c 我的联赛主页：优先后台点击「前往比赛」，失败再回退 7 键手柄归位 ----
@@ -1072,7 +1092,14 @@ impl Scenario for CnMyLeague {
             self.league_enter_attempts = self.league_enter_attempts.saturating_add(1);
             match self.league_enter_attempts {
                 1 | 2 => {
-                    let (nx, ny) = find_go_match_point(ctx.ocr).unwrap_or((0.130, 0.240));
+                    let (mut nx, mut ny) = find_go_match_point(ctx.ocr).unwrap_or((0.130, 0.240));
+                    if !ctx.dets.is_empty() {
+                        let scene = ctx.ui_scene();
+                        let seed = (self.league_enter_attempts as u64).wrapping_mul(37)
+                            ^ ctx.matches_done.wrapping_mul(131)
+                            ^ (ctx.streak as u64);
+                        (nx, ny) = scene.human_click_near(nx, ny, 0.14, 0.06, seed);
+                    }
                     self.info(format!(
                         "我的联赛主页：后台点击「前往比赛」（第 {} 次，{nx:.3},{ny:.3}）",
                         self.league_enter_attempts
@@ -1157,6 +1184,7 @@ mod tests {
 
     fn ctx<'a>(o: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr: o,
             streak: 1,
@@ -1440,6 +1468,7 @@ mod tests {
         let mut cfg = ModuleConfig::default();
         cfg.difficulty = "标准".into();
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::HasConfirm,
             ocr: &o,
             streak: STUCK_CONFIRM_STREAK,
@@ -1541,6 +1570,7 @@ mod tests {
         let mut m = CnMyLeague::new();
         m.apply_config(&cfg);
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::DifficultyPage,
             ocr: &o,
             streak: 1,

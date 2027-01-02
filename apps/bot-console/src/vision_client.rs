@@ -1594,4 +1594,71 @@ mod tests {
         assert_eq!(c.drain_detect().unwrap().1, 12.5);
         assert!(c.drain_log().iter().any(|l| l == "bg-log"));
     }
+
+    #[test]
+    #[ignore = "需要本机 assets/models 与 dist/captures/20270102/133039_dump.png"]
+    fn real_frame_ocr_and_yolo_fusion_audit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let models = root.join("assets/models");
+        let yolo = YoloRunner::load(&models.join("yolo/yolo26n.onnx"), 2).expect("load yolo26n");
+        let sample = root.join("dist/captures/20270102/133039_dump.png");
+        let mut samples = vec![sample];
+        let extra_dir = root.join("dist/suspicious/20261206");
+        if let Ok(entries) = std::fs::read_dir(extra_dir) {
+            let mut extra: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
+                .take(4)
+                .collect();
+            extra.sort();
+            samples.extend(extra);
+        }
+        let ocr_engine = build_ocr_engine(&models, 960, "tiny", OCR_THREADS).expect("load ocr");
+        for path in samples {
+            let Ok(img) = image::open(&path) else { continue };
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+            for px in rgba.pixels() {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+            let frame = RawFrame { bgra, w, h };
+            let (dets_raw, yolo_ms) = yolo.detect(&frame).expect("yolo detect");
+            let dets = to_det_boxes(&dets_raw);
+            let ocr_raw = ocr_engine.run_from_image(&img).expect("ocr run");
+            let words = ocr_results_to_words(ocr_raw, w, h);
+            let snap = to_snapshot_sized(&words, w, h);
+            let scene = bot_engine::ui_fusion::UiScene::from_snapshot(&snap, &dets);
+            eprintln!(
+                "[fusion] {} | {}x{} | yolo={yolo_ms:.1}ms dets={} words={} | {}",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                w,
+                h,
+                dets.len(),
+                snap.words.len(),
+                scene.summary()
+            );
+            for b in &scene.buttons {
+                eprintln!(
+                    "  btn {:?} score={:.2} rect=({:.2},{:.2},{:.2},{:.2}) role={:?} amb={} dlg={} back={} text={:?}",
+                    b.box_.class, b.box_.score, b.box_.x, b.box_.y, b.box_.w, b.box_.h,
+                    b.role, b.ambiguous, b.inside_dialog, b.overlaps_back, b.text
+                );
+            }
+            for d in &scene.dialogs {
+                eprintln!(
+                    "  dlg score={:.2} rect=({:.2},{:.2},{:.2},{:.2}) danger={} confirm={} back={} text={:?}",
+                    d.box_.score, d.box_.x, d.box_.y, d.box_.w, d.box_.h,
+                    d.is_dangerous, d.has_confirm_btn, d.has_back_btn, d.text.chars().take(48).collect::<String>()
+                );
+            }
+            if let Some(btn) = scene.safe_advance_button(&["下一步", "继续"], (0.68, 0.81, 0.99, 0.99)) {
+                eprintln!("  -> safe_advance: {:?} {:?}", btn.click_point(), btn.text);
+            }
+            if let Some(row) = scene.focused_row() {
+                eprintln!("  -> focused_row: score={:.2} text={:?}", row.focus_score, row.text);
+            }
+        }
+    }
 }

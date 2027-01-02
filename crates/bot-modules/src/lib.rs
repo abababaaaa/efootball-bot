@@ -79,6 +79,12 @@ pub enum StepOutcome {
 /// 故意做成「只读快照」而不是让模块自己抓帧/发手柄：
 /// 这样模块是纯函数式的，单测不需要任何设备。
 pub struct ModuleContext<'a> {
+    /// 本轮已验证的推进策略，静态截图与独立模块测试没有动作历史。
+    pub advance: Option<bot_engine::feedback::Advice>,
+    /// 引擎单帧融合并跨帧追踪后的结构化 UI 视图（含 `stable_frames`）；独立单测为 `None`。
+    pub tracked_ui: Option<&'a bot_engine::ui_fusion::UiScene>,
+    /// 会话资源账本中最近有效的「我的联赛积分」余额，供商店预检与对账使用。
+    pub known_points: Option<u32>,
     /// 当前界面。
     pub screen: Screen,
     /// 本帧的 OCR 结果。
@@ -138,6 +144,32 @@ impl<'a> ModuleContext<'a> {
                 cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
             })
             .max_by(|a, b| a.score.total_cmp(&b.score))
+    }
+
+    /// 融合本帧 OCR 词与 YOLO 检测框，产出带安全护栏的结构化界面元素视图。
+    ///
+    /// 优先零拷贝借用引擎跨帧追踪过的 `tracked_ui`（携带 `stable_frames`）；
+    /// 独立模块单测或无预计算视图时按需构造，`self.dets` 为空时零开销返回空视图。
+    pub fn ui_scene(&self) -> std::borrow::Cow<'_, bot_engine::ui_fusion::UiScene> {
+        if let Some(scene) = self.tracked_ui {
+            return std::borrow::Cow::Borrowed(scene);
+        }
+        if self.dets.is_empty() {
+            return std::borrow::Cow::Owned(bot_engine::ui_fusion::UiScene::default());
+        }
+        let words: Vec<bot_engine::ui_fusion::UiWord<'_>> = self
+            .ocr
+            .words
+            .iter()
+            .map(|w| bot_engine::ui_fusion::UiWord {
+                text: &w.text,
+                x: w.x,
+                y: w.y,
+                w: w.w,
+                h: w.h,
+            })
+            .collect();
+        std::borrow::Cow::Owned(bot_engine::ui_fusion::UiScene::from_words(&words, self.dets))
     }
 }
 
@@ -217,6 +249,11 @@ pub trait Scenario {
 
     /// 引擎放弃整批导航动作。保留业务进度、重试预算及待核对交易。
     fn invalidate_plan(&mut self) {}
+
+    /// 切页默认放弃待发键。跨页导航和选择后核验由对应模块检查通行条件。
+    fn on_page_change(&mut self, _page: Screen) {
+        self.invalidate_plan();
+    }
 
     /// 引擎完成本拍动作执行后的回执通知（两阶段动作回执）。
     fn on_action_receipt(&mut self, _action: ActionKind, _receipt: bot_engine::ActionReceipt) {}
@@ -614,6 +651,7 @@ mod tests {
 
     fn ctx<'a>(ocr: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak: 1,

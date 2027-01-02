@@ -794,6 +794,15 @@ impl Scenario for MyLeague {
         self.purchase.phase() == crate::purchase::PurchasePhase::Buying
     }
 
+    fn on_page_change(&mut self, page: Screen) {
+        self.nav_queue.clear();
+        self.nav_cooldown = 0;
+        self.difficulty_cursor = None;
+        self.swap.invalidate_plan();
+        self.post_match.invalidate_plan();
+        self.purchase.on_page_change(page);
+    }
+
     fn invalidate_plan(&mut self) {
         self.nav_queue.clear();
         self.nav_cooldown = 0;
@@ -1096,9 +1105,20 @@ impl Scenario for MyLeague {
         // 放在后面会被「主页 → 按 StartMatch」抢先一步，导航根本发不出去。
         // 返回 `None` 表示它不介入（没配目标 / 已满足 / 本场已放弃），
         // 这时才轮到难度核验与开赛。
-        if let Some(out) = self.purchase.step(ctx.screen, ctx.ocr, ctx.frame) {
-            self.nav_queue.clear();
-            return out;
+        // 任务级前瞻守卫：已达到目标场次上限时不再新开商店购买流程，避免白耗积分。
+        let at_match_limit = ctx.config.stop_after_matches > 0
+            && ctx.matches_done >= ctx.config.stop_after_matches;
+        if !(at_match_limit && self.purchase.phase() == crate::purchase::PurchasePhase::Idle) {
+            if let Some(out) = self.purchase.step_with_context(
+                ctx.screen,
+                ctx.ocr,
+                ctx.frame,
+                ctx.dets,
+                ctx.known_points,
+            ) {
+                self.nav_queue.clear();
+                return out;
+            }
         }
 
         // 导航只在生成序列的页面续发。
@@ -1750,6 +1770,7 @@ mod tests {
 
     fn ctx<'a>(ocr: &'a OcrResult, screen: Screen, cfg: ModuleConfig) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak: 1,
@@ -1792,6 +1813,7 @@ mod tests {
         cfg: ModuleConfig,
     ) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak,

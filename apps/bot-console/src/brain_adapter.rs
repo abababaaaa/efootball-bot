@@ -205,6 +205,9 @@ impl ModuleBrain for BrainAdapter {
     fn step(&mut self, frame: &ModuleFrame<'_>) -> ModuleStep {
         let ocr = snapshot_to_ocr(frame.ocr);
         let ctx = ModuleContext {
+            advance: frame.advance,
+            tracked_ui: frame.tracked_ui,
+            known_points: frame.known_points,
             screen: frame.screen,
             ocr: &ocr,
             streak: frame.streak,
@@ -239,6 +242,10 @@ impl ModuleBrain for BrainAdapter {
 
     fn handles_item_prompts(&self) -> bool {
         self.inner.handles_item_prompts()
+    }
+
+    fn on_page_change(&mut self, page: bot_engine::Screen) {
+        self.inner.on_page_change(page);
     }
 
     fn invalidate_plan(&mut self) {
@@ -293,6 +300,9 @@ mod tests {
 
     fn empty_frame<'a>(ocr: &'a OcrSnapshot) -> ModuleFrame<'a> {
         ModuleFrame {
+            advance: None,
+            tracked_ui: None,
+            known_points: None,
             screen: Screen::MainMenu,
             ocr,
             streak: 1,
@@ -405,5 +415,181 @@ mod tests {
         cfg.CnGiftCode.RedeemedCodes = vec!["used1".into(), "USED3".into()];
         let mc = module_config(&cfg, bot_core::catalog::ids::CN_GIFT_CODE);
         assert_eq!(mc.gift_codes, vec!["fresh2".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod advance_feedback_tests {
+    use super::*;
+    use bot_core::catalog::ids::CN_MY_LEAGUE;
+    use bot_engine::{
+        Engine, EngineConfig, EngineIo, EngineStats, LoopOutcome, Observation, OcrSnapshotWord,
+        Screen,
+    };
+
+    #[derive(Default)]
+    struct Recorded {
+        now: u64,
+        seq: u64,
+        actions: Vec<ActionKind>,
+        clicks: Vec<(f64, f64)>,
+        button: &'static str,
+        readbacks: u32,
+        snapshot: Option<OcrSnapshot>,
+    }
+
+    impl EngineIo for Recorded {
+        fn observe(&mut self) -> anyhow::Result<Observation> {
+            self.seq += 1;
+            Ok(Observation {
+                screen: Screen::FullTime,
+                frame_seq: self.seq,
+                score: 0.95,
+                words: 4,
+                ..Default::default()
+            })
+        }
+        fn frame_time_ms(&self) -> Option<u64> {
+            Some(self.now)
+        }
+        fn clock_ms(&self) -> Option<u64> {
+            Some(self.now)
+        }
+        fn now_ms(&mut self) -> u64 {
+            self.now
+        }
+        fn tap(&mut self, a: ActionKind, _: u32) -> anyhow::Result<()> {
+            self.actions.push(a);
+            Ok(())
+        }
+        fn click_norm(&mut self, x: f64, y: f64, _: u32) -> anyhow::Result<()> {
+            self.clicks.push((x, y));
+            Ok(())
+        }
+        fn refresh_navigation(&mut self) {
+            self.readbacks += 1;
+        }
+        fn log(&mut self, _: &str, _: &str) {}
+        fn report_stats(&mut self, _: &EngineStats) {}
+        fn ocr_result(&mut self) -> Option<OcrSnapshot> {
+            if let Some(snap) = &self.snapshot {
+                return Some(snap.clone());
+            }
+            let words = [
+                ("全场结束", 0.5, 0.12),
+                ("BANGKOK UNITED", 0.2, 0.65),
+                ("Y 精彩回放", 0.496, 0.905),
+                (self.button, 0.88, 0.92),
+            ]
+            .into_iter()
+            .map(|(t, x, y)| OcrSnapshotWord {
+                text: t.into(),
+                x,
+                y,
+                w: 0.12,
+                h: 0.04,
+            })
+            .collect();
+            Some(OcrSnapshot {
+                words,
+                width: 1280,
+                height: 720,
+            })
+        }
+    }
+
+    fn tick(e: &mut Engine<Recorded>) -> LoopOutcome {
+        e.io_mut().now += 300;
+        e.step()
+    }
+
+    fn setup(button: &'static str) -> Engine<Recorded> {
+        let mut engine = Engine::new(
+            Recorded {
+                button,
+                ..Default::default()
+            },
+            EngineConfig {
+                ocr_interval_ms: 0,
+                ..Default::default()
+            },
+        );
+        engine.set_brain(Box::new(BrainAdapter::new(
+            bot_modules::create(CN_MY_LEAGUE).unwrap(),
+            AppConfig::default(),
+        )));
+        engine.start(CN_MY_LEAGUE, None).unwrap();
+        engine
+    }
+
+    #[test]
+    fn cn_result_retries_follow_confirmed_misses_not_poll_count() {
+        let mut e = setup("RT 下一步 >");
+        for _ in 0..3 {
+            assert_eq!(tick(&mut e), LoopOutcome::Continue);
+        }
+        assert_eq!(e.io_mut().actions, [ActionKind::Next]);
+        for _ in 0..4 {
+            assert_eq!(tick(&mut e), LoopOutcome::Continue);
+        }
+        assert_eq!(e.io_mut().actions, [ActionKind::Next, ActionKind::Confirm]);
+        assert_eq!(e.io_mut().clicks, [(0.88, 0.92)]);
+    }
+
+    #[test]
+    fn missing_next_never_clicks_replay_or_blind_fallback_and_recovery_is_bounded() {
+        let mut e = setup("返回");
+        for _ in 0..40 {
+            if tick(&mut e) != LoopOutcome::Continue {
+                break;
+            }
+        }
+        assert!(e.is_halted());
+        assert_eq!(e.io_mut().readbacks, 1);
+        assert_eq!(e.io_mut().actions.len(), 6);
+        assert!(e.io_mut().clicks.is_empty());
+    }
+
+    #[test]
+    #[ignore = "需要本机 133039_dump.png 和 OCR 模型"]
+    fn captured_full_time_133039_avoids_replay() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ocr = crate::vision_client::run_ocr_on_image_path(
+            &root.join("assets/models"),
+            &root.join("dist/captures/20270102/133039_dump.png"),
+        ).unwrap();
+        let snap = OcrSnapshot {
+            width: ocr.width,
+            height: ocr.height,
+            words: ocr.words.into_iter().map(|w| OcrSnapshotWord {
+                text: w.text, x: w.x, y: w.y, w: w.w, h: w.h,
+            }).collect(),
+        };
+        let page = bot_engine::classify(&snap, &Default::default(), Default::default(),
+            bot_engine::ClassifyContext { cn: true, ..Default::default() }, Default::default());
+        assert_eq!(page.screen, Screen::FullTime);
+        for w in snap.words.iter().filter(|w| w.y > 0.8) {
+            eprintln!("底栏 {} {:.3} {:.3}", w.text, w.x, w.y);
+        }
+        // 固定同一张截图模拟输入未生效，只检查候选落点，不推断真实转场。
+        let mut e = setup("");
+        e.io_mut().snapshot = Some(snap);
+        for _ in 0..10 {
+            tick(&mut e);
+        }
+        let io = e.io_mut();
+        eprintln!("按键 {:?}，点击 {:?}", io.actions, io.clicks);
+        assert!(io.actions.starts_with(&[ActionKind::Next, ActionKind::Confirm]));
+        assert!(io.clicks.iter().all(|&(x, y)| x > 0.68 && y > 0.81));
+    }
+
+    #[test]
+    fn payment_evidence_on_result_screen_never_authorizes_an_advance() {
+        let mut e = setup("付款确认");
+        for _ in 0..4 {
+            tick(&mut e);
+        }
+        assert!(e.io_mut().actions.is_empty());
+        assert!(e.io_mut().clicks.is_empty());
     }
 }

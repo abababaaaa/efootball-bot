@@ -2084,6 +2084,7 @@ mod tests {
 
     fn state_ctx<'a>(o: &'a OcrResult, frame: Option<(&'a [u8], u32, u32)>) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: bot_engine::Screen::HasConfirm,
             ocr: o,
             streak: 1,
@@ -2214,6 +2215,7 @@ mod tests {
         let mut st = RewardState::new();
         let mut eff = Vec::new();
         let ctx = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: bot_engine::Screen::CnWeeklyPage,
             ocr: &o,
             streak: 1,

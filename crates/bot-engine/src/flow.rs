@@ -119,6 +119,32 @@ impl FlowPlan {
     pub fn next_action(&self) -> Option<ActionKind> {
         self.steps.first().map(|(_, a, _)| *a)
     }
+
+    /// 完整页面节点序列（含起点与终点；已在目标时为空）。
+    pub fn path_screens(&self) -> Vec<Screen> {
+        let mut out = Vec::with_capacity(self.steps.len() + 1);
+        if let Some((from, _, _)) = self.steps.first() {
+            out.push(*from);
+        }
+        for (_, _, to) in &self.steps {
+            out.push(*to);
+        }
+        out
+    }
+
+    /// 供诊断与日志展示的单行路径说明。
+    pub fn describe(&self) -> String {
+        if self.steps.is_empty() {
+            return "已在目标页面".into();
+        }
+        let chain = self
+            .path_screens()
+            .into_iter()
+            .map(|s| s.label())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        format!("{chain}（{} 步，预计 {}ms）", self.steps.len(), self.total_cost)
+    }
 }
 
 /// 在拓扑图上规划 `from → to` 的最短**安全**路径（Dijkstra，绝不经过 `Destructive` 边）。
@@ -126,6 +152,18 @@ impl FlowPlan {
 /// - `from == to` 返回空路径；
 /// - 不可达返回 `None`（调用方应退回通用决策，而不是瞎按）。
 pub fn plan(from: Screen, to: Screen) -> Option<FlowPlan> {
+    plan_with(from, to, |ed| Some(ed.cost))
+}
+
+/// 支持动态边权与死边避让的安全最短路径搜索。
+///
+/// `edge_cost` 返回 `None` 表示本轮临时禁用该边；任何 `Risk::Destructive` 边都会被
+/// 硬编码忽略，外部代价函数无法解锁消耗型动作。
+pub fn plan_with(
+    from: Screen,
+    to: Screen,
+    edge_cost: impl Fn(&FlowEdge) -> Option<u32>,
+) -> Option<FlowPlan> {
     if from == to {
         return Some(FlowPlan {
             steps: Vec::new(),
@@ -165,8 +203,9 @@ pub fn plan(from: Screen, to: Screen) -> Option<FlowPlan> {
             if ed.risk != Risk::Safe || ed.from != nodes[u] {
                 continue;
             }
+            let Some(cost) = edge_cost(ed) else { continue };
             let Some(v) = idx(ed.to) else { continue };
-            let nd = dist[u].saturating_add(ed.cost);
+            let nd = dist[u].saturating_add(cost.max(1));
             if nd < dist[v] {
                 dist[v] = nd;
                 prev[v] = Some(ei);
@@ -481,5 +520,30 @@ mod tests {
         let u = f.observe(Screen::ItemList, 23_000);
         assert!(u.changed && !u.suppressed);
         assert_eq!(f.position(), Screen::ItemList);
+    }
+
+    #[test]
+    fn dynamic_plan_avoids_penalized_or_blocked_edges_and_never_uses_destructive_ones() {
+        // PaymentConfirmDialog → MatchHub 有两条安全路径：经 GachaPage→MainMenu→MatchHub，或经 ItemList→PointsPage→LeaguePage→MatchHub。
+        let normal = plan(Screen::PaymentConfirmDialog, Screen::MatchHub).unwrap();
+        assert_eq!(normal.steps[0].2, Screen::GachaPage);
+
+        // 当 GachaPage 这条边被临时禁用或大幅加权时，自动改走 ItemList 备选安全路径。
+        let rerouted = plan_with(Screen::PaymentConfirmDialog, Screen::MatchHub, |ed| {
+            if ed.from == Screen::PaymentConfirmDialog && ed.to == Screen::GachaPage {
+                Some(ed.cost + 8_000)
+            } else {
+                Some(ed.cost)
+            }
+        })
+        .unwrap();
+        assert_eq!(rerouted.steps[0].2, Screen::ItemList);
+        assert!(rerouted.steps.iter().all(|(_, a, _)| *a == ActionKind::Back));
+
+        // 即使把全部安全返回边禁用，也绝不会退而求其次选择 Destructive 边。
+        let blocked = plan_with(Screen::PaymentConfirmDialog, Screen::ItemList, |ed| {
+            if ed.action == ActionKind::Back { None } else { Some(1) }
+        });
+        assert!(blocked.is_none());
     }
 }

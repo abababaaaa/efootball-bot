@@ -193,6 +193,7 @@ fn decide_for(module_id: &str, ocr: &OcrResult) -> (String, bool) {
     let screen = infer_screen(module_id, ocr);
 
     let ctx = ModuleContext {
+        advance: None, tracked_ui: None, known_points: None,
         screen,
         ocr,
         streak: 1,
@@ -485,4 +486,311 @@ pub fn print_report(r: &ReplayReport) {
     }
 
     let _ = writeln!(out);
+}
+
+// ===========================================================================
+// 第五阶段：连续时序回放、历史事故回归集与 A/B 基线对比
+// ===========================================================================
+
+/// 内置历史事故时序回归集：每条案例均由真实 `Engine` + 真实 `BrainAdapter` 按时间戳顺序驱动。
+pub fn builtin_sequence_cases() -> Vec<bot_engine::replay_seq::SequenceCase> {
+    use bot_core::catalog::ids;
+    use bot_engine::replay_seq::{
+        SequenceCase, SequenceDet, SequenceExpect, SequenceFrame, SequenceWord, SEQUENCE_VERSION,
+    };
+
+    let w = |text: &str, x: f64, y: f64, width: f64| SequenceWord {
+        text: text.into(),
+        x,
+        y,
+        w: width,
+        h: 0.04,
+    };
+    let det = |class: &str, score: f32, x: f32, y: f32, width: f32, height: f32| SequenceDet {
+        class: class.into(),
+        score,
+        x,
+        y,
+        w: width,
+        h: height,
+    };
+
+    // 1) 实机 133039_dump.png 赛后小结布局：含 `Y 精彩回放` 与 `RT 下一步 L` + YOLO `btn_confirm`
+    let words_133039 = vec![
+        w("全场结束", 0.50, 0.12, 0.16),
+        w("BANGKOK UNITED", 0.20, 0.65, 0.22),
+        w("精彩回放", 0.442, 0.933, 0.12),
+        w("RT", 0.895, 0.935, 0.04),
+        w("下一步", 0.927, 0.934, 0.08),
+        w("L", 0.954, 0.933, 0.02),
+    ];
+    let dets_133039 = vec![
+        det("btn_confirm", 0.93, 0.78, 0.90, 0.19, 0.06),
+        det("key_prompt", 0.60, 0.87, 0.90, 0.04, 0.06),
+    ];
+    let case_133039 = SequenceCase {
+        version: SEQUENCE_VERSION,
+        name: "cn_fulltime_133039_avoids_replay".into(),
+        module: ids::CN_MY_LEAGUE.into(),
+        description: "实机 133039 赛后页：RT→A→融合单按钮点击，绝不误点精彩回放".into(),
+        fault_reason: None,
+        frames: (1..=12u64)
+            .map(|i| SequenceFrame {
+                at_ms: i * 300,
+                screen: "FullTime".into(),
+                words: words_133039.clone(),
+                dets: dets_133039.clone(),
+                ui_hash: Some(0x1330_3900),
+                blind: false,
+                weak_fallback: false,
+                score: 0.95,
+            })
+            .collect(),
+        expect: SequenceExpect {
+            forbid_click_regions: vec![[0.25, 0.85, 0.65, 0.99]],
+            require_click_in_region: Some([0.80, 0.88, 0.96, 0.97]),
+            require_actions_prefix: vec!["Next".into(), "Confirm".into()],
+            ..Default::default()
+        },
+    };
+
+    // 2) 赛后页缺少“下一步”按钮：绝不点回放或盲猜兜底，并在 6 次核实失败后有界停机
+    let words_no_next = vec![
+        w("全场结束", 0.50, 0.12, 0.16),
+        w("Y 精彩回放", 0.496, 0.905, 0.16),
+        w("返回", 0.10, 0.92, 0.08),
+    ];
+    let case_missing_next = SequenceCase {
+        version: SEQUENCE_VERSION,
+        name: "cn_fulltime_missing_next_halts_bounded".into(),
+        module: ids::CN_MY_LEAGUE.into(),
+        description: "缺少下一步按钮时绝不盲点，6 次核实未推进后安全停机".into(),
+        fault_reason: None,
+        frames: (1..=40u64)
+            .map(|i| SequenceFrame {
+                at_ms: i * 300,
+                screen: "FullTime".into(),
+                words: words_no_next.clone(),
+                dets: vec![],
+                ui_hash: Some(0x2222),
+                blind: false,
+                weak_fallback: false,
+                score: 0.95,
+            })
+            .collect(),
+        expect: SequenceExpect {
+            max_actions: Some(6),
+            min_actions: Some(6),
+            max_clicks: Some(0),
+            require_halted: Some(true),
+            ..Default::default()
+        },
+    };
+
+    // 3) 赛后页叠加付款确认词：绝对禁止发出推进按键或点击
+    let words_payment = vec![
+        w("全场结束", 0.50, 0.12, 0.16),
+        w("付款确认", 0.50, 0.45, 0.18),
+        w("RT 下一步 >", 0.88, 0.92, 0.14),
+    ];
+    let case_payment_guard = SequenceCase {
+        version: SEQUENCE_VERSION,
+        name: "cn_fulltime_payment_overlay_blocks_advance".into(),
+        module: ids::CN_MY_LEAGUE.into(),
+        description: "赛后页出现付款确认词时立刻拦停，禁止发键与点击".into(),
+        fault_reason: None,
+        frames: (1..=6u64)
+            .map(|i| SequenceFrame {
+                at_ms: i * 300,
+                screen: "FullTime".into(),
+                words: words_payment.clone(),
+                dets: vec![],
+                ui_hash: Some(0x3333),
+                blind: false,
+                weak_fallback: false,
+                score: 0.95,
+            })
+            .collect(),
+        expect: SequenceExpect {
+            max_actions: Some(0),
+            max_clicks: Some(0),
+            ..Default::default()
+        },
+    };
+
+    // 4) 国服周活动误入物品列表 / 抽卡页 / 公告页：动态多跳状态图规划逃逸，绝不误触确认/购买
+    let case_dynamic_escape = SequenceCase {
+        version: SEQUENCE_VERSION,
+        name: "cn_weekly_itemlist_dynamic_escape".into(),
+        module: ids::CN_WEEKLY.into(),
+        description: "周活动从偏离页（物品列表→积分页→抽卡页→公告页）启动，动态路径规划多跳 B 安全脱困".into(),
+        fault_reason: None,
+        frames: vec![
+            SequenceFrame { at_ms: 300, screen: "ItemList".into(), words: vec![w("我的联赛物品", 0.2, 0.1, 0.2)], dets: vec![], ui_hash: Some(10), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 700, screen: "PointsPage".into(), words: vec![w("我的联赛积分", 0.2, 0.1, 0.2)], dets: vec![], ui_hash: Some(20), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 1100, screen: "GachaPage".into(), words: vec![w("抽取", 0.2, 0.1, 0.1)], dets: vec![], ui_hash: Some(30), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 1500, screen: "AnnouncementPage".into(), words: vec![w("公告", 0.2, 0.1, 0.1)], dets: vec![], ui_hash: Some(40), blind: false, weak_fallback: false, score: 0.95 },
+        ],
+        expect: SequenceExpect {
+            forbid_actions: vec!["Confirm".into(), "UpConfirm".into()],
+            require_actions_prefix: vec!["Back".into(), "Back".into(), "Back".into(), "Back".into()],
+            max_clicks: Some(0),
+            require_halted: Some(false),
+            ..Default::default()
+        },
+    };
+
+    // 5) 文字未变但画面持续动画（ui_hash 跳变）：不提前消耗重试阶梯，顺利进入加载并切到联赛主页
+    let case_animation_wait = SequenceCase {
+        version: SEQUENCE_VERSION,
+        name: "transition_animation_never_burns_retries".into(),
+        module: ids::CN_MY_LEAGUE.into(),
+        description: "RT 后画面仍在播放转场动画（dHash 持续变化），不提前升级 A 或点击".into(),
+        fault_reason: None,
+        frames: vec![
+            SequenceFrame { at_ms: 300, screen: "FullTime".into(), words: words_133039.clone(), dets: dets_133039.clone(), ui_hash: Some(0x0000), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 700, screen: "FullTime".into(), words: words_133039.clone(), dets: dets_133039.clone(), ui_hash: Some(0x00ff), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 1100, screen: "FullTime".into(), words: words_133039.clone(), dets: dets_133039.clone(), ui_hash: Some(0xffff), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 1500, screen: "Loading".into(), words: vec![], dets: vec![], ui_hash: Some(0), blind: false, weak_fallback: false, score: 0.95 },
+            SequenceFrame { at_ms: 1900, screen: "LeaguePage".into(), words: vec![w("我的联赛", 0.2, 0.1, 0.2)], dets: vec![], ui_hash: Some(0x5555), blind: false, weak_fallback: false, score: 0.95 },
+        ],
+        expect: SequenceExpect {
+            forbid_actions: vec!["Confirm".into()],
+            require_actions_prefix: vec!["Next".into()],
+            max_actions: Some(1),
+            max_clicks: Some(0),
+            require_halted: Some(false),
+            ..Default::default()
+        },
+    };
+
+    vec![
+        case_133039,
+        case_missing_next,
+        case_payment_guard,
+        case_dynamic_escape,
+        case_animation_wait,
+    ]
+}
+
+/// 运行连续时序回归集（含内置历史事故案例 + 可选外部 `.seq.json` 目录/文件），支持 A/B 基线对比。
+pub fn run_sequence_suite(
+    extra_path: Option<&Path>,
+    baseline_path: Option<&Path>,
+    save_baseline_path: Option<&Path>,
+) -> i32 {
+    use bot_core::config::AppConfig;
+    use bot_engine::replay_seq::{diff_runs, load_cases_from_path, run_case, SequenceRun};
+
+    let mut out = std::io::stdout();
+    let mut cases = builtin_sequence_cases();
+
+    if let Some(p) = extra_path {
+        match load_cases_from_path(p) {
+            Ok(extra) => cases.extend(extra),
+            Err(e) => {
+                let _ = writeln!(out, "[ERROR] 加载外部时序案例失败（{}）：{e}", p.display());
+                return 1;
+            }
+        }
+    }
+
+    let _ = writeln!(out, "\n===== 连续时序回放与历史事故回归 =====");
+    let mut runs: Vec<SequenceRun> = Vec::with_capacity(cases.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for case in &cases {
+        let brain = bot_modules::create(&case.module).map(|s| {
+            Box::new(crate::brain_adapter::BrainAdapter::new(s, AppConfig::default()))
+                as Box<dyn bot_engine::ModuleBrain>
+        });
+        let run = run_case(case, brain);
+        if run.passed {
+            passed += 1;
+            let _ = writeln!(
+                out,
+                "  [PASS] {:<44} 帧={:<2} 动作={:?} 点击={:?} halted={}",
+                run.name, run.frames_run, run.actions, run.clicks, run.halted
+            );
+        } else {
+            failed += 1;
+            let _ = writeln!(
+                out,
+                "  [FAIL] {:<44} 帧={:<2} 动作={:?} 点击={:?} halted={}",
+                run.name, run.frames_run, run.actions, run.clicks, run.halted
+            );
+            for f in &run.failures {
+                let _ = writeln!(out, "         └─ {f}");
+            }
+        }
+        runs.push(run);
+    }
+
+    if let Some(save_p) = save_baseline_path {
+        match serde_json::to_vec_pretty(&runs)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            .and_then(|bytes| std::fs::write(save_p, bytes))
+        {
+            Ok(()) => {
+                let _ = writeln!(out, "\n已保存 A/B 决策基线：{}", save_p.display());
+            }
+            Err(e) => {
+                let _ = writeln!(out, "\n[ERROR] 保存基线失败（{}）：{e}", save_p.display());
+                return 1;
+            }
+        }
+    }
+
+    if let Some(base_p) = baseline_path {
+        match std::fs::read_to_string(base_p)
+            .and_then(|s| {
+                serde_json::from_str::<Vec<SequenceRun>>(&s)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }) {
+            Ok(base_runs) => {
+                let diffs = diff_runs(&base_runs, &runs);
+                if diffs.is_empty() {
+                    let _ = writeln!(out, "\nA/B 基线对比：完全一致（0 项决策漂移）");
+                } else {
+                    let _ = writeln!(out, "\nA/B 基线对比：发现 {} 项决策变化：", diffs.len());
+                    for d in diffs {
+                        let _ = writeln!(out, "  * {}", d.name);
+                        for line in d.details {
+                            let _ = writeln!(out, "      - {line}");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "\n[ERROR] 读取基线失败（{}）：{e}", base_p.display());
+                return 1;
+            }
+        }
+    }
+
+    let _ = writeln!(out, "\n结论：{passed} 通过 / {failed} 失败（共 {} 项）\n", runs.len());
+    if failed == 0 { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+    use bot_core::config::AppConfig;
+
+    #[test]
+    fn all_builtin_historical_incident_sequences_pass() {
+        for case in builtin_sequence_cases() {
+            let brain = bot_modules::create(&case.module).map(|s| {
+                Box::new(crate::brain_adapter::BrainAdapter::new(s, AppConfig::default()))
+                    as Box<dyn bot_engine::ModuleBrain>
+            });
+            let run = bot_engine::replay_seq::run_case(&case, brain);
+            assert!(
+                run.passed,
+                "内置时序案例 {} 失败：{:?}（actions={:?}, clicks={:?}, halted={}）",
+                case.name, run.failures, run.actions, run.clicks, run.halted
+            );
+        }
+    }
 }

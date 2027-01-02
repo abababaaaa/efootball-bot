@@ -2223,6 +2223,7 @@ mod tests {
 
     fn ctx<'a>(o: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr: o,
             streak: 1,
@@ -2310,6 +2311,7 @@ mod tests {
         let mut frame_coach = make_frame(w, h, [20, 20, 20, 255]);
         draw_border(&mut frame_coach, w, h, 0.655, 0.945, 0.545, 0.880, [245, 245, 245, 255]);
         let c_coach = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             frame: Some((&frame_coach, w, h)),
             ..ctx(&o, Screen::MainMenu)
         };
@@ -2320,6 +2322,7 @@ mod tests {
         let mut frame_normal = make_frame(w, h, [20, 20, 20, 255]);
         draw_border(&mut frame_normal, w, h, 0.655, 0.945, 0.175, 0.515, [245, 245, 245, 255]);
         let c_normal = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             frame: Some((&frame_normal, w, h)),
             ..ctx(&o, Screen::MainMenu)
         };
@@ -2350,6 +2353,7 @@ mod tests {
 
         // 直接跳过 X 排序，检测到第 1 行高亮而目标为第 2 行 → 单步 Down
         let c0 = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             frame: Some((&frame_row0, w, h)),
             ..ctx(&list_zero, Screen::MainMenu)
         };
@@ -2359,6 +2363,7 @@ mod tests {
         let mut frame_row1 = make_frame(w, h, [24, 24, 24, 255]);
         fill_rect(&mut frame_row1, w, h, 0.14, 0.87, 0.36, 0.51, [248, 248, 248, 255]);
         let c1 = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             frame: Some((&frame_row1, w, h)),
             ..ctx(&list_zero, Screen::MainMenu)
         };
@@ -2625,6 +2630,7 @@ mod tests {
         let mut cfg = ModuleConfig::default();
         cfg.stop_after_matches = 1;
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,

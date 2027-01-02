@@ -580,6 +580,7 @@ mod tests {
 
     fn ctx<'a>(ocr: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak: 1,

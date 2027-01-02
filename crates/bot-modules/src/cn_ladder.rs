@@ -1098,6 +1098,7 @@ mod tests {
         cfg: crate::ModuleConfig,
     ) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak: 0,
@@ -1154,6 +1155,7 @@ mod tests {
         streak: u32,
     ) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak,

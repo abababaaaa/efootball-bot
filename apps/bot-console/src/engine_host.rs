@@ -387,6 +387,7 @@ impl LocalEngine {
 
                 let mut engine = Engine::new(boxed, engine_cfg);
                 engine.trace = trace;
+                engine.load_history(io.data_dir.join("action-history.json"));
 
                 // 后台停靠：把游戏窗口移出屏幕（挂机时窗口不该占着别人的屏幕）。
                 //
@@ -826,6 +827,10 @@ impl LocalEngine {
                 // 3) 再停靠还原游戏窗口透明穿透属性（绝不与活跃 WGC 并发改 HWND 样式）；
                 // 4) 再恢复物理手柄（绝不与 ViGEm 拔出并发制造 PnP 风暴）；
                 // 5) 最后恢复游戏音频会话静音。
+                engine.save_history();
+                if engine.last_stop_abnormal() {
+                    let _ = engine.export_incident(&data_dir_for_cleanup.join("incidents"), None);
+                }
                 drop(engine);
                 thread::sleep(Duration::from_millis(80));
 

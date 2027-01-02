@@ -8334,6 +8334,7 @@ const CONSOLE_MODES: &[&str] = &[
     "--perf",
     "--perf-offline",
     "--replay",
+    "--replay-seq",
     "--paths",
     "--make-delta",
     "--apply-delta",
@@ -8494,6 +8495,48 @@ fn main() {
         } else {
             1
         });
+    }
+
+    // `--replay-seq [path] [--baseline <json>] [--save-baseline <json>]`：
+    // 连续时序回放、历史事故回归与跨版本 A/B 决策对比。
+    if std::env::args().any(|a| a == "--replay-seq") {
+        let rest: Vec<String> = std::env::args()
+            .skip_while(|a| a != "--replay-seq")
+            .skip(1)
+            .collect();
+        let mut extra: Option<std::path::PathBuf> = None;
+        let mut baseline: Option<std::path::PathBuf> = None;
+        let mut save_baseline: Option<std::path::PathBuf> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--baseline" => {
+                    if let Some(p) = rest.get(i + 1) {
+                        baseline = Some(std::path::PathBuf::from(p));
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--save-baseline" => {
+                    if let Some(p) = rest.get(i + 1) {
+                        save_baseline = Some(std::path::PathBuf::from(p));
+                        i += 2;
+                        continue;
+                    }
+                }
+                arg if !arg.starts_with("--") && extra.is_none() => {
+                    extra = Some(std::path::PathBuf::from(arg));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let code = replay::run_sequence_suite(
+            extra.as_deref(),
+            baseline.as_deref(),
+            save_baseline.as_deref(),
+        );
+        std::process::exit(code);
     }
 
     // `--selftest-all`：从清单派生的全模块自检（不用记列表）。

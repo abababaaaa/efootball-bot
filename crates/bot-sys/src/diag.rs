@@ -474,6 +474,105 @@ fn redact(value: &mut serde_json::Value) {
     }
 }
 
+const MAX_INCIDENT_SEQ_BYTES: u64 = 512 * 1024;
+const MAX_INCIDENT_SEQ_COUNT: usize = 3;
+
+fn is_safe_seq_filename(name: &str) -> bool {
+    if name.len() <= ".seq.json".len() || !name.to_ascii_lowercase().ends_with(".seq.json") {
+        return false;
+    }
+    if name.contains(['/', '\\', ':', '\0']) || name.contains("..") {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn copy_incident_seqs(data: &Path, dest: &Path, index: &mut String, warnings: &mut Vec<String>) {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    let src = data.join("incidents");
+    if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir() && !linked(&m)) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&src) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || linked(&meta) || meta.len() == 0 || meta.len() > MAX_INCIDENT_SEQ_BYTES {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_seq_filename(name) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        files.push((modified, name.to_owned(), path));
+    }
+    if files.is_empty() {
+        return;
+    }
+    files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    files.truncate(MAX_INCIDENT_SEQ_COUNT);
+    let out_dir = dest.join("incidents");
+    for (_, name, path) in files {
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_INCIDENT_SEQ_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.is_empty()
+            || bytes.len() as u64 > MAX_INCIDENT_SEQ_BYTES
+        {
+            continue;
+        }
+        if let Err(e) = std::fs::create_dir_all(&out_dir)
+            .and_then(|_| std::fs::write(out_dir.join(&name), &bytes))
+        {
+            warnings.push(format!("时序事故现场 {name} 写入失败：{e}"));
+            continue;
+        }
+        let fault_reason = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                v.get("fault_reason").and_then(|r| r.as_str()).map(|s| {
+                    s.chars()
+                        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                        .collect::<String>()
+                })
+            })
+            .filter(|s| !s.is_empty());
+        match fault_reason {
+            Some(reason) => {
+                let _ = writeln!(
+                    index,
+                    "时序事故现场 incidents/{name} ({} bytes, fault_reason={reason})",
+                    bytes.len()
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    index,
+                    "时序事故现场 incidents/{name} ({} bytes)",
+                    bytes.len()
+                );
+            }
+        }
+    }
+}
+
 fn snapshot_files(
     exe: &Path,
     data: &Path,
@@ -579,6 +678,7 @@ fn snapshot_files(
             );
         }
     }
+    copy_incident_seqs(data, dest, &mut index, warnings);
     if !images {
         index.push_str("未勾选截图\n");
         return index;
@@ -997,6 +1097,89 @@ mod tests {
         assert_eq!(n2, 16);
         assert!(!trunc2);
         assert_eq!(std::fs::read(&dst).unwrap(), b"0123456789abcdef");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_copies_latest_incident_seqs_without_images() {
+        let root = std::env::temp_dir().join(format!("diagseq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs = root.join("logs");
+        let data = root.join("data");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(logs.join("app.log"), b"ok").unwrap();
+
+        // 缺少 incidents 目录时静默跳过
+        let empty_dst = root.join("empty");
+        let mut warnings = vec![];
+        let empty_idx = snapshot_files(
+            &root,
+            &data,
+            &logs,
+            &empty_dst,
+            false,
+            TraceBundle::default(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert!(!empty_dst.join("incidents").exists());
+        assert!(!empty_idx.contains("时序事故现场"));
+
+        let incidents = data.join("incidents");
+        std::fs::create_dir_all(&incidents).unwrap();
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write_timed = |name: &str, body: &[u8], offset_secs: u64| {
+            let path = incidents.join(name);
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(body).unwrap();
+            f.set_modified(base + Duration::from_secs(offset_secs)).unwrap();
+        };
+
+        let s4 = br#"{"fault_reason":"stuck_timeout\nretry","frames":[]}"#;
+        let s3 = br#"{"frames":[]}"#;
+        let s2 = br#"not-json"#;
+        let s1 = br#"{"fault_reason":"too_old"}"#;
+        let oversized = vec![b'x'; MAX_INCIDENT_SEQ_BYTES as usize + 1];
+
+        write_timed("1_old.seq.json", s1, 10);
+        write_timed("2_mid1.seq.json", s2, 20);
+        write_timed("3_mid2.seq.json", s3, 30);
+        write_timed("4_new.seq.json", s4, 40);
+        write_timed("5_oversized.seq.json", &oversized, 50);
+        write_timed("6_ignore.json", br#"{"frames":[]}"#, 60);
+        write_timed("7_notes.txt", b"ignored", 70);
+        write_timed(".seq.json", br#"{"frames":[]}"#, 80);
+
+        let dst = root.join("report");
+        let mut warnings = vec![];
+        let index = snapshot_files(
+            &root,
+            &data,
+            &logs,
+            &dst,
+            false,
+            TraceBundle::default(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert!(index.contains("未勾选截图"));
+        for (name, expected) in [
+            ("4_new.seq.json", s4.as_slice()),
+            ("3_mid2.seq.json", s3.as_slice()),
+            ("2_mid1.seq.json", s2.as_slice()),
+        ] {
+            let copied = dst.join("incidents").join(name);
+            assert!(copied.exists(), "应复制 {name}");
+            assert_eq!(std::fs::read(&copied).unwrap(), expected);
+            assert!(index.contains(&format!("时序事故现场 incidents/{name} ({} bytes", expected.len())));
+        }
+        assert!(index.contains("fault_reason=stuck_timeout retry"));
+        for skipped in ["1_old.seq.json", "5_oversized.seq.json", "6_ignore.json", "7_notes.txt", ".seq.json"] {
+            assert!(!dst.join("incidents").join(skipped).exists(), "不应复制 {skipped}");
+            assert!(!index.contains(&format!("incidents/{skipped}")), "index 不应包含 {skipped}");
+        }
+        assert_eq!(index.matches("时序事故现场 ").count(), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

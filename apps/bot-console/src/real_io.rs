@@ -184,7 +184,7 @@ pub struct RealIo {
     last_submit_dhash: Option<u64>,
     submitted_ui: Option<LocalUi>,
     unchanged_since_submit: bool,
-    navigation_needs_frame: bool,
+    release_qpc: Option<i64>,
     /// 刚按过键 / 点过鼠标：下一拍必须立刻重读（动作后闭环验证）。
     force_ocr: bool,
     /// 上一发 OCR 用的语义 ROI；ROI 读到 0 词时下一发自动回退全图。
@@ -192,8 +192,6 @@ pub struct RealIo {
     roi_force_full: bool,
     /// 动作后闭环监听：`(动作时刻 dHash, 动作时刻 ms, 上次轮询 dHash)`。
     action_watch: Option<(u64, u64, Option<u64>)>,
-    /// 闭环监听预取过一帧（`observe` 应当把它当作新帧，而不是「抓帧超时」）。
-    peeked_new: bool,
     /// `observe` 抓帧超时（毫秒）：默认 200；闭环监听预取时临时置 0（非阻塞）。
     grab_timeout_ms: u32,
     /// 当前帧是否存在居中灰白/半透明圆角弹窗大框。
@@ -463,12 +461,11 @@ impl RealIo {
             last_submit_dhash: None,
             submitted_ui: None,
             unchanged_since_submit: false,
-            navigation_needs_frame: false,
+            release_qpc: None,
             force_ocr: true,
             last_roi: crate::ort_ocr::OcrRoi::Full,
             roi_force_full: false,
             action_watch: None,
-            peeked_new: false,
             grab_timeout_ms: 200,
             last_center_dialog_panel: false,
             last_top_right_skip_capsule: false,
@@ -858,13 +855,14 @@ impl RealIo {
     /// 为什么不能用 `drain_ocr()` 的现成结果：那是按键**之前**发出去那一发，
     /// 拿它比较「按了有没有反应」等于永远比同一帧 —— 判死就是必然结果。
     fn force_ocr_signature(&mut self) -> Option<String> {
-        if let Ok(Some(frame)) = self.capturer.next_frame(200) {
-            if let Some(vision) = self.vision.as_mut() {
-                let _ = vision.upload_frame(&frame.bgra, frame.w, frame.h);
-            }
-        }
+        let (_, _, _, fresh) = self.grab_and_probe().ok()?;
+        if !fresh { return None; }
+        let frame = self.last_frame.as_ref()?;
         let vision = self.vision.as_mut()?;
+        vision.upload_frame(&frame.bgra, frame.w, frame.h)?;
         let words = vision.ocr();
+        // 活性探测走独立同步请求，不能替代下一次 observe 的复核。
+        self.ocr_check_min_seq = vision.last_ocr_seq().saturating_add(1);
         // 即使返回 0 词也必须更新 `last_ocr`：按键后从文字弹窗切到空白加载/球场画面时，
         // 词表变空正是「按键已生效、画面已推进」的直接证据。
         self.last_ocr = crate::vision_client::to_snapshot(&words);
@@ -873,20 +871,8 @@ impl RealIo {
 
     /// 发过键/点击后调用：下一拍必须重读，并开始监听「目标 UI 区域变化并稳定」。
     fn arm_action_watch(&mut self) {
-        self.force_ocr = true;
-        // 国际服比赛中（无弹窗暗遮罩/居中弹窗面板时），发 A 跳过过场或保活点击不应锁死下一拍输入：
-        // 后台仍会立刻重跑全图 OCR，但避免反复打出「等待当前画面识别，暂停输入」导致连续卡顿。
-        let in_live_intl_match = !self.is_cn
-            && self.last_screen == Screen::InMatch
-            && !self.last_center_dialog_panel
-            && self.last_probe.mask_dark_ratio < 0.45;
-        if !in_live_intl_match {
-            self.pending_ocr_check = self.vision.is_some();
-            if let Some(v) = self.vision.as_ref() {
-                self.ocr_check_min_seq = v.last_ocr_seq().saturating_add(1);
-            }
-        }
         let now = self.now_ms();
+        self.refresh_navigation();
         self.action_watch = Some((self.last_dhash, now, None));
     }
 
@@ -915,6 +901,16 @@ impl RealIo {
             .capturer
             .next_frame(self.grab_timeout_ms)
             .map_err(|e| anyhow::anyhow!("抓帧失败：{e}"))?;
+        let received_ms = self.now_ms();
+        let stamp = match &self.capturer {
+            Capturer::Wgc(c) => Some(c.last_frame_time.Duration),
+            Capturer::Gdi(_) => None,
+        };
+        let frame = frame.filter(|_| self.capturer.last_gdi_error().is_none()
+            && after_release(&mut self.release_qpc, stamp));
+        let captured_ms = stamp.filter(|&t| t > 0 && frame.is_some()).map_or(received_ms, |t| {
+            received_ms.saturating_sub((qpc_100ns() - t).max(0) as u64 / 10_000)
+        });
         self.last_timing.frame_ms = t_frame.elapsed().as_secs_f64() * 1000.0;
 
         // 出帧成功即记「这个后端在本机可用」：下次启动直连，不再撞完整探测链。
@@ -972,7 +968,8 @@ impl RealIo {
         }
 
         let Some(f) = frame else {
-            // 超时（画面没变化）：不清空上一帧探针与分类，交由 `observe()` 先收割在飞的异步 OCR/YOLO。
+            // 缺帧交给 CaptureWatch，避免沿用上一拍的黑屏状态。
+            self.last_was_black = false;
             return Ok((
                 None,
                 "抓帧超时（画面无变化）".into(),
@@ -982,6 +979,7 @@ impl RealIo {
         };
 
         // 全黑帧：窗口被遮挡 / 最小化 / 独占全屏 / **游戏自己的加载页**。连续两次就报出来。
+        self.cached_probe = None;
         if bot_capture::mostly_black(&f) {
             self.black_streak = self.black_streak.saturating_add(1);
             self.last_was_black = true;
@@ -1022,7 +1020,7 @@ impl RealIo {
             bgra: f.bgra,
             w: f.w,
             h: f.h,
-            at_ms: self.now_ms(),
+            at_ms: captured_ms,
         });
 
         Ok((Some(probe_input), evidence, fp, true))
@@ -1081,6 +1079,44 @@ fn format_probe_evidence(p: &bot_engine::classify::ProbeInput) -> String {
         p.mask_dark_ratio,
         if p.mostly_light { 1 } else { 0 }
     )
+}
+
+// WGC SystemRelativeTime 与 QPC 同源，单位 100 ns。仅帧龄换算到 started 的毫秒域。
+fn qpc_100ns() -> i64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+        fn QueryPerformanceCounter(value: *mut i64) -> i32;
+    }
+    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let hz = *FREQ.get_or_init(|| {
+        let mut hz = 0;
+        unsafe { QueryPerformanceFrequency(&mut hz) };
+        hz
+    });
+    let mut ticks = 0;
+    unsafe { QueryPerformanceCounter(&mut ticks) };
+    if hz <= 0 { return 0; }
+    (ticks as i128 * 10_000_000 / hz as i128) as i64
+}
+
+// GDI 同步抓取。WGC 时间缺失时丢弃首次排空帧池的结果，下一次再取。
+fn after_release(fence: &mut Option<i64>, stamp: Option<i64>) -> bool {
+    let Some(at) = *fence else { return true; };
+    if let Some(t) = stamp {
+        if t <= 0 || at <= 0 {
+            *fence = None;
+            return false;
+        }
+        if t <= at { return false; }
+    }
+    *fence = None;
+    true
+}
+
+// 等待中的请求只由 VisionClient 的 can_submit_ocr 放行重试（含超时替换）。
+fn should_submit_ocr(ready: bool, received: bool, pending: bool, due: bool) -> bool {
+    ready && !received && (pending || due)
 }
 
 /// 无帧和静态菜单分开处理。仅比赛中的长时间逐像素重复需要复核。
@@ -1276,12 +1312,12 @@ impl EngineIo for RealIo {
     fn refresh_navigation(&mut self) {
         self.unchanged_since_submit = false;
         self.cached_probe = None;
-        self.peeked_new = false;
-        self.navigation_needs_frame = true;
+        self.release_qpc = Some(qpc_100ns());
+        self.last_ocr = Default::default();
         if let Some(v) = self.vision.as_mut() {
             v.invalidate_detections();
         }
-        self.pending_ocr_check = self.vision.is_some();
+        self.pending_ocr_check = self.vision.as_ref().is_some_and(|v| v.is_ready());
         self.last_dets = Default::default();
         self.last_det_boxes.clear();
         self.last_det_total = 0;
@@ -1298,7 +1334,6 @@ impl EngineIo for RealIo {
         } else {
             self.grab_and_probe()?
         };
-        let got_new = std::mem::take(&mut self.peeked_new) || got_new;
 
         if self.last_was_black {
             self.match_motion = Default::default();
@@ -1325,20 +1360,19 @@ impl EngineIo for RealIo {
             });
         }
 
-        const STALE_LIMIT: u32 = 8;
 
         let is_same = fp == self.last_fingerprint;
         let now = self.now_ms();
         let (wait_frame, rebuild) = self.capture_watch.check(now, got_new, is_same, self.last_screen == Screen::InMatch);
         if wait_frame {
             if got_new { self.run_telemetry(self.last_screen, true); }
-            self.force_ocr = true;
-            self.roi_force_full = true;
+
             if rebuild {
                 let backend = self.capturer.backend_name();
                 match Capturer::new_with_warp(backend, self.active_hwnd, self.force_warp) {
                     Ok(cap) => {
                         self.capturer = cap;
+                        self.refresh_navigation();
                         self.last_frame = None;
                         self.last_dets = Default::default();
                         self.last_det_boxes.clear();
@@ -1355,23 +1389,12 @@ impl EngineIo for RealIo {
         }
         self.last_fingerprint = fp;
 
-        // 复核必须看到请求之后的新帧，不能重新识别抓图超时留下的旧像素。
-        if self.navigation_needs_frame {
-            if !got_new {
-                return Ok(Observation { screen: Screen::Unknown, hold: Some("等待当前画面识别"),
-                    evidence: probe_note, ..Default::default() });
-            }
-            self.navigation_needs_frame = false;
-        }
-
         if is_same {
             self.stale_streak = self.stale_streak.saturating_add(1);
         } else {
             self.stale_streak = 0;
         }
 
-        if self.stale_streak == STALE_LIMIT { self.force_ocr = true; }
-        let sample_due = got_new || self.stale_streak % 3 == 0;
 
         // 先收割上一发在飞的异步 OCR + YOLO（即使本帧像素未变，上一帧刚提交的推理结果
         // 也往往在本拍到达 —— 必须先收割再判是否复用旧分类，否则静态菜单首帧结果会被吞掉）。
@@ -1468,22 +1491,28 @@ impl EngineIo for RealIo {
             let keepalive = self.last_vision_submit_ms
                 .map_or(true, |t| now_det.saturating_sub(t) >= refresh_ms);
             let gate_open = ui_changed || keepalive;
-            // 国际服比赛中 3D 镜头每帧都在动，`ui_changed` 常年为真；只要当前未出现弹窗暗遮罩或居中弹窗，
-            // 不因 3D 画面变动置 `pending_ocr_check = true` 阻塞输入，允许像素快通道零等待跳过过场。
-            let suppress_match_hold = !self.is_cn
-                && self.last_screen == Screen::InMatch
-                && !self.last_center_dialog_panel
-                && self.last_probe.mask_dark_ratio < 0.45;
+            // 仅稳态球场免等待，出现遮罩、弹窗等候选时恢复菜单守卫。
+            let suppress_match_hold = in_steady_match;
+            let ready = vision.is_ready();
+            if !ready || suppress_match_hold {
+                self.pending_ocr_check = false;
+            }
             // 本拍若已收割到新鲜 OCR 结果（fresh_ocr_ready），优先用该结果完成本拍 classify_frame
             // （让 `last_screen` 及时更新，避免动态画面下每拍重新置 pending_ocr_check 形成 45 秒活锁）。
-            if !fresh_ocr_ready && (self.force_ocr || (sample_due && (match_ui_event || (vision_due && gate_open)))) {
+            if should_submit_ocr(ready, fresh_ocr_ready, self.pending_ocr_check,
+                self.force_ocr || match_ui_event || (vision_due && gate_open))
+            {
                 let was_forced = self.force_ocr;
                 if (was_forced || ui_changed) && !suppress_match_hold {
                     self.pending_ocr_check = true;
                 }
                 // 仅在无在途请求或已达 15s 替换宽限时才提交；
                 // 在途 Busy 期间不因动态画面 ui_changed 覆写 `force_ocr = true`。
-                if vision.can_submit_ocr() {
+                // can_submit_ocr 内部也会收包。若刚收到当前代次结果，留给下拍收割，
+                // 避免 submit_ocr_roi 清空 ready_ocr 并重复提交同一画面。
+                let current_in_flight = vision.has_pending_ocr()
+                    && vision.last_ocr_seq() >= self.ocr_check_min_seq;
+                if vision.can_submit_ocr() && (!current_in_flight || vision.has_pending_ocr()) {
                     // 语义 ROI：只在「同一个弹窗/推进键反复确认」时裁剪；换页（UI 变）一律全图。
                     // 国际服比赛内不做 BottomRightAdvance 裁剪，避免漏看屏幕中央弹窗与顶部终场字样，
                     // 也避免 ROI 读空后再二次回退全图的双倍延迟。
@@ -1517,7 +1546,7 @@ impl EngineIo for RealIo {
                             self.ocr_check_min_seq = self.ocr_check_min_seq.max(request);
                         }
                         let result = if (was_forced || ui_changed || match_ui_event || self.last_screen == Screen::InMatch)
-                            && (!in_steady_match || !suppress_match_hold)
+                            && !suppress_match_hold
                         {
                             vision.wait_ocr_full_seq(request, 300)
                         } else {
@@ -1629,6 +1658,7 @@ impl EngineIo for RealIo {
                     words: self.last_ocr.words.len(), dets: self.last_det_total, blind: false,
                     hold: Some("比赛候选复核"),
                     frame_seq: self.frame_seq,
+                    ui_hash: Some(self.last_dhash),
                     weak_fallback: false,
                     key_match_hint: false,
                 });
@@ -1674,6 +1704,7 @@ impl EngineIo for RealIo {
             hold: None,
             blind: self.last_was_black,
             frame_seq: self.frame_seq,
+            ui_hash: Some(self.last_dhash),
             weak_fallback,
             key_match_hint,
         })
@@ -1681,13 +1712,13 @@ impl EngineIo for RealIo {
 
     fn tap(&mut self, action: ActionKind, hold_ms: u32) -> anyhow::Result<()> {
         // 动作后闭环：下一拍无条件重读（不受 dHash 静帧门控约束）。
-        self.arm_action_watch();
         // 右摇杆拨动走单独通道：它不是「按键」，`Button` 里表达不出来
         // （左摇杆那一枚 `LeftStick` 是「推到底跑动」，语义不同）。
         if let Some(dir) = flick_dir_of(action) {
             if let Err(e) = self.pad.flick_right_stick(dir, hold_ms.max(1)) {
                 return Err(anyhow::anyhow!("{e}"));
             }
+            self.arm_action_watch();
             return Ok(());
         }
         let button = match action {
@@ -1775,6 +1806,7 @@ impl EngineIo for RealIo {
         self.pad
             .tap(button, actual)
             .map_err(|e| anyhow::anyhow!("发手柄失败：{e}"))?;
+        self.arm_action_watch();
         let gap = if self.tap_gap_ms == 0 {
             0
         } else {
@@ -1800,7 +1832,6 @@ impl EngineIo for RealIo {
     /// 这是照正式版 `BackgroundMouse` 定的默认路径；只有模块判定「后台连点
     /// 多轮都没推进」时才升级成前台真鼠标。
     fn click_norm(&mut self, x: f64, y: f64, hold_ms: u32) -> anyhow::Result<()> {
-        self.arm_action_watch();
         self.click_norm_mode(x, y, hold_ms, false)
     }
 
@@ -1812,7 +1843,6 @@ impl EngineIo for RealIo {
         hold_ms: u32,
         foreground: bool,
     ) -> anyhow::Result<()> {
-        self.arm_action_watch();
         let Some(mouse) = self.mouse.as_mut() else {
             anyhow::bail!("没有游戏窗口句柄，无法点击（演练模式只支持手柄动作）");
         };
@@ -1833,6 +1863,7 @@ impl EngineIo for RealIo {
         mouse
             .click_norm_with(x, y, hold, mode)
             .map_err(|e| anyhow::anyhow!("发鼠标失败：{e}"))?;
+        self.arm_action_watch();
 
         // 不逐次打点：正式版 `BackgroundMouse.ClickAsync` 也是零日志。
         // 「点了哪儿」由模块的决策行说明（`国服天梯：点「下一步」(0.870,0.920)…`），
@@ -1841,26 +1872,26 @@ impl EngineIo for RealIo {
     }
 
     fn key_press(&mut self, vk: i32, hold_ms: u32) -> anyhow::Result<()> {
-        self.arm_action_watch();
         let Some(kb) = self.keyboard.as_ref() else {
             anyhow::bail!("没有游戏窗口句柄，无法发后台键盘（演练模式只支持手柄动作）");
         };
         let hold = if hold_ms == 0 { KEY_HOLD_MS } else { hold_ms };
         kb.tap(vk, hold)
             .map_err(|e| anyhow::anyhow!("发后台键盘失败：{e}"))?;
+        self.arm_action_watch();
 
         // 同上：不逐次打点，模块层已经记了「按了什么键、为什么」。
         Ok(())
     }
 
     fn scroll_norm(&mut self, x: f64, y: f64, delta: i32) -> anyhow::Result<()> {
-        self.arm_action_watch();
         let Some(mouse) = self.mouse.as_mut() else {
             anyhow::bail!("没有游戏窗口句柄，无法发滚轮（演练模式只支持手柄动作）");
         };
         mouse
             .scroll_norm(x, y, delta)
             .map_err(|e| anyhow::anyhow!("发鼠标滚轮失败：{e}"))?;
+        self.arm_action_watch();
         Ok(())
     }
 
@@ -1883,6 +1914,7 @@ impl EngineIo for RealIo {
     /// 用 `take()` 而不是 `clone()`：帧是几 MB 的像素，每秒几十次复制会吃掉 CPU。
     /// 取走之后等下一帧 `observe` 再填，右栏最多显示「上一帧」——视觉上无差别。
     fn preview_frame(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        self.cached_probe = None;
         let f = self.last_frame.take()?;
         Some((f.bgra, f.w, f.h))
     }
@@ -2037,11 +2069,10 @@ impl EngineIo for RealIo {
         self.grab_timeout_ms = 0;
         let r = self.grab_and_probe();
         self.grab_timeout_ms = saved;
-        let got_new = matches!(r, Ok((_, _, _, true))) && !self.last_was_black;
-        if !got_new {
+        let Ok(res @ (_, _, _, true)) = r else {
             return Some(false);
-        }
-        self.peeked_new = true;
+        };
+        self.cached_probe = Some(res);
         let cur = self.last_dhash;
         let changed = bot_vision::dhash_distance(cur, base) > bot_vision::UI_DHASH_STILL_MAX_DIST;
         let stable = prev.is_some_and(|p| {
@@ -2128,6 +2159,7 @@ impl EngineIo for RealIo {
                     self.log("Warn", &format!("输入活性探测：发 {} 失败：{e}", button.label()));
                     return Some(false);
                 }
+                self.arm_action_watch();
                 std::thread::sleep(std::time::Duration::from_millis(
                     bot_engine::liveness::PROBE_STEP_DELAY_MS,
                 ));
@@ -2399,7 +2431,7 @@ impl RealIo {
         let Some(throttle_s) = self.suspicious_throttle_s else {
             return;
         };
-        // 判定可疑的四条依据，全部是「这一拍它可能看错了」的信号。
+        // 判定可疑的四条基础依据 + 融合困难样本主动挖掘（模型不确定/漏检/歧义分歧）。
         let reason: Option<&'static str> = if screen == bot_engine::decide::Screen::Unknown {
             Some("unknown_screen")
         } else if stale {
@@ -2409,7 +2441,20 @@ impl RealIo {
         } else if self.stale_streak >= 8 {
             Some("stuck")
         } else {
-            None
+            let words: Vec<bot_engine::ui_fusion::UiWord<'_>> = self
+                .last_ocr
+                .words
+                .iter()
+                .map(|w| bot_engine::ui_fusion::UiWord {
+                    text: &w.text,
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                })
+                .collect();
+            let scene = bot_engine::ui_fusion::UiScene::from_words(&words, &self.last_det_boxes);
+            scene.hard_example_reason(&words, screen)
         };
         let Some(reason) = reason else { return };
         let gap = (throttle_s.max(1) as u64) * 1000;
@@ -2721,6 +2766,7 @@ mod tests {
             (&home, Screen::LeaguePage),
         ] {
             let ctx = ModuleContext {
+                advance: None, tracked_ui: None, known_points: None,
                 screen, ocr, streak: 1, matches_done: 0, key_matches: 0,
                 frame: None, dets: &[], config: Default::default(),
             };
@@ -2765,6 +2811,7 @@ mod tests {
         assert_eq!(screen, Screen::PaymentConfirmDialog);
         assert_eq!(navigation::route(ids::INTL_STUD_BUY, screen, false, true), navigation::Route::Scenario);
         let ctx = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen, ocr: &ocr, streak: 1, matches_done: 0, key_matches: 0,
             frame: Some((&pixels, w, h)), dets: &[],
             config: ModuleConfig { stud_buy_outfield: 1, ..Default::default() },
@@ -2825,6 +2872,29 @@ mod tests {
         check_weekly_home("EBOT_SHOP_PNG", HomeShop);
         check_weekly_home("EBOT_SIGN_PNG", HomeSigning);
         check_weekly_home("EBOT_CLUB_PNG", HomeClub);
+    }
+
+    #[test]
+    fn release_requires_later_wgc_or_synchronous_gdi() {
+        let mut fence = Some(100);
+        assert!(!super::after_release(&mut fence, Some(99)));
+        assert!(!super::after_release(&mut fence, Some(100)));
+        assert!(super::after_release(&mut fence, Some(101)));
+        assert_eq!(fence, None);
+        assert!(super::after_release(&mut Some(120), None));
+        let mut missing = Some(120);
+        assert!(!super::after_release(&mut missing, Some(0)));
+        assert!(super::after_release(&mut missing, Some(0)));
+    }
+
+    #[test]
+    fn ocr_retry_does_not_resubmit_a_completed_request() {
+        use super::should_submit_ocr;
+        assert!(!should_submit_ocr(false, false, true, true));
+        assert!(!should_submit_ocr(true, true, true, true));
+        assert!(!should_submit_ocr(true, false, false, false));
+        assert!(should_submit_ocr(true, false, true, false));
+        assert!(should_submit_ocr(true, false, false, true));
     }
 
     #[test]
@@ -3014,6 +3084,7 @@ mod tests {
         assert!(matches!(bot_engine::navigation::route(bot_core::catalog::ids::CN_WEEKLY,
             screen, false, true), bot_engine::navigation::Route::Scenario));
         let ctx = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen, ocr: &ocr, streak: 1,
             matches_done: 0, key_matches: 0, frame: Some((&pixels, w, h)),
             dets: &[], config: Default::default(),
@@ -3059,7 +3130,7 @@ mod tests {
                 Default::default(), bot_engine::ClassifyContext { cn: true, ..Default::default() },
                 &super::ProbeThresholds::default());
             let frame = Some((&pixels[..], w, h));
-            let ctx = ModuleContext { screen, ocr: &ocr, streak: 1, matches_done: 0,
+            let ctx = ModuleContext { advance: None, tracked_ui: None, known_points: None, screen, ocr: &ocr, streak: 1, matches_done: 0,
                 key_matches: 0, frame, dets: &[], config: Default::default() };
             let cw = brain::classify_with_frame(&ocr, frame);
             let cards = brain::scan_challenge_cards(&ocr, frame);

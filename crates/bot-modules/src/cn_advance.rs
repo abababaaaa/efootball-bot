@@ -434,6 +434,47 @@ pub fn advance(
     advance_at(ctx, ctx.streak.max(1), what, fallback, words, effects)
 }
 
+// 动态候选只接受有独立证据的推进按钮。合并行、标定坐标和其他业务按钮
+// 均不参与排名。即使历史全是成功记录，也不能给“购买”或“签下”授予点击权限。
+// 当 YOLO 检测框可用时，优先采信 OCR+检测框融合后的单按钮边界，并对被弹窗遮挡
+// 或与返回框重叠的落点一票否决。
+fn verified_next(ctx: &ModuleContext<'_>) -> Option<(f64, f64)> {
+    let keys: &[&str] = if ctx.screen == Screen::MatchStartPage {
+        &["下一步", "继续", "前往比赛", "开始比赛"]
+    } else {
+        &["下一步", "继续"]
+    };
+    let scene = ctx.ui_scene();
+    if let Some(btn) = scene.safe_advance_button(keys, (0.68, 0.81, 0.99, 0.99)) {
+        let seed = (ctx.streak as u64).wrapping_mul(31)
+            ^ ctx.matches_done.wrapping_mul(131)
+            ^ (ctx.ocr.words.len() as u64);
+        return Some(btn.human_click_point(seed));
+    }
+    if let Some((x, y, "按钮位置")) = find_button(ctx.ocr, keys) {
+        if (0.68..=0.99).contains(&x) && (0.81..=0.99).contains(&y)
+            && !scene.is_point_blocked(x as f32, y as f32)
+            && ctx.ocr.words.iter().any(|w| w.x == x && w.y == y && w.w < 0.28
+                && {
+                    let norm = w.norm();
+                    let name = norm.norm();
+                    let label = name.strip_prefix("rt").or_else(|| name.strip_prefix('a')).unwrap_or(name);
+                    keys.contains(&label)
+                })
+        {
+            return Some((x, y));
+        }
+    }
+    if ctx.screen != Screen::FullTime || has_bottom_action_bar(ctx.ocr) {
+        return None;
+    }
+    let hit = bot_vision::locate_result_card(Some(ctx.ocr), ctx.frame, 0)?;
+    if scene.is_point_blocked(hit.x as f32, hit.y as f32) {
+        return None;
+    }
+    matches!(hit.where_, "白卡「下一步」文字" | "白卡像素探针").then_some((hit.x, hit.y))
+}
+
 /// 按调用方给出的**本页真实轮次 `attempt`** 执行国服三段推进（① RT → ② A → ③ 鼠标）。
 ///
 /// 为什么不能总是用 `ctx.streak`：国服多个子页面（活动列表 → 活动介绍页 → 对阵表 →
@@ -450,6 +491,28 @@ pub fn advance_at(
     // 比赛中下一步统一按 A（国际服与国服一致；国服赛中 RT 为误判项）。
     if ctx.screen == Screen::InMatch {
         return StepOutcome::Act(ActionKind::Confirm);
+    }
+    if let Some(advice) = ctx.advance.filter(|_| matches!(ctx.screen, Screen::FullTime | Screen::MatchStartPage)) {
+        use bot_engine::feedback::Advance;
+        if ctx.ocr.contains_any(&["付款确认", "确认购买", "消耗我的联赛积分", "确定兑换", "确认签下"]) {
+            effects.push(SideEffect::RefreshNavigation);
+            return StepOutcome::Wait;
+        }
+        let point = if advice.failures > 0 { verified_next(ctx) } else { None };
+        let (choice, score) = advice.choose(point.is_some());
+        steplog::push_with(effects, "Debug", format!(
+            "{what}：已核实未推进 {} 次，选择 {choice:?}（评分 {score}）", advice.failures
+        ));
+        return match choice {
+            Advance::Trigger => StepOutcome::Act(ActionKind::Next),
+            Advance::Confirm => StepOutcome::Act(ActionKind::Confirm),
+            Advance::Button => {
+                if let Some((x, y)) = point {
+                    effects.push(SideEffect::Click { x, y, hold_ms: 0, foreground: false });
+                }
+                StepOutcome::Wait
+            }
+        };
     }
     let attempt = attempt.max(1);
     // `changed` = 这一轮换了手段（RT→A→鼠标）。同一条阶梯上的重复轮次只落盘不上屏，
@@ -475,13 +538,29 @@ pub fn advance_at(
             StepOutcome::Act(ActionKind::Confirm)
         }
         Step::Mouse => {
-            let pt = locate_click_point_with_frame(
+            let mut pt = locate_click_point_with_frame(
                 ctx.ocr,
                 fallback,
                 words,
                 ctx.frame,
                 attempt,
             );
+            if !ctx.dets.is_empty() {
+                let scene = ctx.ui_scene();
+                if scene.is_point_blocked(pt.x as f32, pt.y as f32) {
+                    steplog::push_with(
+                        effects,
+                        "Warn",
+                        format!("{what}：第{attempt}轮·落点({:.3},{:.3})被弹窗或高风险框拦截，等待复核", pt.x, pt.y),
+                    );
+                    effects.push(SideEffect::RefreshNavigation);
+                    return StepOutcome::Wait;
+                }
+                let seed = (attempt as u64).wrapping_mul(53)
+                    ^ (ctx.streak as u64).wrapping_mul(31)
+                    ^ ctx.matches_done.wrapping_mul(131);
+                (pt.x, pt.y) = scene.human_click_near(pt.x, pt.y, 0.10, 0.05, seed);
+            }
             let foreground = use_foreground_click(attempt);
             let how = if foreground {
                 "前台真点击——后台点不动，会短暂切到游戏窗口"
@@ -737,6 +816,7 @@ mod tests {
 
     fn ctx<'a>(ocr: &'a OcrResult, screen: Screen, streak: u32) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr,
             streak,
@@ -745,6 +825,98 @@ mod tests {
             frame: None,
             dets: &[], config: ModuleConfig::default(),
         }
+    }
+
+    #[test]
+    fn ranked_click_needs_an_isolated_page_specific_label() {
+        for (screen, label, expected) in [
+            (Screen::FullTime, "RT 下一步 >", true),
+            (Screen::FullTime, "购买后下一步", false),
+            (Screen::FullTime, "Y 精彩回放 RT 下一步", false),
+            (Screen::FullTime, "开始比赛", false),
+            (Screen::MatchStartPage, "RT 前往比赛", true),
+        ] {
+            let o = ocr(vec![(label, 0.87, 0.92, 0.15), ("Y 精彩回放", 0.496, 0.905, 0.16)]);
+            assert_eq!(verified_next(&ctx(&o, screen, 4)).is_some(), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn verified_next_fuses_yolo_button_box_and_vetoes_occlusion_or_back_overlap() {
+        use bot_engine::{DetBox, DetClass};
+
+        // 1) OCR 把 RT 和下一步拆成两词时，靠 BtnConfirm 边界盒融合成单按钮精确中心。
+        let split_ocr = ocr(vec![
+            ("Y 精彩回放", 0.496, 0.905, 0.16),
+            ("RT", 0.85, 0.92, 0.04),
+            ("下一步", 0.91, 0.92, 0.08),
+        ]);
+        let dets_ok = [DetBox {
+            class: DetClass::BtnConfirm,
+            score: 0.92,
+            x: 0.82,
+            y: 0.89,
+            w: 0.14,
+            h: 0.06,
+        }];
+        let mut c_ok = ctx(&split_ocr, Screen::FullTime, 4);
+        c_ok.dets = &dets_ok;
+        let pt = verified_next(&c_ok).expect("split RT + 下一步 should fuse");
+        assert!(
+            (0.855..=0.925).contains(&pt.0) && (0.905..=0.935).contains(&pt.1),
+            "human click point {pt:?} must stay strictly inside BtnConfirm safe core"
+        );
+        let mut c_ok2 = ctx(&split_ocr, Screen::FullTime, 5);
+        c_ok2.dets = &dets_ok;
+        let pt2 = verified_next(&c_ok2).unwrap();
+        assert!((pt.0 - pt2.0).abs() > 1e-5 || (pt.1 - pt2.1).abs() > 1e-5, "consecutive clicks should jitter naturally");
+
+        // 2) 高置信度 DialogBox 遮挡时，即便 OCR 单词本身合法也必须否决点击。
+        let single_ocr = ocr(vec![("RT 下一步 >", 0.88, 0.92, 0.15)]);
+        let dets_dlg = [
+            dets_ok[0],
+            DetBox {
+                class: DetClass::DialogBox,
+                score: 0.86,
+                x: 0.25,
+                y: 0.20,
+                w: 0.74,
+                h: 0.78,
+            },
+        ];
+        let mut c_dlg = ctx(&single_ocr, Screen::FullTime, 4);
+        c_dlg.dets = &dets_dlg;
+        assert!(verified_next(&c_dlg).is_none());
+
+        // 3) 与 BtnBack 重叠时一票否决。
+        let dets_back = [
+            dets_ok[0],
+            DetBox {
+                class: DetClass::BtnBack,
+                score: 0.84,
+                x: 0.81,
+                y: 0.89,
+                w: 0.14,
+                h: 0.06,
+            },
+        ];
+        let mut c_back = ctx(&single_ocr, Screen::FullTime, 4);
+        c_back.dets = &dets_back;
+        assert!(verified_next(&c_back).is_none());
+
+        // 4) 同框混入精彩回放 + 下一步时标记歧义并拒绝。
+        let merged_ocr = ocr(vec![("Y 精彩回放", 0.78, 0.92, 0.14), ("RT 下一步", 0.90, 0.92, 0.12)]);
+        let dets_merged = [DetBox {
+            class: DetClass::BtnConfirm,
+            score: 0.95,
+            x: 0.70,
+            y: 0.89,
+            w: 0.27,
+            h: 0.06,
+        }];
+        let mut c_merged = ctx(&merged_ocr, Screen::FullTime, 4);
+        c_merged.dets = &dets_merged;
+        assert!(verified_next(&c_merged).is_none());
     }
 
     #[test]

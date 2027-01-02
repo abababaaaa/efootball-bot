@@ -271,6 +271,7 @@ mod tests {
         let mut s = GenericScenario::new(ids::INTL_LEAGUE);
         let o = bot_vision::OcrResult::empty();
         let ctx = crate::ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: bot_engine::Screen::MainMenu,
             ocr: &o,
             streak: 1,

@@ -26,6 +26,12 @@ pub mod session;
 pub mod tracker;
 pub mod trace;
 mod recovery;
+mod history;
+pub mod feedback;
+pub mod ui_fusion;
+pub mod replay_seq;
+pub mod ledger;
+use feedback::{Feedback, Input, Verdict};
 
 pub use classify::{
     classify, Classified, ClassifyContext, DetCounts, ProbeInput, Thresholds as ClassifyThresholds,
@@ -434,6 +440,11 @@ pub trait ModuleBrain {
     /// 放弃当前导航计划，不伪造上一拍的动作回执。
     fn invalidate_plan(&mut self) {}
 
+    /// 已确认切页。只允许模块保留明确授权跨页的计划。
+    fn on_page_change(&mut self, _page: Screen) {
+        self.invalidate_plan();
+    }
+
     /// 引擎完成本拍动作执行后的回执通知。
     fn on_action_receipt(&mut self, _action: ActionKind, _receipt: ActionReceipt) {}
 
@@ -510,6 +521,9 @@ pub enum SideEffect {
 
 /// 传给模块状态机的一帧快照。
 pub struct ModuleFrame<'a> {
+    pub advance: Option<feedback::Advice>,
+    pub tracked_ui: Option<&'a ui_fusion::UiScene>,
+    pub known_points: Option<u32>,
     pub screen: Screen,
     pub ocr: &'a OcrSnapshot,
     pub streak: u32,
@@ -579,6 +593,8 @@ pub struct Observation {
     pub hold: Option<&'static str>,
     /// 单调递增的画面编号（0 表示无编号测试帧），用于追踪跨帧同步。
     pub frame_seq: u64,
+    /// 已抓取画面的 dHash，用于在文字未变时检测转场。
+    pub ui_hash: Option<u64>,
     /// 本帧分类结果是否来自弱兜底规则（如角区兜底 / 单返回图标兜底）。
     pub weak_fallback: bool,
 }
@@ -865,6 +881,10 @@ impl FlowDiag {
 pub struct Engine<I: EngineIo> {
     pub trace: trace::Trace,
     recovery: recovery::Recovery,
+    feedback: Feedback,
+    history: history::History,
+    ledger: ledger::ResourceLedger,
+    ui_tracker: ui_fusion::UiTracker,
     io: I,
     session: Session,
     config: EngineConfig,
@@ -1026,6 +1046,10 @@ impl<I: EngineIo> Engine<I> {
             action_ms: 0.0,
             trace: Default::default(),
             recovery: Default::default(),
+            feedback: Default::default(),
+            history: Default::default(),
+            ledger: Default::default(),
+            ui_tracker: Default::default(),
             last_observation: None,
             flow: flow::FlowLocator::new(),
             navigation: Default::default(),
@@ -1039,6 +1063,36 @@ impl<I: EngineIo> Engine<I> {
     }
 
     /// 挂上模块状态机。装上之后，决策由模块负责，`decide` 只作为兜底。
+    pub fn load_history(&mut self, path: std::path::PathBuf) {
+        self.history = history::History::load(path);
+    }
+
+    pub fn save_history(&mut self) {
+        if let Err(err) = self.history.save() {
+            self.io.log("Warn", &format!("未能保存动作统计：{err}"));
+        }
+    }
+
+    /// 异常停机时自动导出最近 16 帧时序现场包（`.seq.json`），供 `--replay-seq` 离线回归复现。
+    pub fn export_incident(&mut self, dir: &std::path::Path, reason: Option<&str>) -> Option<std::path::PathBuf> {
+        let module = self.session.module_id().unwrap_or("unknown");
+        let case = self.trace.build_incident_case(module, reason)?;
+        match replay_seq::export_incident(dir, &case) {
+            Ok(path) => {
+                self.io.log("Info", &format!("已自动保存时序事故现场包：{}", path.display()));
+                Some(path)
+            }
+            Err(err) => {
+                self.io.log("Warn", &format!("保存时序事故现场包失败：{err}"));
+                None
+            }
+        }
+    }
+
+    pub fn ledger(&self) -> &ledger::ResourceLedger {
+        &self.ledger
+    }
+
     pub fn set_brain(&mut self, brain: Box<dyn ModuleBrain>) {
         self.brain = Some(brain);
         self.reset_navigation();
@@ -1052,6 +1106,8 @@ impl<I: EngineIo> Engine<I> {
 
     fn reset_navigation(&mut self) {
         self.recovery = Default::default();
+        self.feedback = Feedback::default();
+        self.ui_tracker.reset();
         self.hold_since = None;
         self.hold_reason = None;
         self.flow.reset();
@@ -1104,6 +1160,7 @@ impl<I: EngineIo> Engine<I> {
         // 新会话必须清掉上一轮的死状态，否则 resume 一个失败过的会话什么都不会发生。
         self.halted = false;
         self.stop_abnormal = false;
+        self.ledger.reset();
         self.last_match_probe_ms = 0;
         self.match_burst_until_ms = 0;
         self.last_black_log_ms = None;
@@ -1138,7 +1195,9 @@ impl<I: EngineIo> Engine<I> {
 
     pub fn resume(&mut self) -> Result<(), String> {
         self.session.resume()?;
+        self.invalidate_plan();
         self.reset_navigation();
+        self.io.refresh_navigation();
         Ok(())
     }
 
@@ -1256,7 +1315,7 @@ impl<I: EngineIo> Engine<I> {
             let interval = if vision_pending {
                 // 在途异步 OCR / ROI 全图回退：100ms 快速收割，避免错过同步等待后白等一整拍（2500ms）。
                 self.config.ocr_interval_ms.min(100)
-            } else if self.flow.awaiting_confirmation() {
+            } else if self.feedback.waiting() || self.flow.awaiting_confirmation() {
                 self.config.ocr_interval_ms.min(240)
             } else if self.session.in_match() {
                 if now < self.match_burst_until_ms {
@@ -1297,7 +1356,7 @@ impl<I: EngineIo> Engine<I> {
         }
         self.last_observe_ms = now;
 
-        let observation = match self.io.observe() {
+        let mut observation = match self.io.observe() {
             Ok(o) => o,
             Err(e) => {
                 self.io.log("Error", &format!("抓帧失败：{e}"));
@@ -1312,6 +1371,11 @@ impl<I: EngineIo> Engine<I> {
         self.action_ms = 0.0;
         // 留着给 GUI 的「感知」行。放在 blind 判定**之前**：
         // 黑帧本身也是有用信息（「全黑帧，已暂停」），不该在界面上什么都不显示。
+        if !observation.blind && observation.hold.is_none()
+            && !self.feedback.accept(observation.frame_seq, self.io.frame_time_ms())
+        {
+            observation.hold = Some("等待动作后的新帧");
+        }
         self.trace.observe(self.session.module_id().unwrap_or_default(), &observation, now, &mut self.io);
         self.last_observation = Some(observation.clone());
         if let Some(reason) = observation.hold {
@@ -1387,7 +1451,6 @@ impl<I: EngineIo> Engine<I> {
         // 页面超时只会给一句「页面超时：xx」，而这里的提示能告诉用户
         // 「去关 Steam Input」——同样的时刻，更有用的那句话应该赢。
         let signature = self.io.liveness_signature();
-        self.note_popup_identity(observation.screen, signature.as_deref());
         // 国服礼包码是按码批量循环「设置 ↔ 输入弹窗 ↔ 成功弹窗」的工具流程，
         // 每兑换一个码就会合法地往返一次 `确认/弹窗`；通用跨页循环停机会在第 6~10 个码误杀，
         // 且 `cn_giftcode` 内部已有独立的重试与退出上限保护，故跳过 `observe_page_recovery`。
@@ -1411,6 +1474,7 @@ impl<I: EngineIo> Engine<I> {
                 LoopRecovery::Refresh => {
                     self.io.log("Warn", &msg);
                     self.io.capture_frame("loop-recover", &msg);
+                    self.feedback.reset_plan();
                     self.navigation = Default::default();
                     self.invalidate_plan();
                     self.io.refresh_navigation();
@@ -1483,6 +1547,7 @@ impl<I: EngineIo> Engine<I> {
                 return LoopOutcome::Continue;
             }
             ReconnectVerdict::Act => {
+                self.feedback.reset_plan();
                 self.invalidate_plan();
                 // 按完之后至少等 2.5 秒：重连握手要好几秒，重复按键会被游戏
                 // 当成连点「重试」，直接判失败（正式版 `Delay(2500)`）。
@@ -1553,6 +1618,49 @@ impl<I: EngineIo> Engine<I> {
                 location.position.label(), page.label()));
             return LoopOutcome::Continue;
         }
+        // 在进入复核等待前撤销离开原页的计划，避免 A → 加载 → A 时复活剩余按键。
+        if self.feedback.left_page(page)
+            && !matches!(module, bot_core::catalog::ids::INTL_TRAIN_FRAMES | bot_core::catalog::ids::CN_GIFT_CODE)
+        {
+            if let Some(brain) = self.brain.as_mut() { brain.on_page_change(page); }
+        }
+        // 等待期间不消耗动作队列、模块轮次和弹窗重试预算。
+        let verdict = self.feedback.observe(&mut self.history, module, &observation, signature.as_deref(), now);
+        match verdict {
+            Verdict::Wait => return LoopOutcome::Continue,
+            Verdict::Review => {
+                let reason = "动作未推进或画面持续变化，撤销旧计划并复核整屏";
+                self.invalidate_plan();
+                self.io.refresh_navigation();
+                self.trace.note(reason, "review");
+                self.io.log("Warn", reason);
+                return LoopOutcome::Continue;
+            }
+            Verdict::Stop => {
+                let reason = "整屏复核后仍未稳定或未推进，停止重复操作";
+                self.invalidate_plan();
+                self.io.capture_frame("advance-stall", reason);
+                self.session.stop().ok();
+                self.halted = true;
+                self.stop_abnormal = true;
+                return LoopOutcome::Completed(reason.into());
+            }
+            Verdict::Missed | Verdict::Changed | Verdict::Advanced => {
+                if verdict == Verdict::Missed {
+                    if let Some(next) = self.navigation.expected {
+                        self.navigation.note_edge_miss(page, next);
+                    }
+                }
+                let (text, receipt) = match verdict {
+                    Verdict::Missed => ("稳定新帧未推进，重新选择动作", "unchanged"),
+                    Verdict::Advanced => ("已到达预期页面", "advanced"),
+                    _ => ("页面或焦点已变化，重新判断", "changed"),
+                };
+                self.trace.note(text, receipt);
+                self.io.log("Debug", &format!("[动作回读] {} · {text}", page.label()));
+            }
+            Verdict::Ready => {}
+        }
         if self.navigation.expected.is_none() || !matches!(page, Screen::Loading | Screen::Unknown) {
             self.navigation.uncertain_since = None;
         }
@@ -1563,8 +1671,24 @@ impl<I: EngineIo> Engine<I> {
             }
         }
         let can_prompt = module != bot_core::catalog::ids::INTL_TRAIN_FRAMES;
-        let route = navigation::route(module, page, observation.words == 0 && observation.dets == 0, self.brain.is_some());
+        let planned = navigation::route_dynamic(
+            module,
+            page,
+            observation.words == 0 && observation.dets == 0,
+            self.brain.is_some(),
+            &self.history,
+            self.navigation.failed_edges(),
+        );
+        if self.navigation.update_plan(&planned.path) {
+            if let Some(desc) = planned.describe() {
+                let msg = format!("[动态规划] {desc}");
+                self.trace.note(&msg, "plan");
+                self.io.log("Debug", &msg);
+            }
+        }
+        let route = planned.route;
 
+        self.note_popup_identity(page, signature.as_deref());
         if self.navigation.expected.is_some() && matches!(page, Screen::Unknown | Screen::Loading) {
             let since = *self.navigation.uncertain_since.get_or_insert(now);
             self.invalidate_plan();
@@ -1599,6 +1723,7 @@ impl<I: EngineIo> Engine<I> {
         // 场次记账：只在 MatchPlay 等价层（Session）里 +1
         if match_tick.ended_trusted {
             self.session.record_match(match_tick.key_match);
+            self.ledger.on_match_completed();
             let stats = self.session.stats(self.started);
             self.io.report_stats(&stats);
             // 文案对齐正式版 `MatchPlay.cs:118`：一行说清「打完了什么、用了多久、
@@ -1777,6 +1902,7 @@ impl<I: EngineIo> Engine<I> {
         // 「弹窗确认 / 结算连按 / 主页开赛」这类通用推进；
         // 而「周活动的挑战清单要不要重进」「种马要不要继续买」只有模块自己知道。
         let mut side_effect_acted = false;
+        let mut menu_input = None;
         let mut module_submitted_action: Option<ActionKind> = None;
         let mut allow_idle = self.brain.is_none() && route == navigation::Route::Scenario;
         self.quick_due = false;
@@ -1900,10 +2026,27 @@ impl<I: EngineIo> Engine<I> {
         } else if let Some(brain) = self.brain.as_mut() {
             let ocr = self.io.ocr_result().unwrap_or_default();
             let dets = self.io.det_boxes().to_vec();
+            self.ledger.observe_ocr(&ocr, now);
+            let tracked_ui = self
+                .ui_tracker
+                .observe(page, ui_fusion::UiScene::from_snapshot(&ocr, &dets));
+            // 控件级跨帧追踪安全护栏：连续 ≥2 帧确认出现高风险弹窗（付款/购买/兑换/签下）时，
+            // 屏蔽动态推进评分，防止在弹窗覆盖期间继续按推进键或点击。
+            let blocked_by_stable_danger_dialog = tracked_ui
+                .dialogs
+                .iter()
+                .any(|d| d.is_dangerous && d.stable_frames >= 2);
             // 像素只借不取：`preview_frame()` 是 `take`，这拍被模块拿去跑探针，
             // 右栏就等于少了一帧画面（用户会看到闪黑）。
             let pixels = self.io.frame_bgra();
             let frame = ModuleFrame {
+                advance: if blocked_by_stable_danger_dialog {
+                    None
+                } else {
+                    self.feedback.advice(&self.history, self.session.module_id().unwrap_or_default(), page)
+                },
+                tracked_ui: Some(&tracked_ui),
+                known_points: self.ledger.fresh_points(now, 10 * 60 * 1000),
                 screen: observation.screen,
                 ocr: &ocr,
                 streak: self.session.streak(),
@@ -1965,6 +2108,7 @@ impl<I: EngineIo> Engine<I> {
                                 self.io
                                     .log("Warn", &format!("点击 ({x:.3},{y:.3}) 失败：{e}"));
                             } else {
+                                menu_input = Some(Input::Click);
                                 self.last_click_ms = now;
                                 let ev_short = FlowDiag::short_key(&observation.evidence, 32);
                                 self.io.log(
@@ -2020,6 +2164,7 @@ impl<I: EngineIo> Engine<I> {
                                 ),
                             );
                             side_effect_acted = true;
+                            menu_input = Some(Input::Other);
                             self.navigation.record(page, &key_icon, now);
                             let detail = format!("后台键盘 {key_icon}");
                             if let Some(warn) = self.flow_diag.note_input(
@@ -2040,6 +2185,7 @@ impl<I: EngineIo> Engine<I> {
                         } else {
                             self.liveness.note_action();
                             side_effect_acted = true;
+                            menu_input = Some(Input::Other);
                             self.navigation.record(page, "滚轮", now);
                         }
                     }
@@ -2052,6 +2198,7 @@ impl<I: EngineIo> Engine<I> {
                     SideEffect::RestartGame => {
                         // 作废当前场次（绝不能把重启后回到主页算成「一场比赛结束」），
                         // 再由 IO 杀进程重拉游戏并重绑新窗口句柄。
+                        self.feedback.reset_plan();
                         self.session.void_match(now);
                         self.liveness.reset();
                         self.reconnect.reset();
@@ -2266,6 +2413,7 @@ impl<I: EngineIo> Engine<I> {
                     self.navigation.sent(next);
                     self.io.log("Debug", &decision.reason);
                 }
+                menu_input = Some(Input::Key(decision.action));
                 self.session.note_action(decision.action);
                 self.liveness.note_action();
                 self.last_action_ms = now;
@@ -2347,6 +2495,14 @@ impl<I: EngineIo> Engine<I> {
         // 「上一帧在比赛内」这个事实就永远记不下来——于是
         // 「比赛 → 结算」的场次判定永远不成立，场次永远是 0。
         // 这个 bug 是 `--selftest` 端到端跑出来的，单测覆盖不到。
+        if let Some(input) = menu_input {
+            let next = match route {
+                navigation::Route::Move { next, .. } => Some(next),
+                _ => None,
+            };
+            self.feedback.submitted(&self.history, self.session.module_id().unwrap_or_default(),
+                input, next, self.io.clock_ms().unwrap_or(now));
+        }
         self.last_screen = observation.screen;
 
         LoopOutcome::Continue
@@ -2711,6 +2867,9 @@ impl<I: EngineIo> Engine<I> {
         let Some(obs) = self.last_observation.as_ref() else { return "等待首帧".into(); };
         if obs.blind { return "黑帧 · 暂停输入".into(); }
         if let Some(reason) = obs.hold { return format!("{reason} · 暂停输入"); }
+        if self.feedback.waiting() {
+            return format!("{} · 等待操作反馈", obs.screen.label());
+        }
         if self.flow.awaiting_confirmation() {
             return format!("{} · 复核中", obs.screen.label());
         }

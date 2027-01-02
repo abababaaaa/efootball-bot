@@ -10,30 +10,85 @@ pub enum Route {
     Move { action: ActionKind, next: Screen, goal: Screen },
 }
 
-pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route {
+/// 动态规划输出：单步导航指令 + 完整多跳路径与预估总代价。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedRoute {
+    pub route: Route,
+    pub path: Vec<Screen>,
+    pub total_cost: u32,
+}
+
+impl PlannedRoute {
+    pub fn scenario() -> Self {
+        Self { route: Route::Scenario, path: Vec::new(), total_cost: 0 }
+    }
+
+    pub fn observe() -> Self {
+        Self { route: Route::Observe, path: Vec::new(), total_cost: 0 }
+    }
+
+    /// 供引擎日志输出的人类可读多跳路线说明。
+    pub fn describe(&self) -> Option<String> {
+        if self.path.len() < 2 {
+            return None;
+        }
+        let chain = self
+            .path
+            .iter()
+            .map(|s| s.label())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        Some(format!(
+            "{chain}（{} 步，预计 {}ms）",
+            self.path.len() - 1,
+            self.total_cost
+        ))
+    }
+}
+
+/// 每个模块的主锚点页面（任意页启动/异常恢复/多任务切换时的目标参考）。
+pub fn target_for(module: &str) -> Screen {
+    match module {
+        ids::CN_MY_LEAGUE | ids::INTL_LEAGUE => Screen::LeaguePage,
+        ids::CN_WEEKLY => Screen::CnWeeklyPage,
+        ids::INTL_SWAP_TEST | ids::CN_SWAP_TEST | ids::INTL_STUD_TRAIN => Screen::LeagueSquadPage,
+        ids::INTL_STUD_BUY => Screen::GachaPage,
+        _ => Screen::MatchHub,
+    }
+}
+
+fn route_goal(module: &str, page: Screen, empty: bool, has_brain: bool) -> Result<Screen, Route> {
     use Screen::*;
     if matches!(module, ids::INTL_TRAIN_FRAMES | ids::CN_GIFT_CODE) {
-        return Route::Scenario;
+        return Err(Route::Scenario);
     }
     let league = matches!(module, ids::CN_MY_LEAGUE | ids::CN_SWAP_TEST | ids::INTL_LEAGUE);
     let goal = match page {
-        Loading => return Route::Observe,
+        Loading => return Err(Route::Observe),
         CnWeeklyPage if module == ids::CN_MY_LEAGUE => MatchHub,
-        Unknown if empty => return Route::Observe,
+        Unknown if empty => return Err(Route::Observe),
         // 未知形态可能是模块专属活动页，不能只根据共享分类器盲按返回。
         Unknown | MainMenu | MatchHub | LeaguePage | InMatch | FullTime
         | CnMatchPause | MatchStartPage | KeyMatchDialog | DifficultyPage
-        | CampaignGridPage | CnWeeklyPage | HasConfirm => return Route::Scenario,
+        | CampaignGridPage | CnWeeklyPage | HasConfirm => return Err(Route::Scenario),
         // 国服登录可能需要后台鼠标，交给原有登录链。
-        TitleScreen | BootSplash | NotLoggedIn if module.starts_with("cn") => return Route::Scenario,
+        TitleScreen | BootSplash | NotLoggedIn if module.starts_with("cn") => return Err(Route::Scenario),
         TitleScreen | BootSplash | NotLoggedIn | AnnouncementPage | GachaPage => MainMenu,
         // 种马购买由模块核对 GP 金额及交易状态，不能先按 B 退出付款框。
-        PaymentConfirmDialog if module == ids::INTL_STUD_BUY && has_brain => return Route::Scenario,
+        PaymentConfirmDialog if module == ids::INTL_STUD_BUY && has_brain => return Err(Route::Scenario),
         PaymentConfirmDialog => GachaPage,
-        PurchaseDialog | ItemList | PointsPage if league && has_brain => return Route::Scenario,
+        PurchaseDialog | ItemList | PointsPage if league && has_brain => return Err(Route::Scenario),
         PurchaseDialog | ItemList | PointsPage => MatchHub,
-        LeagueSquadPage if matches!(module, ids::INTL_SWAP_TEST | ids::CN_SWAP_TEST | ids::INTL_STUD_TRAIN | ids::INTL_STUD_BUY) => return Route::Scenario,
+        LeagueSquadPage if matches!(module, ids::INTL_SWAP_TEST | ids::CN_SWAP_TEST | ids::INTL_STUD_TRAIN | ids::INTL_STUD_BUY) => return Err(Route::Scenario),
         LeagueSquadPage | MatchHistory | LeagueInfoPage => if league { LeaguePage } else { MatchHub },
+    };
+    Ok(goal)
+}
+
+pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route {
+    let goal = match route_goal(module, page, empty, has_brain) {
+        Ok(g) => g,
+        Err(r) => return r,
     };
     let Some(path) = flow::plan(page, goal) else { return Route::Observe };
     // 避免把最短路径上的「确认」等占位动作当作可直接执行的步骤。
@@ -41,6 +96,46 @@ pub fn route(module: &str, page: Screen, empty: bool, has_brain: bool) -> Route 
         Some((_, action @ (ActionKind::Back | ActionKind::X | ActionKind::LoginNav), next)) =>
             Route::Move { action, next, goal },
         _ => Route::Scenario,
+    }
+}
+
+/// 目标驱动的动态路径规划：结合历史边延迟/成功率与本会话失败边惩罚，
+/// 在安全菜单状态图上实时求最优路径，随时因页面偏离或边失败重新规划。
+pub fn route_dynamic(
+    module: &str,
+    page: Screen,
+    empty: bool,
+    has_brain: bool,
+    history: &crate::history::History,
+    failed_edges: &[(Screen, Screen, u8)],
+) -> PlannedRoute {
+    let goal = match route_goal(module, page, empty, has_brain) {
+        Ok(g) => g,
+        Err(Route::Scenario) => return PlannedRoute::scenario(),
+        Err(_) => return PlannedRoute::observe(),
+    };
+    let plan = flow::plan_with(page, goal, |ed| {
+        let (score, p75) = history.estimate(module, ed.from.label(), ed.to.label());
+        let hist_penalty = if score < 0 { (-score) as u32 * 120 } else { 0 };
+        let hist_bonus = if score > 0 { (score as u32 * 15).min(ed.cost / 3) } else { 0 };
+        let blended = ((ed.cost + p75 as u32) / 2).saturating_sub(hist_bonus);
+        let misses = failed_edges
+            .iter()
+            .find(|(f, t, _)| *f == ed.from && *t == ed.to)
+            .map_or(0, |(_, _, c)| *c);
+        let miss_penalty = u32::from(misses).saturating_mul(2_500);
+        Some(blended.saturating_add(hist_penalty).saturating_add(miss_penalty).max(1))
+    });
+    let Some(plan) = plan else { return PlannedRoute::observe() };
+    match plan.steps.first().copied() {
+        Some((_, action @ (ActionKind::Back | ActionKind::X | ActionKind::LoginNav), next)) => {
+            PlannedRoute {
+                route: Route::Move { action, next, goal },
+                path: plan.path_screens(),
+                total_cost: plan.total_cost,
+            }
+        }
+        _ => PlannedRoute::scenario(),
     }
 }
 
@@ -60,11 +155,52 @@ pub struct Progress {
     stall_reviews: u8,
     // 同一拍可能有多个输入，共用下一次通过定位检查的观测。
     pending: Vec<(Screen, String, u64)>,
+    // 本会话中未按预期推进的边，用于动态路径规划自动降权避让。
+    failed_edges: Vec<(Screen, Screen, u8)>,
+    // 当前正在执行的多跳路径快照（用于检测重规划与诊断展示）。
+    active_plan: Vec<Screen>,
+    pub replan_count: u32,
 }
 
 impl Progress {
     pub fn record(&mut self, from: Screen, input: &str, now: u64) {
         self.pending.push((from, input.to_owned(), now));
+    }
+
+    pub fn failed_edges(&self) -> &[(Screen, Screen, u8)] {
+        &self.failed_edges
+    }
+
+    pub fn note_edge_miss(&mut self, from: Screen, to: Screen) {
+        if let Some((_, _, count)) = self.failed_edges.iter_mut().find(|(f, t, _)| *f == from && *t == to) {
+            *count = count.saturating_add(1);
+            return;
+        }
+        if self.failed_edges.len() >= 16 {
+            self.failed_edges.remove(0);
+        }
+        self.failed_edges.push((from, to, 1));
+    }
+
+    /// 更新当前多跳路径；当路径发生变化且非空时返回 `true`（触发重规划日志）。
+    pub fn update_plan(&mut self, path: &[Screen]) -> bool {
+        if path.is_empty() {
+            self.active_plan.clear();
+            return false;
+        }
+        // 沿原计划推进了一步（新路径是旧路径的后缀）不算“偏离重规划”。
+        let is_expected_suffix = !self.active_plan.is_empty()
+            && self.active_plan.len() > path.len()
+            && self.active_plan[self.active_plan.len() - path.len()..] == *path;
+        if self.active_plan == path || is_expected_suffix {
+            self.active_plan = path.to_vec();
+            return false;
+        }
+        if !self.active_plan.is_empty() {
+            self.replan_count = self.replan_count.saturating_add(1);
+        }
+        self.active_plan = path.to_vec();
+        true
     }
 
     pub fn in_loop(&mut self, page: Screen, moving: bool) -> bool {
@@ -101,7 +237,11 @@ impl Progress {
     pub fn arrived(&mut self, page: Screen) -> Option<bool> {
         self.sent = 0;
         self.stall_reviews = 0;
-        self.expected.take().map(|next| next == page)
+        let hit = self.expected.take().map(|next| next == page);
+        if hit == Some(true) {
+            self.failed_edges.retain(|(_, to, _)| *to != page);
+        }
+        hit
     }
 
     pub fn sent(&mut self, next: Screen) {
@@ -205,5 +345,40 @@ mod tests {
         }
         assert_eq!(route(ids::INTL_SWAP_TEST, LeagueSquadPage, false, true), Route::Scenario);
         assert_eq!(route(ids::INTL_TRAIN_FRAMES, GachaPage, false, true), Route::Scenario);
+    }
+
+    #[test]
+    fn dynamic_planner_tracks_multi_hop_escape_and_replans_on_deviation() {
+        let hist = crate::history::History::default();
+        let mut p = Progress::default();
+        let r1 = route_dynamic(ids::CN_WEEKLY, ItemList, false, true, &hist, p.failed_edges());
+        assert_eq!(
+            r1.path,
+            vec![ItemList, PointsPage, LeaguePage, MatchHub]
+        );
+        assert!(p.update_plan(&r1.path));
+        assert_eq!(p.replan_count, 0);
+
+        // 沿计划正常前进到 PointsPage：不算偏离重规划。
+        let r2 = route_dynamic(ids::CN_WEEKLY, PointsPage, false, true, &hist, p.failed_edges());
+        assert_eq!(r2.path, vec![PointsPage, LeaguePage, MatchHub]);
+        assert!(!p.update_plan(&r2.path));
+        assert_eq!(p.replan_count, 0);
+
+        // 意外跳回 AnnouncementPage：立即重新规划并递增 replan_count。
+        let r3 = route_dynamic(ids::CN_WEEKLY, AnnouncementPage, false, true, &hist, p.failed_edges());
+        assert_eq!(r3.path, vec![AnnouncementPage, MainMenu]);
+        assert!(p.update_plan(&r3.path));
+        assert_eq!(p.replan_count, 1);
+    }
+
+    #[test]
+    fn target_for_covers_primary_module_anchors() {
+        assert_eq!(target_for(ids::CN_MY_LEAGUE), LeaguePage);
+        assert_eq!(target_for(ids::INTL_LEAGUE), LeaguePage);
+        assert_eq!(target_for(ids::CN_WEEKLY), CnWeeklyPage);
+        assert_eq!(target_for(ids::INTL_STUD_BUY), GachaPage);
+        assert_eq!(target_for(ids::INTL_SWAP_TEST), LeagueSquadPage);
+        assert_eq!(target_for(ids::INTL_WEEKLY), MatchHub);
     }
 }

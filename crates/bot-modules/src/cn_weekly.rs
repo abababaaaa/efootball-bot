@@ -1787,6 +1787,12 @@ impl CnWeekly {
 }
 
 impl Scenario for CnWeekly {
+    fn on_page_change(&mut self, page: Screen) {
+        if !self.queue.permits(page) {
+            self.invalidate_plan();
+        }
+    }
+
     fn invalidate_plan(&mut self) {
         self.queue.clear();
         self.cooldown = 0;
@@ -2106,6 +2112,7 @@ mod tests {
 
     fn ctx<'a>(o: &'a OcrResult, screen: Screen) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen,
             ocr: o,
             streak: 1,
@@ -2290,6 +2297,17 @@ mod tests {
         let mut m = CnWeekly::new();
         assert_eq!(m.step(&c), StepOutcome::Act(ActionKind::Start));
         assert!(m.in_match());
+    }
+
+    #[test]
+    fn only_authorized_menu_transitions_keep_a_queued_action() {
+        let mut m = CnWeekly::new();
+        m.queue.replace(&[Screen::MainMenu, Screen::MatchHub], [ActionKind::Confirm]);
+        m.on_page_change(Screen::MatchHub);
+        assert_eq!(m.queue.len(), 1);
+        m.on_page_change(Screen::HasConfirm);
+        m.on_page_change(Screen::MainMenu);
+        assert!(m.queue.is_empty());
     }
 
     #[test]
@@ -2520,6 +2538,7 @@ mod tests {
         assert!(!cards[1].locked);
 
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -2591,6 +2610,7 @@ mod tests {
         let mut config = ModuleConfig::default();
         config.difficulty = "传奇".into();
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -2637,6 +2657,7 @@ mod tests {
         m.challenge_mode = true;
         m.ch_current_card = 3;
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -2695,6 +2716,7 @@ mod tests {
         let mut config = ModuleConfig::default();
         config.after_complete_module = "intl".into();
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -2738,6 +2760,7 @@ mod tests {
         }
         let o = home_match();
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -2782,6 +2805,7 @@ mod tests {
         }
         let o = home_match();
         let c = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 1,
@@ -2894,6 +2918,7 @@ mod tests {
 
         // 第 1 拍：手柄亮 → 点小人并拦住推进（Wait，不发 RT）
         let c_pad = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::MainMenu,
             ocr: &o,
             streak: 2,
@@ -2919,6 +2944,7 @@ mod tests {
         // 切到小人亮后，放行推进（RT 重新挑战）
         m.cooldown = 0;
         let c_ai = ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             frame: Some((&ai_frame, wf, hf)),
             ..c_pad
         };

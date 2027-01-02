@@ -233,6 +233,7 @@ fn decide(ocr: &bot_vision::OcrResult) -> (String, bool) {
         return ("无状态机".into(), false);
     };
     let ctx = ModuleContext {
+        advance: None, tracked_ui: None, known_points: None,
         screen,
         ocr,
         streak: 1,

@@ -44,6 +44,10 @@ impl GuardedQueue {
         self.actions.is_empty()
     }
 
+    pub(crate) fn permits(&self, screen: Screen) -> bool {
+        !self.is_empty() && self.allowed_screens.contains(&screen)
+    }
+
     pub fn len(&self) -> usize {
         self.actions.len()
     }

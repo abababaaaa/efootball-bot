@@ -151,6 +151,91 @@ fn find_my_league_items_word(ocr: &OcrResult) -> Option<(f64, f64)> {
     merged_best.map(|w| (w.x, w.y))
 }
 
+/// YOLO 焦点框交叉复核的最低置信度门槛与允许纵坐标误差。
+const FOCUS_RING_MIN_SCORE: f32 = 0.55;
+const FOCUS_RING_MAX_DY: f64 = 0.085;
+
+/// 按项目现有价格口径估算确定已知的道具参考价；未知/未标定项返回 `None`（绝不瞎猜）。
+fn estimated_item_cost(target: &ItemTarget) -> Option<u32> {
+    if target.expected_row().is_none() {
+        return None;
+    }
+    match target.kind {
+        items::ItemKind::ExpBoost => Some((items::exp_digit(&target.level) - 1) * 3000),
+        items::ItemKind::ConditionBoost => Some(1000 + 2000 * items::cond_rank(&target.level)),
+        items::ItemKind::CoachBoost => None,
+    }
+}
+
+/// 从 OCR 行中读取「我的联赛积分」余额（过滤付款弹窗的消耗/购买行，复用账本解析口径）。
+fn read_ocr_points(ocr: &OcrResult) -> Option<u32> {
+    let mut ledger = bot_engine::ledger::ResourceLedger::default();
+    let snap = bot_engine::OcrSnapshot {
+        words: ocr
+            .lines()
+            .into_iter()
+            .filter(|l| {
+                !l.text.contains("消耗")
+                    && !l.text.contains("使用物品")
+                    && !l.text.contains("购买")
+                    && !l.text.contains("消费")
+            })
+            .map(|l| bot_engine::OcrSnapshotWord {
+                text: l.text,
+                x: l.x,
+                y: l.y,
+                w: l.w,
+                h: l.h,
+            })
+            .collect(),
+        width: ocr.width,
+        height: ocr.height,
+    };
+    ledger.observe_ocr(&snap, 0);
+    ledger.fresh_points(0, 0)
+}
+
+/// 国服商店点击拟人安全落点：若 `dets` 中存在包围目标文字且安全无歧义的
+/// `BtnConfirm` / `KeyPrompt`，优先使用其拟人内缩落点；否则维持原坐标。
+fn safe_click_point(
+    ocr: &OcrResult,
+    dets: &[bot_engine::DetBox],
+    fallback: (f64, f64),
+    seed: u64,
+) -> (f64, f64) {
+    if dets.is_empty() {
+        return fallback;
+    }
+    let words: Vec<bot_engine::ui_fusion::UiWord<'_>> = ocr
+        .words
+        .iter()
+        .map(|w| bot_engine::ui_fusion::UiWord {
+            text: &w.text,
+            x: w.x,
+            y: w.y,
+            w: w.w,
+            h: w.h,
+        })
+        .collect();
+    let scene = bot_engine::ui_fusion::UiScene::from_words(&words, dets);
+    let (fx, fy) = (fallback.0 as f32, fallback.1 as f32);
+    scene
+        .buttons
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.box_.class,
+                bot_engine::DetClass::BtnConfirm | bot_engine::DetClass::KeyPrompt
+            ) && !b.ambiguous
+                && !b.inside_dialog
+                && !b.overlaps_back
+                && b.box_.contains_point(fx, fy)
+        })
+        .max_by(|a, b| a.box_.score.total_cmp(&b.box_.score))
+        .map(|btn| btn.human_click_point(seed))
+        .unwrap_or(fallback)
+}
+
 /// 经验加成核验失败时阻止开赛，其他道具沿用原有重试上限。
 const MAX_VERIFY_RETRIES: u32 = 3;
 /// 面板切换最多试几次（正式版 `++_navAttempts > 3`）。
@@ -357,13 +442,35 @@ pub struct ItemPurchase {
     items_click_retry_used: bool,
     /// 最近一次购买流程退出的精确原因（避免导航失败被误报成「经验加成核验失败」）。
     last_exit_reason: Option<String>,
+    /// 发送最终付款确认前记录的已知联赛积分余额（用于返回列表/积分页/主页后对账）。
+    points_before_confirm: Option<u32>,
+    /// 与 `points_before_confirm` 配对的预期扣费金额。
+    expected_cost_before_confirm: Option<u32>,
 }
 
 impl ItemPurchase {
+    pub(crate) fn on_page_change(&mut self, page: Screen) {
+        // 只把已送达的选择带入预期确认框，仍须通过 check_dialog 核实商品。
+        // 其他切页立即撤销许可，保留已经提交、尚待对账的交易。
+        if self.phase == PurchasePhase::Buying && self.selection_sent
+            && matches!(page, Screen::PurchaseDialog | Screen::HasConfirm)
+        {
+            self.candidate = None;
+            self.queue.clear();
+        } else {
+            self.invalidate_plan();
+        }
+    }
+
     pub(crate) fn invalidate_plan(&mut self) {
         // 未发出的选择直接取消。已发出的选择只用于回列表核对“使用中”，不再授权付款。
         if !self.queue.is_empty() && !self.selection_sent {
             self.pending = None;
+        }
+        // 尚无待对账交易时一并清理付款前积分快照，避免陈旧余额误对账。
+        if self.pending.is_none() {
+            self.points_before_confirm = None;
+            self.expected_cost_before_confirm = None;
         }
         self.queue.clear();
         self.cooldown = 0;
@@ -413,6 +520,8 @@ impl ItemPurchase {
             cn_click_nav: false,
             items_click_retry_used: false,
             last_exit_reason: None,
+            points_before_confirm: None,
+            expected_cost_before_confirm: None,
         }
     }
 
@@ -486,6 +595,8 @@ impl ItemPurchase {
         self.item_stall_rounds = 0;
         self.item_last_rows = None;
         self.last_exit_reason = None;
+        self.points_before_confirm = None;
+        self.expected_cost_before_confirm = None;
     }
 
     pub fn reset(&mut self) {
@@ -570,6 +681,8 @@ impl ItemPurchase {
         self.item_scan_steps = 0;
         self.item_stall_rounds = 0;
         self.item_last_rows = None;
+        self.points_before_confirm = None;
+        self.expected_cost_before_confirm = None;
         if self.verify_retries >= MAX_VERIFY_RETRIES
             && !self.targets.iter().any(|t| t.kind == items::ItemKind::ExpBoost)
         {
@@ -615,6 +728,18 @@ impl ItemPurchase {
         screen: Screen,
         ocr: &OcrResult,
         frame: Option<(&[u8], u32, u32)>,
+    ) -> Option<StepOutcome> {
+        self.step_with_context(screen, ocr, frame, &[], None)
+    }
+
+    /// 携带 YOLO 检测框与账本已知积分跑一拍。
+    pub fn step_with_context(
+        &mut self,
+        screen: Screen,
+        ocr: &OcrResult,
+        frame: Option<(&[u8], u32, u32)>,
+        dets: &[bot_engine::DetBox],
+        known_points: Option<u32>,
     ) -> Option<StepOutcome> {
         if self.queue_screen != screen {
             self.candidate = None;
@@ -663,6 +788,8 @@ impl ItemPurchase {
             if let Err(reason) = checked {
                 self.pending = None;
                 self.selection_sent = false;
+                self.points_before_confirm = None;
+                self.expected_cost_before_confirm = None;
                 self.warn(format!("{reason}，取消购买"));
                 self.effects.push(SideEffect::Capture { tag: "exp-dialog-back".into(), reason });
                 if self.phase == PurchasePhase::Buying {
@@ -671,8 +798,20 @@ impl ItemPurchase {
                 }
                 return Some(self.begin_one(ActionKind::Back, 900));
             }
+            if self.points_before_confirm.is_none() {
+                let before_pts = read_ocr_points(ocr).or(known_points);
+                let expected_cost = self
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.price.or_else(|| estimated_item_cost(&self.targets[p.idx])));
+                if let (Some(before), Some(cost)) = (before_pts, expected_cost) {
+                    self.points_before_confirm = Some(before);
+                    self.expected_cost_before_confirm = Some(cost);
+                }
+            }
             return Some(StepOutcome::Act(ActionKind::UpConfirm));
         }
+        self.audit_pending_deduction(screen, ocr, known_points);
         if self.targets.is_empty() || self.satisfied {
             return None;
         }
@@ -700,20 +839,74 @@ impl ItemPurchase {
         let league_home = is_league_home(ocr);
 
         match self.phase {
-            PurchasePhase::Idle => self.step_idle(screen, ocr, points_page, item_list, league_home),
+            PurchasePhase::Idle => {
+                self.step_idle(screen, ocr, points_page, item_list, league_home, known_points)
+            }
             PurchasePhase::PanelChecking => {
-                self.step_panel_checking(ocr, points_page, item_list, league_home)
+                self.step_panel_checking(ocr, points_page, item_list, league_home, known_points)
             }
             PurchasePhase::GoingPoints => {
-                self.step_going_points(screen, ocr, frame, points_page, item_list, league_home)
+                self.step_going_points(screen, ocr, frame, dets, points_page, item_list, league_home)
             }
             PurchasePhase::GoingItems => {
-                self.step_going_items(screen, ocr, points_page, item_list)
+                self.step_going_items(screen, ocr, dets, points_page, item_list)
             }
-            PurchasePhase::Buying => self.step_buying(screen, ocr, frame, points_page, item_list),
+            PurchasePhase::Buying => {
+                self.step_buying(screen, ocr, frame, dets, points_page, item_list)
+            }
             PurchasePhase::Returning => {
                 self.step_returning(screen, points_page, item_list, league_home)
             }
+        }
+    }
+
+    fn click_seed(&self) -> u64 {
+        (self.nav_attempts as u64)
+            ^ ((self.verify_retries as u64) << 16)
+            ^ ((self.bought.len() as u64) << 32)
+    }
+
+    fn audit_pending_deduction(
+        &mut self,
+        screen: Screen,
+        ocr: &OcrResult,
+        known_points: Option<u32>,
+    ) {
+        let (Some(before), Some(expected_cost)) =
+            (self.points_before_confirm, self.expected_cost_before_confirm)
+        else {
+            return;
+        };
+        let on_balance_screen = matches!(
+            screen,
+            Screen::ItemList | Screen::PointsPage | Screen::LeaguePage
+        ) || is_item_list(ocr)
+            || is_points_page(ocr)
+            || is_league_home(ocr);
+        if !on_balance_screen {
+            return;
+        }
+        let Some(after) = read_ocr_points(ocr).or(known_points) else {
+            return;
+        };
+        let mut ledger = bot_engine::ledger::ResourceLedger::default();
+        match ledger.audit_deduction(Some(before), Some(after), expected_cost) {
+            bot_engine::ledger::DeductionAudit::Matched { spent } => {
+                self.info(format!(
+                    "扣费对账一致：实扣 {spent} 积分（预期 {expected_cost}）"
+                ));
+                self.points_before_confirm = None;
+                self.expected_cost_before_confirm = None;
+            }
+            bot_engine::ledger::DeductionAudit::Mismatch { expected, actual } => {
+                self.warn(format!(
+                    "扣费异常告警：预期扣减 {expected} 积分，实际扣减 {actual} 积分，请核查是否误购"
+                ));
+                self.points_before_confirm = None;
+                self.expected_cost_before_confirm = None;
+            }
+            bot_engine::ledger::DeductionAudit::Unchanged
+            | bot_engine::ledger::DeductionAudit::InsufficientEvidence => {}
         }
     }
 
@@ -724,6 +917,7 @@ impl ItemPurchase {
         points_page: bool,
         item_list: bool,
         league_home: bool,
+        known_points: Option<u32>,
     ) -> Option<StepOutcome> {
         // 智能接管：上次运行中断在积分页 / 物品页，直接续接。
         if points_page {
@@ -744,7 +938,7 @@ impl ItemPurchase {
             return None;
         }
         if shows_items_panel(ocr) {
-            return Some(self.evaluate_panel(ocr));
+            return self.evaluate_panel(ocr, known_points);
         }
         if shows_challenge_panel(ocr) {
             self.info("主页右拨：查看「使用的物品」面板");
@@ -762,9 +956,10 @@ impl ItemPurchase {
         _points_page: bool,
         _item_list: bool,
         league_home: bool,
+        known_points: Option<u32>,
     ) -> Option<StepOutcome> {
         if league_home && shows_items_panel(ocr) {
-            return Some(self.evaluate_panel(ocr));
+            return self.evaluate_panel(ocr, known_points);
         }
         self.nav_attempts = self.nav_attempts.saturating_add(1);
         if league_home && shows_challenge_panel(ocr) && self.nav_attempts <= 2 {
@@ -788,7 +983,7 @@ impl ItemPurchase {
     }
 
     /// 面板核验（正式版 `EvaluatePanelAsync`）。
-    fn evaluate_panel(&mut self, ocr: &OcrResult) -> StepOutcome {
+    fn evaluate_panel(&mut self, ocr: &OcrResult, known_points: Option<u32>) -> Option<StepOutcome> {
         let target_exp = self.targets.iter().find(|t| t.kind == items::ItemKind::ExpBoost)
             .map(|t| items::exp_digit(&t.level));
         let panel_exp = target_exp.and_then(|_| items::panel_exp_multiplier(ocr));
@@ -803,7 +998,7 @@ impl ItemPurchase {
                 }
                 self.effects.push(SideEffect::RefreshNavigation);
                 self.info(format!("未确认 {want}x 经验加成，重新读取使用中的物品"));
-                return StepOutcome::Wait;
+                return Some(StepOutcome::Wait);
             }
         }
         self.panel_recheck = false;
@@ -813,6 +1008,7 @@ impl ItemPurchase {
         let exp = panel_exp.or(active_exp);
         self.bought.clear();
         let mut missing = Vec::new();
+        let mut missing_targets = Vec::new();
         for (i, t) in self.targets.iter().enumerate() {
             let owned = if t.kind == items::ItemKind::ExpBoost {
                 exp.is_some_and(|n| n >= items::exp_digit(&t.level))
@@ -823,6 +1019,7 @@ impl ItemPurchase {
                 self.bought.push(i);
             } else {
                 missing.push(self.describe(t));
+                missing_targets.push(t.clone());
             }
         }
         if missing.is_empty() {
@@ -831,7 +1028,29 @@ impl ItemPurchase {
             self.nav_attempts = 0;
             self.success("已有物品满足设置，正常前往比赛");
             // 先把面板拨回去再开赛。
-            return self.begin_one(ActionKind::RsLeft, 300);
+            return Some(self.begin_one(ActionKind::RsLeft, 300));
+        }
+        if let Some(pts) = known_points {
+            let mut min_cost: Option<u32> = Some(u32::MAX);
+            for t in &missing_targets {
+                match estimated_item_cost(t) {
+                    Some(c) => min_cost = min_cost.map(|m| m.min(c)),
+                    None => {
+                        min_cost = None;
+                        break;
+                    }
+                }
+            }
+            if let Some(cheapest) = min_cost.filter(|&c| c < u32::MAX && pts < c) {
+                self.warn(format!(
+                    "已知积分 {pts} 低于最便宜缺项参考价 {cheapest}，本场跳过进店直接开赛"
+                ));
+                self.insufficient_points = true;
+                self.satisfied = true;
+                self.phase = PurchasePhase::Idle;
+                self.nav_attempts = 0;
+                return None;
+            }
         }
         self.verify_retries = self.verify_retries.saturating_add(1);
         if self.verify_retries >= MAX_VERIFY_RETRIES {
@@ -843,14 +1062,14 @@ impl ItemPurchase {
                 let want = items::exp_digit(&target.level);
                 let reason = format!("经验加成核验未通过（目标 {want}x，物品面板：{actual}），已停止开赛，请检查使用中的物品和积分");
                 self.effects.push(SideEffect::Capture { tag: "exp-check".into(), reason: reason.clone() });
-                return StepOutcome::Error(reason);
+                return Some(StepOutcome::Error(reason));
             }
             self.satisfied = true;
             let n = missing.len();
             self.warn(format!(
                 "购买后重验仍缺 {n} 项，本场放弃（下一场比赛结束后自动重试）"
             ));
-            return self.begin_one(ActionKind::RsLeft, 300);
+            return Some(self.begin_one(ActionKind::RsLeft, 300));
         }
         let n = missing.len();
         let list = missing.join("、");
@@ -858,12 +1077,18 @@ impl ItemPurchase {
         self.phase = PurchasePhase::GoingPoints;
         self.nav_attempts = 0;
         // 右拨展开的逆操作，再开始 D-pad 导航。
-        self.begin_one(ActionKind::RsLeft, 1200)
+        Some(self.begin_one(ActionKind::RsLeft, 1200))
     }
 
-    fn enter_items_from_points(&mut self, ocr: &OcrResult, log_msg: &str) -> StepOutcome {
+    fn enter_items_from_points(
+        &mut self,
+        ocr: &OcrResult,
+        dets: &[bot_engine::DetBox],
+        log_msg: &str,
+    ) -> StepOutcome {
         if self.cn_click_nav {
             if let Some((nx, ny)) = find_my_league_items_word(ocr) {
+                let (nx, ny) = safe_click_point(ocr, dets, (nx, ny), self.click_seed());
                 self.info(format!("{log_msg}（后台点击 {nx:.3},{ny:.3}）"));
                 self.effects.push(SideEffect::Click {
                     x: nx,
@@ -885,6 +1110,7 @@ impl ItemPurchase {
         screen: Screen,
         ocr: &OcrResult,
         frame: Option<(&[u8], u32, u32)>,
+        dets: &[bot_engine::DetBox],
         points_page: bool,
         item_list: bool,
         league_home: bool,
@@ -894,7 +1120,7 @@ impl ItemPurchase {
             self.phase = PurchasePhase::GoingItems;
             self.nav_attempts = 0;
             self.items_click_retry_used = false;
-            return Some(self.enter_items_from_points(ocr, "积分页：进入「我的联赛物品」"));
+            return Some(self.enter_items_from_points(ocr, dets, "积分页：进入「我的联赛物品」"));
         }
         if league_home || ocr.contains("下个赛季") {
             self.nav_attempts = self.nav_attempts.saturating_add(1);
@@ -907,6 +1133,11 @@ impl ItemPurchase {
                 || (!self.cn_click_nav && focused.is_none() && self.nav_attempts == 1)
             {
                 if let Some((nx, ny)) = find_exchange_points_word(ocr) {
+                    let (nx, ny) = if self.cn_click_nav {
+                        safe_click_point(ocr, dets, (nx, ny), self.click_seed())
+                    } else {
+                        (nx, ny)
+                    };
                     let n = self.nav_attempts;
                     self.info(format!(
                         "兑换积分：后台点击「兑换积分」（第 {n} 次，{nx:.3},{ny:.3}）"
@@ -1008,6 +1239,7 @@ impl ItemPurchase {
         &mut self,
         screen: Screen,
         ocr: &OcrResult,
+        dets: &[bot_engine::DetBox],
         points_page: bool,
         item_list: bool,
     ) -> Option<StepOutcome> {
@@ -1029,6 +1261,7 @@ impl ItemPurchase {
             if self.cn_click_nav && self.nav_attempts == 0 && !self.items_click_retry_used {
                 if let Some((nx, ny)) = find_my_league_items_word(ocr) {
                     self.items_click_retry_used = true;
+                    let (nx, ny) = safe_click_point(ocr, dets, (nx, ny), self.click_seed());
                     self.warn(format!(
                         "重试进入我的联赛物品（后台点击 {nx:.3},{ny:.3}）"
                     ));
@@ -1064,6 +1297,7 @@ impl ItemPurchase {
         screen: Screen,
         ocr: &OcrResult,
         frame: Option<(&[u8], u32, u32)>,
+        dets: &[bot_engine::DetBox],
         points_page: bool,
         item_list: bool,
     ) -> Option<StepOutcome> {
@@ -1110,7 +1344,7 @@ impl ItemPurchase {
                     self.phase = PurchasePhase::GoingItems;
                     self.nav_attempts = 0;
                     self.items_click_retry_used = false;
-                    return Some(self.enter_items_from_points(ocr, "购买途中回到积分页，重新进入「我的联赛物品」"));
+                    return Some(self.enter_items_from_points(ocr, dets, "购买途中回到积分页，重新进入「我的联赛物品」"));
                 }
                 self.phase = PurchasePhase::Returning;
                 self.nav_attempts = 0;
@@ -1201,9 +1435,22 @@ impl ItemPurchase {
                 self.effects.push(SideEffect::RefreshNavigation);
                 return Some(StepOutcome::Wait);
             }
+            if let Some(ring) = dets
+                .iter()
+                .filter(|d| d.class == bot_engine::DetClass::FocusRing && d.score >= FOCUS_RING_MIN_SCORE)
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+            {
+                if (ring.cy() as f64 - current.y).abs() > FOCUS_RING_MAX_DY {
+                    self.warn("YOLO 焦点框与像素高亮行不一致，等待复核");
+                    self.focus_recheck = true;
+                    return Some(StepOutcome::Wait);
+                }
+            }
             self.info(format!("复核命中「{label}」（高亮行：{}），打开购买框", current.text));
             self.pending = Some(current);
             self.selection_sent = false;
+            self.points_before_confirm = None;
+            self.expected_cost_before_confirm = None;
             self.item_scan_steps = 0;
             self.item_stall_rounds = 0;
             self.item_last_rows = None;
@@ -1689,6 +1936,26 @@ mod tests {
         let page = items_page(&[("经验值:3x", 0.4), ("经验值:4x", 0.55)]);
         assert_eq!(b.step(Screen::ItemList, &page, None), Some(StepOutcome::Act(ActionKind::Back)));
         assert_eq!(b.phase(), PurchasePhase::Returning);
+    }
+
+    #[test]
+    fn page_change_keeps_only_the_expected_purchase_confirmation() {
+        for (next, allowed) in [
+            (Screen::PurchaseDialog, true),
+            (Screen::HasConfirm, true),
+            (Screen::PaymentConfirmDialog, false),
+            (Screen::MainMenu, false),
+            (Screen::Loading, false),
+        ] {
+            let mut b = buyer_exp4x();
+            b.phase = PurchasePhase::Buying;
+            sent_exp4(&mut b);
+            b.on_page_change(next);
+            let dialog = ocr(vec![word("使用物品", 0.5, 0.3), word("9,000", 0.5, 0.5),
+                word("取消", 0.5, 0.7)]);
+            let expected = if allowed { ActionKind::UpConfirm } else { ActionKind::Back };
+            assert_eq!(b.step(Screen::PurchaseDialog, &dialog, None), Some(StepOutcome::Act(expected)));
+        }
     }
 
     #[test]
@@ -2333,5 +2600,131 @@ mod tests {
             SideEffect::Click { x, y, foreground: false, .. }
             if (*x - 0.56).abs() < 1e-6 && (*y - 0.45).abs() < 1e-6
         )));
+    }
+
+    #[test]
+    fn known_points_below_cheapest_missing_item_skips_shop() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::PanelChecking;
+        b.panel_recheck = true;
+        let out = b.step_with_context(
+            Screen::LeaguePage,
+            &home_items_missing(),
+            None,
+            &[],
+            Some(5_000),
+        );
+        assert_eq!(out, None, "已知积分 5000 < 9000 时应跳过进店");
+        assert!(b.satisfied());
+        assert!(b.insufficient_points);
+        assert_eq!(b.phase(), PurchasePhase::Idle);
+
+        // 恰好等于参考价时不得跳过
+        let mut eq_buyer = buyer_exp4x();
+        eq_buyer.phase = PurchasePhase::PanelChecking;
+        eq_buyer.panel_recheck = true;
+        let eq_out = eq_buyer.step_with_context(
+            Screen::LeaguePage,
+            &home_items_missing(),
+            None,
+            &[],
+            Some(9_000),
+        );
+        assert_eq!(eq_out, Some(StepOutcome::Act(ActionKind::RsLeft)));
+        assert_eq!(eq_buyer.phase(), PurchasePhase::GoingPoints);
+        assert!(!eq_buyer.satisfied());
+
+        // 含未知参考价道具（如教练强化）时绝不瞎猜跳过
+        let mut coach_buyer =
+            ItemPurchase::new(vec![ItemTarget::new(items::ItemKind::CoachBoost, "")]);
+        coach_buyer.phase = PurchasePhase::PanelChecking;
+        let coach_out = coach_buyer.step_with_context(
+            Screen::LeaguePage,
+            &home_items_missing(),
+            None,
+            &[],
+            Some(100),
+        );
+        assert_eq!(coach_out, Some(StepOutcome::Act(ActionKind::RsLeft)));
+        assert_eq!(coach_buyer.phase(), PurchasePhase::GoingPoints);
+        assert!(!coach_buyer.satisfied());
+    }
+
+    #[test]
+    fn focus_ring_conflict_vetoes_confirm_and_waits() {
+        let o = items_page(&[("经验值:3x", 0.40), ("经验值:4x", 0.55)]);
+        let mut pixels = vec![0u8; 300 * 300 * 4];
+        pixels[51 * 3600..59 * 3600].fill(255);
+        let frame = Some((pixels.as_slice(), 300, 300));
+
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        b.item_row = 1;
+        // 第 1 拍建立 candidate
+        assert_eq!(
+            b.step_with_context(Screen::ItemList, &o, frame, &[], None),
+            Some(StepOutcome::Wait)
+        );
+        // 第 2 拍高置信 FocusRing 指向另一行 (cy = 0.40 vs target_y = 0.55)
+        let conflict_ring = [bot_engine::DetBox {
+            class: bot_engine::DetClass::FocusRing,
+            score: 0.90,
+            x: 0.15,
+            y: 0.36,
+            w: 0.70,
+            h: 0.08,
+        }];
+        assert_eq!(
+            b.step_with_context(Screen::ItemList, &o, frame, &conflict_ring, None),
+            Some(StepOutcome::Wait)
+        );
+        assert!(b.focus_recheck);
+        assert!(b.pending.is_none());
+        let fx = b.take_effects();
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                SideEffect::Log { level: "Warn", text }
+                if text.contains("YOLO 焦点框与像素高亮行不一致，等待复核")
+            )),
+            "effects={fx:?}"
+        );
+    }
+
+    #[test]
+    fn deduction_mismatch_after_confirm_emits_warn_log() {
+        let mut b = buyer_exp4x();
+        b.phase = PurchasePhase::Buying;
+        sent_exp4(&mut b);
+        let dialog = ocr(vec![
+            word("使用物品", 0.5, 0.30),
+            word("9,000", 0.5, 0.50),
+            word("取消", 0.5, 0.70),
+        ]);
+        assert_eq!(
+            b.step_with_context(Screen::PurchaseDialog, &dialog, None, &[], Some(12_000)),
+            Some(StepOutcome::Act(ActionKind::UpConfirm))
+        );
+        assert_eq!(b.points_before_confirm, Some(12_000));
+        assert_eq!(b.expected_cost_before_confirm, Some(9_000));
+
+        // 切回物品列表：待对账快照应保留
+        b.on_page_change(Screen::ItemList);
+        assert_eq!(b.points_before_confirm, Some(12_000));
+
+        // 返回列表后仅扣了 3,000（余额 9,000），应产出扣费异常 Warn 并清空快照
+        let mut after_list = items_page(&[("经验值:3x", 0.40), ("经验值:4x 使用中", 0.55)]);
+        after_list.words.push(word("我的联赛积分 9,000", 0.82, 0.08));
+        let _ = b.step_with_context(Screen::ItemList, &after_list, None, &[], None);
+        assert_eq!(b.points_before_confirm, None);
+        let fx = b.take_effects();
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                SideEffect::Log { level: "Warn", text }
+                if text.contains("扣费异常") && text.contains("9000") && text.contains("3000")
+            )),
+            "effects={fx:?}"
+        );
     }
 }

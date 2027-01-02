@@ -1,5 +1,5 @@
 //! Bounded per-session evidence. An observed result does not imply causation.
-use crate::{EngineIo,Observation,Screen};
+use crate::{replay_seq, EngineIo, Observation, Screen};
 use serde::Serialize;
 use std::{collections::VecDeque,sync::{Arc,Mutex},time::{SystemTime,UNIX_EPOCH}};
 
@@ -121,6 +121,8 @@ struct State {
     step:String,
     since:u64,
     now:u64,
+    // 最近 16 帧轻量时序快照（仅用于异常停机时自动导出可回放事故包，不写盘不拷贝像素）。
+    frames: VecDeque<replay_seq::SequenceFrame>,
 }
 
 #[derive(Default,Clone)]
@@ -150,6 +152,7 @@ impl Trace {
         t.snap.current=view.clone();
         t.detail.clear();
         if waiting.is_none() {
+            t.record_replay_frame(obs, now, io);
             let mut observed=false;
             for ev in t.snap.events.iter_mut().rev() {
                 if ev.receipt!="submitted" {continue}
@@ -196,9 +199,68 @@ impl Trace {
         t.snap.fault_label=Some(kind.label());
         t.push("",msg,"fault",None);
     }
+
+    /// 把最近 16 帧观测轨迹打包为可直接交由 `--replay-seq` 复现的事故回归案例。
+    pub fn build_incident_case(&self, module: &str, reason: Option<&str>) -> Option<replay_seq::SequenceCase> {
+        let t = self.0.lock().unwrap();
+        if t.frames.is_empty() {
+            return None;
+        }
+        let fault = reason
+            .map(str::to_owned)
+            .or_else(|| t.snap.fault.clone());
+        let name = t
+            .snap
+            .fault_kind
+            .map(|k| format!("{module}-{k:?}"))
+            .unwrap_or_else(|| format!("{module}-incident"));
+        Some(replay_seq::SequenceCase {
+            version: replay_seq::SEQUENCE_VERSION,
+            name,
+            module: module.to_owned(),
+            description: t
+                .snap
+                .fault_label
+                .map(|l| format!("实机自动捕获：{l}"))
+                .unwrap_or_else(|| "实机异常停机自动捕获".into()),
+            fault_reason: fault,
+            frames: t.frames.iter().cloned().collect(),
+            expect: replay_seq::SequenceExpect::default(),
+        })
+    }
 }
 
 impl State {
+    fn record_replay_frame(&mut self, obs: &Observation, now: u64, io: &mut impl EngineIo) {
+        let at_ms = io.frame_time_ms().unwrap_or(now);
+        if self.frames.back().is_some_and(|f| f.at_ms == at_ms && f.screen == replay_seq::screen_name(obs.screen)) {
+            return;
+        }
+        let words = io
+            .ocr_result()
+            .map(|snap| snap.words.iter().take(64).map(replay_seq::SequenceWord::from).collect())
+            .unwrap_or_default();
+        let dets = io
+            .det_boxes()
+            .iter()
+            .take(24)
+            .map(replay_seq::SequenceDet::from)
+            .collect();
+        if self.frames.len() >= 16 {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(replay_seq::SequenceFrame {
+            at_ms,
+            screen: replay_seq::screen_name(obs.screen).to_string(),
+            words,
+            dets,
+            ui_hash: obs.ui_hash,
+            blind: obs.blind,
+            weak_fallback: obs.weak_fallback,
+            score: obs.score,
+        });
+    }
+
     fn set_step(&mut self,msg:String) {
         let msg:String=msg.chars().take(65).collect();
         if self.step!=msg {self.since=self.now;self.step=msg;}

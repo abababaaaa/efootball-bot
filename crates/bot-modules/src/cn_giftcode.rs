@@ -1241,6 +1241,7 @@ mod tests {
 
     fn make_ctx<'a>(ocr: &'a OcrResult) -> ModuleContext<'a> {
         ModuleContext {
+            advance: None, tracked_ui: None, known_points: None,
             screen: Screen::Unknown,
             ocr,
             streak: 1,
